@@ -116,7 +116,7 @@ public static class AchievementExportPlanner
                     {
                         var mergedEarned = existing.Earned || incomingEarned;
                         var mergedTime = mergedEarned
-                            ? Math.Max(existing.EarnedTime, incomingTime)
+                            ? AchievementJsonMerge.EarliestKnownTimestamp(existing.EarnedTime, incomingTime)
                             : 0L;
                         mergedStates[ach.Id] = (mergedEarned, mergedTime);
                     }

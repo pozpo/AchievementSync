@@ -45,9 +45,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     private readonly ViewerAchievementProgressClient _viewerProgressClient;
     private readonly SteamCommunityCatalogClient _steamCommunityCatalogClient = new();
     private readonly SettingsStore _settingsStore = new();
-    private readonly HttpClient _githubHttpClient = new() { Timeout = TimeSpan.FromSeconds(45) };
+    private readonly HttpClient _githubHttpClient = new() { Timeout = TimeSpan.FromMinutes(5) };
     private readonly GitHubDeviceFlowClient _githubDeviceFlow;
     private readonly GitHubAchievementSyncClient _githubSyncClient;
+    private readonly SteamAppIdResolver _platformSaveAppIdResolver = new(
+        (title, token) => SteamDbAppIdLookup.LookupExactAppIdAsync(title, token));
+    private readonly SemaphoreSlim _platformSaveAppIdResolverGate = new(1, 1);
     private readonly GitHubReleaseUpdateService _releaseUpdateService = new();
     private readonly WindowsCredentialTokenStore _githubTokenStore = new();
     private readonly WindowsCredentialTokenStore _retroAchievementsKeyStore = new("AchievementSync/Platforms/RetroAchievementsApiKey");
@@ -57,6 +60,18 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     private readonly AchievementUnlockTracker _unlockTracker;
     private readonly IStartupRegistration _startupRegistration;
     private readonly SemaphoreSlim _changedSourceGate = new(1, 1);
+    private readonly object _autoSaveMonitorSync = new();
+    private CancellationTokenSource? _autoSaveMonitorCancellation;
+    private Task? _autoSaveMonitorTask;
+    private bool _isDisposed;
+
+    private static readonly TimeSpan AutoSaveMonitorInterval = TimeSpan.FromSeconds(45);
+    private static readonly TimeSpan AutoSaveStableDuration = TimeSpan.FromSeconds(90);
+    private static readonly HashSet<string> SaveBackupAdapterPlatforms = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "xbox", "gfwl", "xbox360", "playstation", "gog", "epic", "uplay", "ea",
+        "recomp", "switch2", "switch2recomp"
+    };
     private readonly SemaphoreSlim _saveBackupGate = new(1, 1);
     private readonly SemaphoreSlim _platformScanGate = new(1, 1);
     private readonly Dictionary<string, bool> _gameRunningStates = new(StringComparer.Ordinal);
@@ -164,7 +179,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         _enableDiagnostics = enableDiagnostics;
         _settings = settings ?? _settingsStore.Load();
         if (_settings.AutoBackupSavesAfterPlaytime)
-            _backupStatus = "Automatic save backups are enabled. New and changed saves upload after a tracked game session ends.";
+            _backupStatus = "Automatic save backups are on. Monitoring known game-save and configured platform locations.";
         MigrateLegacyPlatformCredentials();
         _platformSourceOptions = BuildPlatformSourceOptions();
         _enablerService = new AchievementEnablerService(
@@ -265,12 +280,14 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         _githubStatus = _isGitHubSignedIn
             ? $"Connected as {_settings.GitHubLogin}. Preview changes before every push."
             : !HasGitHubOAuthClientId
-                ? "OAuth sign-in is not configured in this build. Connect with a classic token that has public_repo access."
+                ? "OAuth sign-in is not configured in this build. Connect a fine-grained token with Contents read and write access."
                 : "Connect your GitHub account and select your public achievement-viewer repository.";
         RefreshAutoSyncStatus();
         RefreshGitHubAvatar();
         if (_isGitHubSignedIn && (string.IsNullOrWhiteSpace(_settings.GitHubDisplayName) || string.IsNullOrWhiteSpace(_settings.GitHubAvatarUrl)))
             _ = RefreshGitHubAccountDetailsAsync();
+        if (_settings.AutoBackupSavesAfterPlaytime && Application.Current is not null)
+            StartAutoSaveMonitoring();
     }
 
     private void RefreshGitHubAvatar()
@@ -661,8 +678,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             SaveSettings();
             OnPropertyChanged();
             BackupStatus = value
-                ? "Automatic save backups are enabled. New and changed saves upload to GitHub after a tracked game session ends."
+                ? "Automatic save backups are on. Monitoring known game-save and configured platform locations."
                 : "Automatic save backups are off.";
+            if (value) StartAutoSaveMonitoring();
+            else StopAutoSaveMonitoring();
         }
     }
     public Visibility AutoSyncStatusVisibility => AutoSyncAfterUnlock ? Visibility.Visible : Visibility.Collapsed;
@@ -1308,7 +1327,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
             Process.Start(new ProcessStartInfo(session.VerificationUri.ToString()) { UseShellExecute = true });
             var choice = MessageBox.Show(
-                $"Enter this one-time code on GitHub:\n\n{session.UserCode}\n\nThe code expires in about {Math.Max(1, session.ExpiresInSeconds / 60)} minutes. Continue waiting for authorization?",
+                $"Enter this one-time code on GitHub:\n\n{session.UserCode}\n\nOAuth needs GitHub's repo permission to upload files. That permission can access private repositories too; AchievementSync will write only to the public repository selected here. For narrower access, connect a fine-grained token instead.\n\nThe code expires in about {Math.Max(1, session.ExpiresInSeconds / 60)} minutes. Continue waiting for authorization?",
                 "Connect AchievementSync to GitHub",
                 MessageBoxButton.OKCancel,
                 MessageBoxImage.Information);
@@ -1321,8 +1340,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             GitHubStatus = "Waiting for approval in the browser…";
             var token = await _githubDeviceFlow.PollForTokenAsync(GitHubOAuthConfiguration.ClientId, session);
             var account = await _githubSyncClient.GetCurrentUserAsync(token.AccessToken);
-            if (!account.HasPublicRepositoryAccess)
-                throw new GitHubAuthorizationException("GitHub did not grant the required public_repo permission. Review the authorization request and connect again.");
+            if (!account.HasRepositoryWriteAccess)
+                throw new GitHubAuthorizationException("GitHub did not grant the required repo permission for file uploads. Review the authorization request and connect again.");
             _githubTokenStore.Write(token.ToStoredCredential().Serialize());
             var previousLogin = _settings.GitHubLogin;
             _settings.GitHubLogin = account.Login;
@@ -1338,7 +1357,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             }
             SaveSettings();
             IsGitHubSignedIn = true;
-            GitHubStatus = $"Connected as {account.Login}. Choose your public repository, then build a preview.";
+            GitHubStatus = $"Connected as {account.Login}. OAuth can sync the selected public repository. The repo permission is broader than this target; use a fine-grained token for narrower access.";
             RefreshGitHubAvatar();
             AppLog.Info("GitHub account connected.");
         }
@@ -1362,7 +1381,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         var cleaned = token?.Trim() ?? string.Empty;
         if (cleaned.Length is < 20 or > 5000)
         {
-            GitHubStatus = "Paste a valid classic GitHub personal access token, then choose Connect with token.";
+            GitHubStatus = "Paste a fine-grained GitHub personal access token, then choose Connect with token.";
+            return;
+        }
+        if (!GitHubAchievementSyncClient.IsFineGrainedPersonalAccessToken(cleaned))
+        {
+            GitHubStatus = "Connect with token accepts a fine-grained PAT with Contents: read and write. Use Sign in with OAuth to authorize repository uploads through GitHub.";
             return;
         }
 
@@ -1371,16 +1395,21 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         try
         {
             var account = await _githubSyncClient.GetCurrentUserAsync(cleaned);
-            if (!account.HasPublicRepositoryAccess)
-                throw new GitHubAuthorizationException("This token does not report public_repo access. Create a classic token with public_repo permission and try again.");
+            var owner = string.IsNullOrWhiteSpace(_settings.GitHubOwner) ? account.Login : _settings.GitHubOwner.Trim();
+            var repositoryName = string.IsNullOrWhiteSpace(_settings.GitHubRepository) ? "achievement-viewer" : _settings.GitHubRepository.Trim();
+            var repository = await _githubSyncClient.GetRepositoryAsync(cleaned, owner, repositoryName);
+            if (repository.IsPrivate)
+                throw new GitHubApiException("AchievementSync syncs public repositories only. Select your public achievement-viewer fork.");
+            if (!repository.CanPush)
+                throw new GitHubApiException("This token can read the repository but cannot push to it. Recreate the fine-grained token with repository access and Contents: read and write permissions.");
 
             var previousLogin = _settings.GitHubLogin;
-            _githubTokenStore.Write(new GitHubStoredCredential(cleaned, "bearer", "public_repo", null, null, null).Serialize());
+            _githubTokenStore.Write(new GitHubStoredCredential(cleaned, "bearer", "contents:read,contents:write", null, null, null).Serialize());
             _settings.GitHubLogin = account.Login;
             _settings.GitHubDisplayName = string.IsNullOrWhiteSpace(account.DisplayName) ? account.Login : account.DisplayName!;
             _settings.GitHubAvatarUrl = account.AvatarUrl ?? string.Empty;
-            if (string.IsNullOrWhiteSpace(_settings.GitHubOwner)) _settings.GitHubOwner = account.Login;
-            if (string.IsNullOrWhiteSpace(_settings.GitHubRepository)) _settings.GitHubRepository = "achievement-viewer";
+            _settings.GitHubOwner = owner;
+            _settings.GitHubRepository = repositoryName;
             if (string.IsNullOrWhiteSpace(_settings.GitHubBranch)) _settings.GitHubBranch = "user";
             if (!string.Equals(previousLogin, account.Login, StringComparison.OrdinalIgnoreCase))
             {
@@ -1389,9 +1418,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             }
             SaveSettings();
             IsGitHubSignedIn = true;
-            GitHubStatus = $"Connected as {account.Login}. Review the target repository and preview before syncing.";
+            GitHubStatus = $"Connected as {account.Login}; {repository.FullName} allows pushes. Review the target and preview before syncing.";
             RefreshGitHubAvatar();
-            AppLog.Info("GitHub account connected with a personal access token.");
+            AppLog.Info("GitHub account connected with a fine-grained personal access token.");
         }
         catch (Exception exception)
         {
@@ -1418,7 +1447,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             SaveSettings();
             GitHubAvatarImage = null;
             IsGitHubSignedIn = false;
-            InvalidateGitHubPreview();
+            InvalidateGitHubPreview("GitHub account disconnected. Connect again before previewing changes.");
             GitHubStatus = "GitHub account disconnected. The credential was removed from Windows Credential Manager.";
         }
         catch (Exception exception)
@@ -1528,7 +1557,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         }
 
         IsPushRunning = true;
-        GitHubStatus = "Creating a single content-only GitHub commit…";
+        GitHubStatus = "Uploading the reviewed changes to GitHub…";
         try
         {
             var result = await _githubSyncClient.PushAsync(token, preview);
@@ -1537,7 +1566,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             _githubPreview = null;
             OnPropertyChanged(nameof(CanPushGitHubPreview));
             GitHubStatus = result.Pushed
-                ? $"Pushed {result.UpdatedFiles:N0} file(s) with {result.NewUnlocks:N0} new unlock(s). Commit: {result.CommitUrl}"
+                ? $"Pushed {result.UpdatedFiles:N0} file(s) with {result.NewUnlocks:N0} new unlock(s). Latest commit: {result.CommitUrl}"
                 : "No changes were pushed.";
             PreviewStatus = "Push completed. Build a new preview to check for further changes.";
             AppLog.Info($"GitHub sync completed. Files={result.UpdatedFiles}; new unlocks={result.NewUnlocks}.");
@@ -1630,13 +1659,13 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         GitHubStatus = exception.Message;
     }
 
-    private void InvalidateGitHubPreview()
+    private void InvalidateGitHubPreview(string? reason = null)
     {
         if (_githubPreview is null) return;
         _githubPreview = null;
         ExportFiles.Clear();
         SelectedExport = null;
-        PreviewStatus = "The repository target changed. Build a new preview before reviewing files.";
+        PreviewStatus = reason ?? "The repository target changed. Build a new preview before reviewing files.";
         OnPropertyChanged(nameof(HasPreviewFiles));
         OnPropertyChanged(nameof(CanPushGitHubPreview));
     }
@@ -1718,7 +1747,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 var result = await _githubSyncClient.PushAsync(token, preview);
                 AutoSyncStatus = $"Auto-sync: pushed AppID {appId} ({result.NewUnlocks:N0} new unlock(s)).";
                 AppLog.Info(AutoSyncStatus);
-                InvalidateGitHubPreview();
+                InvalidateGitHubPreview($"AppID {appId} was just auto-synced, so the repository changed. Build a new preview before reviewing files.");
                 return;
             }
             catch (Exception exception)
@@ -1750,9 +1779,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 throw new GitHubApiException("Choose a repository owned by the connected GitHub account.");
 
             var target = new GitHubSyncTarget(GitHubOwner, GitHubRepository, GitHubBranch);
+            BulkSyncStatus = "Waiting for Game Library achievement data…";
             var exportPlan = await BuildGitHubAchievementExportsAsync();
             var planned = exportPlan.Files;
             var failures = exportPlan.Failures;
+            var gameCount = planned.Count(file => file.RelativePath.EndsWith("/achievements.json", StringComparison.OrdinalIgnoreCase));
             if (planned.Count == 0)
             {
                 BulkSyncResults.Clear();
@@ -1768,7 +1799,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             var paths = string.Join(Environment.NewLine, planned.Take(12).Select(file => "• " + file.RelativePath));
             if (planned.Count > 12) paths += $"{Environment.NewLine}• …and {planned.Count - 12:N0} more files.";
             var confirmation = MessageBox.Show(
-                $"Sync {planned.Count:N0} AppID files to {GitHubOwner}/{GitHubRepository} on branch {GitHubBranch}?\n\n{paths}\n\nThis can include achievements.json, empty platform markers, and blacklist markers. Continue?",
+                $"Sync achievements for {gameCount:N0} game(s) ({planned.Count:N0} total AppID files) to {GitHubOwner}/{GitHubRepository} on branch {GitHubBranch}?\n\n{paths}\n\nThis can include achievements.json, empty platform markers, and blacklist markers. Continue?",
                 "Confirm achievement sync",
                 MessageBoxButton.YesNo,
                 MessageBoxImage.Warning);
@@ -1785,16 +1816,20 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 BulkSyncResults.Add($"Local export — skipped — {failure}");
             foreach (var entry in result.Entries)
                 BulkSyncResults.Add($"{entry.AppId} — {entry.Action} — {entry.Detail}");
-            BulkSyncStatus = result.Pushed ? $"Sync complete: {result.Summary}" : $"Nothing to sync: {result.Summary}";
+            var gamesPushed = result.Entries.Count(entry => entry.Action == "pushed"
+                && entry.Detail.StartsWith("achievements.json committed", StringComparison.OrdinalIgnoreCase));
+            BulkSyncStatus = result.Pushed
+                ? $"Sync complete: {gamesPushed:N0}/{gameCount:N0} game(s) updated · {result.Summary}"
+                : $"Nothing to sync: {result.Summary}";
             if (result.Pushed)
             {
                 SaveSettings();
             }
             if (failures.Count > 0 && result.Pushed)
                 BulkSyncStatus += $" · {failures.Count:N0} source item(s) skipped";
-            if (result.CommitUrl is not null) GitHubStatus = $"Achievement files synced to {target.Owner}/{target.Repository} ({target.Branch}). Commit: {result.CommitUrl}";
+            if (result.CommitUrl is not null) GitHubStatus = $"Achievement files synced to {target.Owner}/{target.Repository} ({target.Branch}). Latest commit: {result.CommitUrl}";
             OnPropertyChanged(nameof(HasBulkSyncReport));
-            AppLog.Info($"Bulk achievement sync finished. pushed={result.Pushed}; filesPushed={result.AchievementFilesPushed}; unchanged={result.AchievementFilesUnchanged}; failed={result.AchievementFilesFailed + failures.Count}.");
+            AppLog.Info($"Bulk achievement sync finished. plannedGames={gameCount}; plannedFiles={planned.Count}; pushed={result.Pushed}; filesPushed={result.AchievementFilesPushed}; unchanged={result.AchievementFilesUnchanged}; failed={result.AchievementFilesFailed + failures.Count}.");
         }
         catch (Exception exception)
         {
@@ -1816,6 +1851,19 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         CancellationToken cancellationToken = default)
     {
         await RefreshPlatformCredentialsAsync(cancellationToken);
+
+        // Sync Activity uses the profiles already discovered for Game Library. Wait for source discovery,
+        // but don't wait for optional public metadata or artwork requests; they are not needed to export unlocks.
+        while (IsScanning)
+            await Task.Delay(TimeSpan.FromMilliseconds(200), cancellationToken);
+
+        var libraryProfiles = await SnapshotLibraryProfilesAsync();
+        foreach (var profile in libraryProfiles.Where(profile => profile.UnlockedCount > 0))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            WriteMetadataAchievementFile(profile.AppId, profile);
+        }
+
         var (metadata, metadataFailures) = MetadataAchievementExportPlanner.Build(MetadataRoot);
         var metadataFiles = metadata.Select(file => new AchievementExportFile(
             file.RelativePath, file.AppId, file.KnownStates, file.Json)).ToArray();
@@ -1858,6 +1906,14 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             _settings.PlatformBlacklist,
             cancellationToken).ConfigureAwait(false);
         return (plan.Files, failures, plan.Resolutions);
+    }
+
+    private async Task<GameProfile[]> SnapshotLibraryProfilesAsync()
+    {
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher is null || dispatcher.CheckAccess())
+            return Games.Select(game => game.Profile).ToArray();
+        return await dispatcher.InvokeAsync(() => Games.Select(game => game.Profile).ToArray());
     }
 
     private static string MetadataRoot => Path.Combine(
@@ -1955,6 +2011,282 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         return leftSnapshot.SequenceEqual(rightSnapshot, StringComparer.OrdinalIgnoreCase);
     }
 
+    private async Task<IReadOnlyList<DiscoveredSaveFile>> DiscoverAllSaveFilesAsync(
+        CancellationToken cancellationToken = default)
+    {
+        var sourceOptions = BuildPlatformSourceOptions();
+        var titles = await SnapshotGameTitlesAsync();
+        foreach (var (appId, title) in SteamInstalledExecutableDiscovery.DiscoverInstalledGameTitles(sourceOptions.SteamRoot))
+            titles.TryAdd(appId, title);
+
+        var appIdSaves = await SaveFileDiscoverer.DiscoverAsync(titles, cancellationToken);
+        var unlinkedNativeSaves = await SaveFileDiscoverer.DiscoverUnlinkedNativeSavesAsync(
+            titles, cancellationToken);
+        unlinkedNativeSaves = await NativeSaveAppIdResolver.ResolveAsync(
+            unlinkedNativeSaves,
+            (title, token) => SteamDbAppIdLookup.LookupExactAppIdAsync(title, token),
+            _settings.SteamAppIdOverrides,
+            cancellationToken);
+
+        var platformSnapshots = new List<PlatformGameSnapshot>();
+        foreach (var adapter in _platformScanService.Adapters.Where(adapter =>
+                     SaveBackupAdapterPlatforms.Contains(adapter.Platform)))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!adapter.IsConfiguredFor(sourceOptions)) continue;
+            try
+            {
+                var collected = await Task.Run(
+                    () => adapter.CollectAsync(sourceOptions, cancellationToken), cancellationToken);
+                platformSnapshots.AddRange(collected.Games);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
+                                               or InvalidDataException or HttpRequestException or TaskCanceledException
+                                               or System.Text.Json.JsonException)
+            {
+                AppLog.Warning($"Save discovery skipped {adapter.DisplayName} ({exception.GetType().Name}).");
+            }
+        }
+
+        var platformSaves = await SaveFileDiscoverer.DiscoverPlatformSavesAsync(
+            platformSnapshots, sourceOptions, cancellationToken);
+        await _platformSaveAppIdResolverGate.WaitAsync(cancellationToken);
+        try
+        {
+            platformSaves = await PlatformSaveAppIdResolver.ResolveAsync(
+                platformSaves, platformSnapshots, _platformSaveAppIdResolver,
+                _settings.SteamAppIdOverrides, cancellationToken);
+        }
+        finally
+        {
+            _platformSaveAppIdResolverGate.Release();
+        }
+        return appIdSaves.Concat(unlinkedNativeSaves).Concat(platformSaves)
+            .GroupBy(save => save.SourcePath, StringComparer.OrdinalIgnoreCase)
+            .Select(group => group.First())
+            .ToArray();
+    }
+
+    private async Task<Dictionary<string, string>> SnapshotGameTitlesAsync()
+    {
+        var dispatcher = Application.Current?.Dispatcher;
+        var gameTitles = dispatcher is null || dispatcher.CheckAccess()
+            ? Games.Select(game => (game.AppId, game.Title)).ToArray()
+            : await dispatcher.InvokeAsync(() => Games.Select(game => (game.AppId, game.Title)).ToArray());
+        return gameTitles.ToDictionary(item => item.AppId, item => item.Title ?? string.Empty,
+            StringComparer.Ordinal);
+    }
+
+    private void StartAutoSaveMonitoring()
+    {
+        lock (_autoSaveMonitorSync)
+        {
+            if (_isDisposed || !AutoBackupSavesAfterPlaytime
+                || _autoSaveMonitorTask is { IsCompleted: false }) return;
+
+            var cancellation = new CancellationTokenSource();
+            _autoSaveMonitorCancellation = cancellation;
+            _autoSaveMonitorTask = Task.Run(() => AutoSaveMonitorLoopAsync(cancellation));
+        }
+    }
+
+    private void StopAutoSaveMonitoring()
+    {
+        lock (_autoSaveMonitorSync)
+            _autoSaveMonitorCancellation?.Cancel();
+    }
+
+    private async Task AutoSaveMonitorLoopAsync(CancellationTokenSource lifetime)
+    {
+        var cancellationToken = lifetime.Token;
+        var lastObserved = new Dictionary<string, DiscoveredSaveFile>(StringComparer.OrdinalIgnoreCase);
+        var pendingChanges = new Dictionary<string, PendingAutoSaveChange>(StringComparer.OrdinalIgnoreCase);
+        var hasBaseline = false;
+        try
+        {
+            // Let startup discovery and the user's sign-in finish before the first snapshot.
+            await Task.Delay(TimeSpan.FromSeconds(15), cancellationToken);
+            while (!cancellationToken.IsCancellationRequested && AutoBackupSavesAfterPlaytime)
+            {
+                try
+                {
+                    var discovered = await DiscoverAllSaveFilesAsync(cancellationToken);
+                    var current = discovered
+                        .GroupBy(save => save.SourcePath, StringComparer.OrdinalIgnoreCase)
+                        .Select(group => group.First())
+                        .ToDictionary(save => save.SourcePath, StringComparer.OrdinalIgnoreCase);
+                    var now = DateTimeOffset.UtcNow;
+
+                    if (!hasBaseline)
+                    {
+                        foreach (var (path, save) in current) lastObserved[path] = save;
+                        hasBaseline = true;
+                        await UpdateAutoSaveStatusAsync(
+                            $"Monitoring {current.Count:N0} game-save files across known and configured locations for new or changed files.");
+                    }
+                    else
+                    {
+                        foreach (var stalePath in pendingChanges.Keys.Where(path => !current.ContainsKey(path)).ToArray())
+                            pendingChanges.Remove(stalePath);
+
+                        var ready = new List<DiscoveredSaveFile>();
+                        foreach (var (path, save) in current)
+                        {
+                            if (!lastObserved.TryGetValue(path, out var previous)
+                                || !SameAutoSaveSnapshot(previous, save))
+                            {
+                                pendingChanges[path] = new PendingAutoSaveChange(save, now, 0, DateTimeOffset.MinValue);
+                            }
+                            else if (pendingChanges.TryGetValue(path, out var pending))
+                            {
+                                if (!SameAutoSaveSnapshot(pending.Save, save))
+                                {
+                                    pendingChanges[path] = new PendingAutoSaveChange(save, now, 0, DateTimeOffset.MinValue);
+                                }
+                                else
+                                {
+                                    pending = pending with { StableObservations = pending.StableObservations + 1 };
+                                    pendingChanges[path] = pending;
+                                    if (pending.StableObservations >= 2
+                                        && now - pending.ChangedAt >= AutoSaveStableDuration
+                                        && now >= pending.NextAttemptAt)
+                                    {
+                                        ready.Add(save);
+                                    }
+                                }
+                            }
+
+                            lastObserved[path] = save;
+                        }
+                        foreach (var stalePath in lastObserved.Keys.Where(path => !current.ContainsKey(path)).ToArray())
+                            lastObserved.Remove(stalePath);
+
+                        if (ready.Count > 0)
+                        {
+                            if (!IsGitHubSignedIn)
+                            {
+                                await UpdateAutoSaveStatusAsync(
+                                    $"{ready.Count:N0} changed save file(s) are ready; connect GitHub to upload them.");
+                            }
+                            else
+                            {
+                                await UpdateAutoSaveStatusAsync(
+                                    $"Uploading {ready.Count:N0} new or changed save file(s)…");
+                                while (_isRestoreRunning || _isSyncAllRunning || _isPushRunning || _isPushPreviewRunning)
+                                    await Task.Delay(TimeSpan.FromMilliseconds(500), cancellationToken);
+
+                                await _saveBackupGate.WaitAsync(cancellationToken);
+                                bool succeeded;
+                                try
+                                {
+                                    var dispatcher = Application.Current?.Dispatcher;
+                                    if (dispatcher is null)
+                                    {
+                                        succeeded = false;
+                                    }
+                                    else
+                                    {
+                                        var backupTask = await dispatcher.InvokeAsync(
+                                            () => BackupSavesCoreAsync(null, requireConfirmation: false, ready));
+                                        succeeded = await backupTask;
+                                    }
+                                }
+                                finally
+                                {
+                                    _saveBackupGate.Release();
+                                }
+
+                                if (succeeded)
+                                {
+                                    foreach (var save in ready)
+                                    {
+                                        if (pendingChanges.TryGetValue(save.SourcePath, out var pending)
+                                            && SameAutoSaveSnapshot(pending.Save, save))
+                                            pendingChanges.Remove(save.SourcePath);
+                                    }
+                                }
+                                else
+                                {
+                                    var retryAt = DateTimeOffset.UtcNow.AddMinutes(2);
+                                    foreach (var save in ready)
+                                    {
+                                        if (pendingChanges.TryGetValue(save.SourcePath, out var pending)
+                                            && SameAutoSaveSnapshot(pending.Save, save))
+                                            pendingChanges[save.SourcePath] = pending with { NextAttemptAt = retryAt };
+                                    }
+                                }
+                            }
+                        }
+                        else if (pendingChanges.Count > 0)
+                        {
+                            await UpdateAutoSaveStatusAsync(
+                                $"Monitoring {current.Count:N0} save file(s); {pendingChanges.Count:N0} change(s) are settling.");
+                        }
+                        else
+                        {
+                            await UpdateAutoSaveStatusAsync(
+                                $"Monitoring {current.Count:N0} game-save files across known and configured locations.");
+                        }
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (Exception exception)
+                {
+                    AppLog.Warning($"Automatic save discovery failed: {exception.GetType().Name}.");
+                    await UpdateAutoSaveStatusAsync("Automatic save monitoring had a scan error and will retry.");
+                }
+
+                await Task.Delay(AutoSaveMonitorInterval, cancellationToken);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // The user turned off automatic save backup or the app is closing.
+        }
+        finally
+        {
+            var restart = false;
+            lock (_autoSaveMonitorSync)
+            {
+                if (ReferenceEquals(_autoSaveMonitorCancellation, lifetime))
+                {
+                    _autoSaveMonitorCancellation = null;
+                    _autoSaveMonitorTask = null;
+                }
+                restart = !_isDisposed && AutoBackupSavesAfterPlaytime;
+            }
+            lifetime.Dispose();
+            if (restart) StartAutoSaveMonitoring();
+        }
+    }
+
+    private static bool SameAutoSaveSnapshot(DiscoveredSaveFile left, DiscoveredSaveFile right) =>
+        string.Equals(left.Sha256, right.Sha256, StringComparison.OrdinalIgnoreCase)
+        && string.Equals(left.AppId, right.AppId, StringComparison.Ordinal)
+        && string.Equals(left.RepoPath, right.RepoPath, StringComparison.Ordinal);
+
+    private async Task UpdateAutoSaveStatusAsync(string status)
+    {
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher is null || dispatcher.CheckAccess())
+            BackupStatus = status;
+        else
+            await dispatcher.InvokeAsync(() => BackupStatus = status);
+    }
+
+    private sealed record PendingAutoSaveChange(
+        DiscoveredSaveFile Save,
+        DateTimeOffset ChangedAt,
+        int StableObservations,
+        DateTimeOffset NextAttemptAt);
+
     /// <summary>Backs up discovered save files and the restoration manifest for every game.</summary>
     private async Task BackupSavesAsync()
     {
@@ -1963,12 +2295,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         finally { _saveBackupGate.Release(); }
     }
 
-    private async Task BackupSavesCoreAsync(
+    private async Task<bool> BackupSavesCoreAsync(
         string? onlyAppId,
         bool requireConfirmation,
         IReadOnlyList<DiscoveredSaveFile>? discoveredSaves)
     {
-        if (_isBackupRunning) return;
+        if (_isBackupRunning) return false;
         IsBackupRunning = true;
         _backupFilesProcessed = 0;
         _backupFilesTotal = 0;
@@ -1984,70 +2316,20 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         try
         {
             var token = await ReadGitHubTokenAsync();
-            if (token is null) { BackupStatus = "Connect your GitHub account before backing up."; return; }
+            if (token is null) { BackupStatus = "Connect your GitHub account before backing up."; return false; }
             if (!string.Equals(GitHubOwner, _settings.GitHubLogin, StringComparison.OrdinalIgnoreCase))
                 throw new GitHubApiException("Choose a repository owned by the connected GitHub account.");
 
-            var appMeta = Games
-                .Where(game => onlyAppId is null || string.Equals(game.AppId, onlyAppId, StringComparison.Ordinal))
-                .Select(game => (game.AppId, game.Title))
-                .ToArray();
             BackupStatus = "Scanning known save locations…";
-            var titles = appMeta.ToDictionary(item => item.AppId, item => item.Title ?? string.Empty, StringComparer.Ordinal);
-            var sourceOptions = BuildPlatformSourceOptions();
-            foreach (var (appId, title) in SteamInstalledExecutableDiscovery.DiscoverInstalledGameTitles(sourceOptions.SteamRoot))
-                titles.TryAdd(appId, title);
-
-            IReadOnlyList<DiscoveredSaveFile> saves;
-            if (discoveredSaves is not null)
-            {
-                saves = discoveredSaves;
-            }
-            else
-            {
-                var appIdSaves = await SaveFileDiscoverer.DiscoverAsync(titles);
-                var unlinkedNativeSaves = await SaveFileDiscoverer.DiscoverUnlinkedNativeSavesAsync(titles);
-                unlinkedNativeSaves = await NativeSaveAppIdResolver.ResolveAsync(
-                    unlinkedNativeSaves,
-                    (title, cancellationToken) => SteamDbAppIdLookup.LookupExactAppIdAsync(title, cancellationToken),
-                    _settings.SteamAppIdOverrides);
-                saves = appIdSaves.Concat(unlinkedNativeSaves)
-                    .GroupBy(save => save.SourcePath, StringComparer.OrdinalIgnoreCase)
-                    .Select(group => group.First())
-                    .ToArray();
-            }
+            IReadOnlyList<DiscoveredSaveFile> saves = discoveredSaves ?? await DiscoverAllSaveFilesAsync();
             if (onlyAppId is not null)
                 saves = saves.Where(save => string.Equals(save.AppId, onlyAppId, StringComparison.Ordinal)).ToArray();
-            else if (discoveredSaves is null)
-            {
-                var platformSnapshots = new List<PlatformGameSnapshot>();
-                foreach (var adapter in _platformScanService.Adapters.Where(adapter =>
-                             adapter.Platform is "xbox360" or "playstation" or "recomp" or "uplay" or "switch2" or "switch2recomp"))
-                {
-                    if (!adapter.IsConfiguredFor(sourceOptions)) continue;
-                    try
-                    {
-                        var collected = await adapter.CollectAsync(sourceOptions);
-                        platformSnapshots.AddRange(collected.Games);
-                    }
-                    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
-                                                       or InvalidDataException or HttpRequestException or TaskCanceledException)
-                    {
-                        AppLog.Warning($"Save discovery skipped {adapter.DisplayName} ({exception.GetType().Name}).");
-                    }
-                }
-                var platformSaves = await SaveFileDiscoverer.DiscoverPlatformSavesAsync(platformSnapshots, sourceOptions);
-                saves = saves.Concat(platformSaves)
-                    .GroupBy(save => save.SourcePath, StringComparer.OrdinalIgnoreCase)
-                    .Select(group => group.First())
-                    .ToArray();
-            }
             var savesByApp = saves.GroupBy(save => save.AppId, StringComparer.Ordinal)
                 .ToDictionary(group => group.Key, group => (IReadOnlyList<DiscoveredSaveFile>)group.ToArray(), StringComparer.Ordinal);
             if (saves.Count == 0)
             {
                 BackupStatus = "No save files were discovered under the known locations.";
-                return;
+                return false;
             }
 
             var plans = new List<SaveBackupPlan>();
@@ -2083,7 +2365,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             if (plans.Count == 0)
             {
                 BackupStatus = "No games were found to back up.";
-                return;
+                return false;
             }
 
             if (requireConfirmation)
@@ -2094,7 +2376,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                     "Confirm save backup",
                     MessageBoxButton.YesNo,
                     MessageBoxImage.Warning);
-                if (confirmation != MessageBoxResult.Yes) { BackupStatus = "Backup cancelled."; return; }
+                if (confirmation != MessageBoxResult.Yes) { BackupStatus = "Backup cancelled."; return false; }
             }
 
             var target = new GitHubSyncTarget(GitHubOwner, GitHubRepository, GitHubBranch);
@@ -2114,25 +2396,58 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             BackupResults.Clear();
             foreach (var line in result.Report) BackupResults.Add(line);
             var operationName = requireConfirmation ? "Backup" : "Automatic save backup";
-            BackupStatus = result.Pushed ? $"{operationName} complete: {result.Summary}" : $"No save changes to upload: {result.Summary}";
+            BackupStatus = result.FilesFailed > 0
+                ? $"{operationName} partially completed: {result.Summary}. Failed files will be retried."
+                : result.Pushed ? $"{operationName} complete: {result.Summary}" : $"No save changes to upload: {result.Summary}";
             if (result.CommitUrl is not null)
-                GitHubStatus = $"Backup pushed to {target.Owner}/{target.Repository} ({target.Branch}). Commit: {result.CommitUrl}";
+                GitHubStatus = $"Backup pushed to {target.Owner}/{target.Repository} ({target.Branch}). Latest commit: {result.CommitUrl}";
             OnPropertyChanged(nameof(HasBackupReport));
+            foreach (var failureGroup in result.Report
+                         .Where(line => line.Contains(" failed: ", StringComparison.OrdinalIgnoreCase))
+                         .Select(GetSafeSaveFailureCategory)
+                         .GroupBy(category => category, StringComparer.OrdinalIgnoreCase))
+            {
+                AppLog.Warning($"Save backup item failures: {failureGroup.Count()} {failureGroup.Key}.");
+            }
             AppLog.Info($"Save backup finished. pushed={result.Pushed}; filesPushed={result.FilesPushed}; unchanged={result.FilesUnchanged}; failed={result.FilesFailed}.");
+            return result.FilesFailed == 0;
         }
         catch (Exception exception)
         {
             if (exception is GitHubAuthorizationException authorizationFailure) HandleGitHubAuthorizationFailure(authorizationFailure);
-            BackupStatus = exception is GitHubApiException or GitHubAuthorizationException or ArgumentException or InvalidDataException
-                ? "Backup failed: " + exception.Message
-                : "Backup failed. Check the local log.";
+            BackupStatus = exception is TaskCanceledException or TimeoutException
+                ? "GitHub save upload timed out. Completed files remain backed up; retry the save backup."
+                : exception is GitHubApiException or GitHubAuthorizationException or ArgumentException or InvalidDataException
+                    ? "Backup failed: " + exception.Message
+                    : "Backup failed due to a network or file access error. Retry the backup.";
             GitHubStatus = BackupStatus;
-            AppLog.Warning($"Save backup failed: {exception}");
+            AppLog.Warning(exception is GitHubAuthorizationException
+                ? $"Save backup failed: {exception.Message}"
+                : $"Save backup failed: {exception.GetType().Name}.");
+            return false;
         }
         finally
         {
             IsBackupRunning = false;
         }
+    }
+
+    private static string GetSafeSaveFailureCategory(string reportLine)
+    {
+        var separator = reportLine.LastIndexOf(" failed: ", StringComparison.OrdinalIgnoreCase);
+        var reason = separator >= 0 ? reportLine[(separator + " failed: ".Length)..] : string.Empty;
+        if (reason.Contains("changed during backup", StringComparison.OrdinalIgnoreCase)) return "source file changed during upload";
+        if (reason.Contains("HTTP 401", StringComparison.OrdinalIgnoreCase)) return "GitHub rejected the credential";
+        if (reason.Contains("HTTP 403", StringComparison.OrdinalIgnoreCase)
+            || reason.Contains("denied this request", StringComparison.OrdinalIgnoreCase)) return "GitHub permission rejection";
+        if (reason.Contains("HTTP 404", StringComparison.OrdinalIgnoreCase)
+            || reason.Contains("could not find the selected repository", StringComparison.OrdinalIgnoreCase)) return "GitHub repository or branch not found";
+        if (reason.Contains("too large", StringComparison.OrdinalIgnoreCase)) return "GitHub file-size limit";
+        if (reason.Contains("outside its backup folder", StringComparison.OrdinalIgnoreCase)
+            || reason.Contains("unexpected path", StringComparison.OrdinalIgnoreCase)) return "backup path validation";
+        if (reason.Contains("access", StringComparison.OrdinalIgnoreCase)
+            || reason.Contains("another process", StringComparison.OrdinalIgnoreCase)) return "local file access or sharing violation";
+        return "upload, file access, or network error";
     }
 
     /// <summary>Restores save files and achievements from the repository, writing only after explicit confirmation.</summary>
@@ -3154,6 +3469,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
     public void Dispose()
     {
+        lock (_autoSaveMonitorSync) _isDisposed = true;
+        StopAutoSaveMonitoring();
         _viewerCatalogHttp.Dispose();
         _githubHttpClient.Dispose();
         _metadataSlots.Dispose();

@@ -37,7 +37,7 @@ public static class SaveFileDiscoverer
         ["Save", "Saves", "SaveData", "SaveGames", "Saved", "SavedGames", "Slot0", "Slot1", "Slot2", "Slot3", "Slot4", "PlayerData"];
 
     private static readonly string[] SkipNames =
-        ["achievements.json", "achievements.cfg", "achievements.dat", "playtime.txt", "unlock-state.json", "steam_appid.txt", "stats.db", "TROPCONF.SFM", "TROPUSR.DAT", "TROPHY.TRP"];
+        ["achievements.json", "achievements.cfg", "achievements.dat", "playtime.txt", "unlock-state.json", "steam_appid.txt", "stats.db", "TROPCONF.SFM", "TROPUSR.DAT", "TROPHY.TRP", "LOG"];
 
     private static readonly HashSet<string> SkipDirectories = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -48,6 +48,30 @@ public static class SaveFileDiscoverer
         "IndexedDB", "Service Worker", "Extensions", "Cookies", "Code Cache", "CrashDumps", "Temp",
         "Settings", "Config", "Configs",
     };
+
+    private static bool IsSkippedDirectory(string path)
+    {
+        var name = Path.GetFileName(path);
+        return SkipDirectories.Contains(name)
+            || name.StartsWith("webcache_", StringComparison.OrdinalIgnoreCase)
+            || AuxiliaryDirectoryNameFragments.Any(fragment => name.Contains(fragment, StringComparison.OrdinalIgnoreCase));
+    }
+
+    // Emulators and games keep settings and cache files right next to the real saves, often with the same
+    // extensions (settings.xml, GameSettings.dat, shadercache.bin, steam_settings\...). They are not saves, so
+    // they are never discovered or backed up, whatever the backup mode.
+    private static readonly string[] AuxiliaryFileNameFragments = ["setting", "config", "cache", "preferences", "prefs"];
+    private static readonly string[] AuxiliaryDirectoryNameFragments = ["setting", "config", "cache"];
+
+    private static bool IsAuxiliaryFileName(string fileName)
+    {
+        var stem = Path.GetFileNameWithoutExtension(fileName);
+        return AuxiliaryFileNameFragments.Any(fragment => stem.Contains(fragment, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static bool IsSkippedFileName(string fileName) =>
+        SkipNames.Any(skip => string.Equals(skip, fileName, StringComparison.OrdinalIgnoreCase))
+        || IsAuxiliaryFileName(fileName);
 
     // Browser and shell profiles contain SQLite databases, JSON and other extensions that also appear in
     // game save folders. They are never treated as unlinked game-save roots.
@@ -239,7 +263,7 @@ public static class SaveFileDiscoverer
                 try
                 {
                     gameDirectories = Directory.GetDirectories(root)
-                        .Where(directory => !SkipDirectories.Contains(Path.GetFileName(directory))
+                        .Where(directory => !IsSkippedDirectory(directory)
                             && !SkipNativeAppDataRoots.Contains(Path.GetFileName(directory)))
                         .Order(StringComparer.OrdinalIgnoreCase)
                         .Take(2000)
@@ -383,7 +407,7 @@ public static class SaveFileDiscoverer
                     if (string.IsNullOrWhiteSpace(configuredRoot) || !Directory.Exists(configuredRoot)) continue;
                     var root = Path.GetFullPath(configuredRoot);
                     var sourceRoot = "platform:" + rootKey;
-                    var repoFolder = $"PlatformSave/{SanitizeRepoSegment(snapshot.Platform)}/{SanitizeRepoSegment(rootKey)}/{SanitizeRepoSegment(snapshot.GameId)}";
+                    var repoFolder = BuildPlatformRepositoryFolder(snapshot.Platform, rootKey, snapshot.GameId);
                     var directories = FindMatchingGameDirectories(root, snapshot, cancellationToken).ToArray();
                     foreach (var gameDirectory in directories)
                     {
@@ -419,7 +443,7 @@ public static class SaveFileDiscoverer
                 foreach (var saveDirectory in FindSaveDataDirectories(root, cancellationToken))
                 {
                     var gameId = InferSaveGameId(root, saveDirectory);
-                    var repositoryFolder = $"PlatformSave/{SanitizeRepoSegment(platform)}/{SanitizeRepoSegment(rootKey)}/{SanitizeRepoSegment(gameId)}";
+                    var repositoryFolder = BuildPlatformRepositoryFolder(platform, rootKey, gameId);
                     CollectPlatformFiles(root, saveDirectory, "platform:" + rootKey, gameId, repositoryFolder,
                         results, seen, cancellationToken);
                 }
@@ -428,6 +452,12 @@ public static class SaveFileDiscoverer
             return (IReadOnlyList<DiscoveredSaveFile>)results;
         }, cancellationToken);
     }
+
+    /// <summary>Creates the independent repository folder for a platform save source that has no Steam AppID mapping.</summary>
+    public static string BuildPlatformRepositoryFolder(string platform, string rootKey, string gameId) =>
+        $"AppID/_platforms/{SanitizeRepoSegment(platform)}/{SanitizeRepoSegment(rootKey)}/{SanitizeRepoSegment(gameId)}";
+
+    public static string SanitizeRepositorySegment(string value) => SanitizeRepoSegment(value);
 
     /// <summary>Drives appmanifest_&lt;id&gt;.acf parsing to locate the game's install folder, then token-scans it.</summary>
     private static void CollectSteamLibraryGame(string appId, List<DiscoveredSaveFile> results, CancellationToken cancellationToken)
@@ -467,7 +497,7 @@ public static class SaveFileDiscoverer
         if (depth > MaximumTokenScanDepth) return;
         cancellationToken.ThrowIfCancellationRequested();
         string[] directories;
-        try { directories = Directory.GetDirectories(current).Where(d => !SkipDirectories.Contains(Path.GetFileName(d))).ToArray(); }
+        try { directories = Directory.GetDirectories(current).Where(d => !IsSkippedDirectory(d)).ToArray(); }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return; }
 
         foreach (var directory in directories)
@@ -579,7 +609,7 @@ public static class SaveFileDiscoverer
             var (directory, depth) = pending.Pop();
             if (depth >= MaximumDepth) continue;
             string[] children;
-            try { children = Directory.GetDirectories(directory).Where(child => !SkipDirectories.Contains(Path.GetFileName(child))).ToArray(); }
+            try { children = Directory.GetDirectories(directory).Where(child => !IsSkippedDirectory(child)).ToArray(); }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Security.SecurityException) { continue; }
             foreach (var child in children)
             {
@@ -746,7 +776,7 @@ public static class SaveFileDiscoverer
             try
             {
                 children = Directory.GetDirectories(directory)
-                    .Where(child => !SkipDirectories.Contains(Path.GetFileName(child)))
+                    .Where(child => !IsSkippedDirectory(child))
                     .Take(500)
                     .ToArray();
             }
@@ -789,7 +819,7 @@ public static class SaveFileDiscoverer
             try
             {
                 children = Directory.GetDirectories(directory)
-                    .Where(child => !SkipDirectories.Contains(Path.GetFileName(child)))
+                    .Where(child => !IsSkippedDirectory(child))
                     .Take(256)
                     .ToArray();
             }
@@ -832,6 +862,7 @@ public static class SaveFileDiscoverer
 
     private static bool IsDirectNativeSaveFile(string path)
     {
+        if (IsAuxiliaryFileName(Path.GetFileName(path))) return false;
         var extension = Path.GetExtension(path);
         if (DirectNativeSaveExtensions.Contains(extension)) return true;
         return extension.Equals(".bak", StringComparison.OrdinalIgnoreCase) && IsPairedSaveBackup(path);
@@ -888,7 +919,7 @@ public static class SaveFileDiscoverer
             {
                 files = Directory.GetFiles(directory);
                 children = Directory.GetDirectories(directory)
-                    .Where(child => !SkipDirectories.Contains(Path.GetFileName(child))).ToArray();
+                    .Where(child => !IsSkippedDirectory(child)).ToArray();
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Security.SecurityException)
             {
@@ -1030,7 +1061,7 @@ public static class SaveFileDiscoverer
             {
                 files = Directory.GetFiles(directory);
                 children = Directory.GetDirectories(directory)
-                    .Where(child => !SkipDirectories.Contains(Path.GetFileName(child))).ToArray();
+                    .Where(child => !IsSkippedDirectory(child)).ToArray();
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
                                                or System.Security.SecurityException) { continue; }
@@ -1114,7 +1145,7 @@ public static class SaveFileDiscoverer
         if (!Directory.Exists(searchRoot)) yield break;
 
         string[] children;
-        try { children = Directory.GetDirectories(searchRoot).Where(d => !SkipDirectories.Contains(Path.GetFileName(d))).ToArray(); }
+        try { children = Directory.GetDirectories(searchRoot).Where(d => !IsSkippedDirectory(d)).ToArray(); }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { yield break; }
 
         foreach (var child in children)
@@ -1201,7 +1232,7 @@ public static class SaveFileDiscoverer
     private static bool IsSaveFile(string path, bool allowExtensionless = false)
     {
         var name = Path.GetFileName(path);
-        if (SkipNames.Any(skip => string.Equals(skip, name, StringComparison.OrdinalIgnoreCase))) return false;
+        if (IsSkippedFileName(name)) return false;
         var extension = Path.GetExtension(path);
         if (string.IsNullOrEmpty(extension)) return allowExtensionless;
         if (extension.Equals(".bak", StringComparison.OrdinalIgnoreCase)) return IsPairedSaveBackup(path);
@@ -1247,7 +1278,7 @@ public static class SaveFileDiscoverer
         try
         {
             files = Directory.GetFiles(current);
-            directories = Directory.GetDirectories(current).Where(d => !SkipDirectories.Contains(Path.GetFileName(d))).ToArray();
+            directories = Directory.GetDirectories(current).Where(d => !IsSkippedDirectory(d)).ToArray();
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -1259,7 +1290,7 @@ public static class SaveFileDiscoverer
             if (count >= MaximumFilesPerAppId) return;
             cancellationToken.ThrowIfCancellationRequested();
             var name = Path.GetFileName(file);
-            if (SkipNames.Any(skip => string.Equals(skip, name, StringComparison.OrdinalIgnoreCase))) continue;
+            if (IsSkippedFileName(name)) continue;
             var extension = Path.GetExtension(file);
             if (filterExtensions && (string.IsNullOrEmpty(extension)
                     ? !allowExtensionless

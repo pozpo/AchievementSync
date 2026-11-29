@@ -58,7 +58,16 @@ public static class SaveBackupPlanner
         // and hash; content is loaded lazily during the upload phase for changed files only.
         var items = new List<SaveBackupItem>();
         var manifestSaves = new List<ManifestSaveEntry>();
-        foreach (var save in saves.OrderBy(save => save.RepoPath, StringComparer.Ordinal))
+
+        // The repository path does not include the root a save was found in, so the same relative file in two
+        // roots (for example GSE Saves and Goldberg SteamEmu Saves) maps to one path. Upload that path only
+        // once, from the most recently written copy, instead of pushing it twice.
+        var uniqueSaves = saves
+            .GroupBy(save => save.RepoPath, StringComparer.OrdinalIgnoreCase)
+            .Select(group => group.Count() == 1 ? group.First() : group.OrderByDescending(save => LastWriteTimeUtc(save)).First())
+            .ToArray();
+
+        foreach (var save in uniqueSaves.OrderBy(save => save.RepoPath, StringComparer.Ordinal))
         {
             cancellationToken.ThrowIfCancellationRequested();
             items.Add(new SaveBackupItem(appId, save.RepoPath, save.SourcePath, save.Sha256, null, save.Size));
@@ -75,6 +84,12 @@ public static class SaveBackupPlanner
             repositoryFolder);
 
         return Task.FromResult(new SaveBackupPlan(appId, items, manifest, repositoryFolder));
+    }
+
+    private static DateTime LastWriteTimeUtc(DiscoveredSaveFile save)
+    {
+        try { return File.GetLastWriteTimeUtc(save.SourcePath); }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return DateTime.MinValue; }
     }
 
     private static IEnumerable<(string Key, string Template)> SaveFileDiscovererRoots() =>

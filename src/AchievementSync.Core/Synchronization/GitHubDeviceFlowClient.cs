@@ -24,7 +24,7 @@ public sealed class GitHubDeviceFlowClient
         using var request = CreateFormRequest(DeviceCodeEndpoint, new Dictionary<string, string>
         {
             ["client_id"] = clientId,
-            ["scope"] = "public_repo"
+            ["scope"] = "repo"
         });
         using var response = await _httpClient.SendAsync(request, cancellationToken);
         using var json = await ReadJsonAsync(response, cancellationToken);

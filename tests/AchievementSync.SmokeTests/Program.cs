@@ -468,6 +468,19 @@ try
             {"ACH_KEEP":{"earned":true,"earned_time":1700000000},"ACH_REMOTE":{"earned":true,"earned_time":1700000200}}
             """, mergedViewerJson) == 1, "sync merge counts only newly earned achievements");
     }
+    var earliestTimeMerge = AchievementJsonMerge.Merge("""
+        {"ACH_LOCAL_EARLIER":{"earned":true,"earned_time":1700000100},"ACH_REMOTE_EARLIER":{"earned":true,"earned_time":1700000900},"ACH_LOCAL_UNKNOWN":{"earned":true,"earned_time":0},"ACH_REMOTE_UNKNOWN":{"earned":true,"earned_time":1700000500}}
+        """, """
+        {"ACH_LOCAL_EARLIER":{"earned":true,"earned_time":1700000800},"ACH_REMOTE_EARLIER":{"earned":true,"earned_time":1700000200},"ACH_LOCAL_UNKNOWN":{"earned":true,"earned_time":1700000300},"ACH_REMOTE_UNKNOWN":{"earned":true,"earned_time":0}}
+        """);
+    using (var earliestTimeJson = System.Text.Json.JsonDocument.Parse(earliestTimeMerge))
+    {
+        long TimeOf(string name) => earliestTimeJson.RootElement.GetProperty(name).GetProperty("earned_time").GetInt64();
+        Check(TimeOf("ACH_LOCAL_EARLIER") == 1700000100 && TimeOf("ACH_REMOTE_EARLIER") == 1700000200,
+            "sync merge keeps the earliest unlock time when both sides know one");
+        Check(TimeOf("ACH_LOCAL_UNKNOWN") == 1700000300 && TimeOf("ACH_REMOTE_UNKNOWN") == 1700000500,
+            "sync merge never lets an unknown (zero) unlock time replace a known one");
+    }
     var invalidRemoteRejected = false;
     try { _ = AchievementJsonMerge.Merge("{}", "not json"); }
     catch (InvalidDataException) { invalidRemoteRejected = true; }
@@ -487,7 +500,7 @@ try
         if (request.RequestUri!.AbsolutePath.EndsWith("/device/code", StringComparison.Ordinal))
         {
             var form = await request.Content!.ReadAsStringAsync(cancellationToken);
-            if (!form.Contains("scope=public_repo", StringComparison.Ordinal)) throw new InvalidOperationException("Expected public_repo scope.");
+            if (!form.Contains("scope=repo", StringComparison.Ordinal)) throw new InvalidOperationException("Expected repo scope for OAuth uploads.");
             return JsonResponse("""{"device_code":"synthetic-device-code","user_code":"ABCD-EFGH","verification_uri":"https://github.com/login/device","expires_in":600,"interval":2}""");
         }
 
@@ -496,7 +509,7 @@ try
         {
             1 => JsonResponse("""{"error":"authorization_pending"}"""),
             2 => JsonResponse("""{"error":"slow_down"}"""),
-            _ => JsonResponse("""{"access_token":"synthetic-token","token_type":"bearer","scope":"public_repo","expires_in":28800,"refresh_token":"synthetic-refresh","refresh_token_expires_in":15897600}""")
+            _ => JsonResponse("""{"access_token":"gho_synthetic","token_type":"bearer","scope":"repo","expires_in":28800,"refresh_token":"synthetic-refresh","refresh_token_expires_in":15897600}""")
         };
     })))
     {
@@ -507,7 +520,7 @@ try
         });
         var session = await deviceFlow.StartAsync("synthetic-client-id");
         var token = await deviceFlow.PollForTokenAsync("synthetic-client-id", session);
-        Check(session.UserCode == "ABCD-EFGH" && token.AccessToken == "synthetic-token"
+        Check(session.UserCode == "ABCD-EFGH" && token.AccessToken == "gho_synthetic"
             && token.RefreshToken == "synthetic-refresh" && token.ExpiresInSeconds == 28800,
             "GitHub device flow parses synthetic authorization and expiry fields");
         Check(requestedIntervals.SequenceEqual([2, 2, 7]), "GitHub device flow honors polling interval and slow_down response");
@@ -521,7 +534,7 @@ try
             && form.Contains("client_id=synthetic-client-id", StringComparison.Ordinal)
             && !form.Contains("client_secret", StringComparison.Ordinal),
             "OAuth refresh uses the device-flow grant without a client secret");
-        return JsonResponse("""{"access_token":"rotated-access","refresh_token":"rotated-refresh","expires_in":28800,"refresh_token_expires_in":15897600,"scope":"public_repo","token_type":"bearer"}""");
+        return JsonResponse("""{"access_token":"gho_rotated","refresh_token":"rotated-refresh","expires_in":28800,"refresh_token_expires_in":15897600,"scope":"repo","token_type":"bearer"}""");
     })))
     {
         var flow = new GitHubDeviceFlowClient(refreshHttp);
@@ -529,7 +542,7 @@ try
         var now = new DateTimeOffset(2026, 11, 16, 12, 0, 0, TimeSpan.Zero);
         var stored = refreshed.ToStoredCredential(now);
         var restored = GitHubStoredCredential.Parse(stored.Serialize());
-        Check(restored?.AccessToken == "rotated-access" && restored.RefreshToken == "rotated-refresh"
+        Check(restored?.AccessToken == "gho_rotated" && restored.RefreshToken == "rotated-refresh"
             && restored.AccessTokenExpiresAtUtc == now.AddSeconds(28800)
             && restored.RefreshTokenExpiresAtUtc == now.AddSeconds(15897600),
             "GitHub token expiry and rotated refresh credentials survive secure-store serialization");
@@ -558,26 +571,244 @@ try
     using (var accountHttp = new HttpClient(new TestHttpHandler((_, _) =>
     {
         var response = JsonResponse("""{"login":"pozpo","name":"Test Account","avatar_url":null}""");
-        response.Headers.Add("X-OAuth-Scopes", "public_repo");
+        response.Headers.Add("X-OAuth-Scopes", "repo");
         return Task.FromResult(response);
     })))
     {
         var account = await new GitHubAchievementSyncClient(accountHttp).GetCurrentUserAsync("synthetic-token");
-        Check(account.Login == "pozpo" && account.HasPublicRepositoryAccess,
-            "GitHub account identity and granted public_repo scope are read from the authenticated response");
+        Check(account.Login == "pozpo" && account.HasPublicRepositoryAccess && account.HasRepositoryWriteAccess,
+            "GitHub account identity and granted repo scope are read from the authenticated response");
         var insufficientScopes = new GitHubAccount("pozpo", null, null, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
-        Check(!insufficientScopes.HasPublicRepositoryAccess,
-            "GitHub sign-in cannot proceed without the required public_repo grant");
+        Check(!insufficientScopes.HasPublicRepositoryAccess && !insufficientScopes.HasRepositoryWriteAccess,
+            "GitHub sign-in cannot proceed without a repository write scope");
+    }
+
+    var tokenTypeChecks = GitHubAchievementSyncClient.IsFineGrainedPersonalAccessToken("github_pat_synthetic")
+        && GitHubAchievementSyncClient.IsOAuthAccessToken("gho_synthetic")
+        && !GitHubAchievementSyncClient.IsFineGrainedPersonalAccessToken("ghp_synthetic")
+        && !GitHubAchievementSyncClient.IsFineGrainedPersonalAccessToken("synthetic-token");
+    Check(tokenTypeChecks, "GitHub write routing distinguishes OAuth tokens from fine-grained and classic token formats");
+
+    var oauthAchievementWriteVerified = false;
+    var oauthAchievementRequests = 0;
+    using (var oauthAchievementHttp = new HttpClient(new TestHttpHandler(async (request, cancellationToken) =>
+    {
+        oauthAchievementRequests++;
+        var path = request.RequestUri!.AbsolutePath;
+        if (request.Method == HttpMethod.Get && path.EndsWith("/repos/pozpo/viewer", StringComparison.Ordinal))
+            return JsonResponse("""{"full_name":"pozpo/viewer","default_branch":"user","private":false,"permissions":{"push":true}}""");
+        if (request.Method == HttpMethod.Get && path.EndsWith("/git/ref/heads/user", StringComparison.Ordinal))
+            return JsonResponse("""{"object":{"sha":"base-commit"}}""");
+        if (request.Method == HttpMethod.Get && path.EndsWith("/contents/AppID/730/achievements.json", StringComparison.Ordinal))
+            return JsonResponse(JsonSerializer.Serialize(new
+            {
+                type = "file", encoding = "base64", sha = "remote-achievements",
+                content = Convert.ToBase64String(Encoding.UTF8.GetBytes("""{"ACH_REMOTE":{"earned":true,"earned_time":1700000001}}"""))
+            }));
+        if (request.Method == HttpMethod.Get && path.EndsWith("/contents/AppID/730/restoration-manifest.json", StringComparison.Ordinal))
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        if (request.Method == HttpMethod.Put && path.EndsWith("/contents/AppID/730/achievements.json", StringComparison.Ordinal))
+        {
+            var payload = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+            var body = payload.RootElement;
+            var merged = Encoding.UTF8.GetString(Convert.FromBase64String(body.GetProperty("content").GetString()!));
+            oauthAchievementWriteVerified = body.GetProperty("branch").GetString() == "user"
+                && body.GetProperty("sha").GetString() == "remote-achievements"
+                && merged.Contains("ACH_REMOTE", StringComparison.Ordinal)
+                && merged.Contains("ACH_LOCAL", StringComparison.Ordinal);
+            return JsonResponse("""{"commit":{"sha":"oauth-achievement-commit","html_url":"https://github.com/pozpo/viewer/commit/oauth-achievement-commit"}}""");
+        }
+        if (request.Method == HttpMethod.Put && path.EndsWith("/contents/AppID/730/restoration-manifest.json", StringComparison.Ordinal))
+            return JsonResponse("""{"commit":{"sha":"oauth-manifest-commit","html_url":"https://github.com/pozpo/viewer/commit/oauth-manifest-commit"}}""");
+        throw new InvalidOperationException($"Unexpected OAuth GitHub request: {request.Method} {path}");
+    })))
+    {
+        var target = new GitHubSyncTarget("pozpo", "viewer", "user");
+        var preview = new GitHubSyncPreview(target, "base-commit", "base-tree",
+            [new GitHubSyncChange("AppID/730/achievements.json", "730", null,
+                """{"ACH_LOCAL":{"earned":true,"earned_time":1700000002}}""", 1, 1)]);
+        var result = await new GitHubAchievementSyncClient(oauthAchievementHttp).PushAsync("gho_synthetic", preview);
+        Check(result.Pushed && result.UpdatedFiles == 1 && result.NewUnlocks == 1
+            && oauthAchievementWriteVerified && oauthAchievementRequests == 6,
+            "OAuth achievement sync writes through the Contents API, preserves remote unlocks, and records the restoration manifest");
+    }
+
+    var oauthBulkMarkerVerified = false;
+    var oauthBulkRequests = 0;
+    using (var oauthBulkHttp = new HttpClient(new TestHttpHandler(async (request, cancellationToken) =>
+    {
+        oauthBulkRequests++;
+        var path = request.RequestUri!.AbsolutePath;
+        if (request.Method == HttpMethod.Get && path.EndsWith("/repos/pozpo/viewer", StringComparison.Ordinal))
+            return JsonResponse("""{"full_name":"pozpo/viewer","default_branch":"user","private":false,"permissions":{"push":true}}""");
+        if (request.Method == HttpMethod.Get && (path.EndsWith("/contents/AppID/730/achievements.json", StringComparison.Ordinal)
+            || path.EndsWith("/contents/AppID/730/GOG.platform", StringComparison.Ordinal)
+            || path.EndsWith("/contents/AppID/730/restoration-manifest.json", StringComparison.Ordinal)))
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        if (request.Method == HttpMethod.Put && path.EndsWith("/contents/AppID/730/achievements.json", StringComparison.Ordinal))
+            return JsonResponse("""{"commit":{"sha":"oauth-bulk-achievements","html_url":"https://github.com/pozpo/viewer/commit/oauth-bulk-achievements"}}""");
+        if (request.Method == HttpMethod.Put && path.EndsWith("/contents/AppID/730/GOG.platform", StringComparison.Ordinal))
+        {
+            var payload = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+            oauthBulkMarkerVerified = payload.RootElement.GetProperty("content").GetString() == string.Empty
+                && payload.RootElement.GetProperty("branch").GetString() == "user";
+            return JsonResponse("""{"commit":{"sha":"oauth-bulk-marker","html_url":"https://github.com/pozpo/viewer/commit/oauth-bulk-marker"}}""");
+        }
+        if (request.Method == HttpMethod.Put && path.EndsWith("/contents/AppID/730/restoration-manifest.json", StringComparison.Ordinal))
+            return JsonResponse("""{"commit":{"sha":"oauth-bulk-manifest","html_url":"https://github.com/pozpo/viewer/commit/oauth-bulk-manifest"}}""");
+        throw new InvalidOperationException($"Unexpected OAuth bulk request: {request.Method} {path}");
+    })))
+    {
+        var target = new GitHubSyncTarget("pozpo", "viewer", "user");
+        AchievementExportFile[] files =
+        [
+            new("AppID/730/achievements.json", "730", 1, """{"ACH_LOCAL":{"earned":true,"earned_time":1700000002}}"""),
+            new("AppID/730/GOG.platform", "730", 0, string.Empty)
+        ];
+        var result = await new GitHubAchievementSyncClient(oauthBulkHttp).PushBulkAsync("gho_synthetic", target, files);
+        Check(result.Pushed && result.AchievementFilesPushed == 2 && result.AchievementFilesFailed == 0
+            && oauthBulkMarkerVerified && oauthBulkRequests == 7,
+            "OAuth Sync All pushes AppID achievements, zero-byte platform markers, and manifests through Contents API");
+    }
+
+    var oauthSaveWriteVerified = false;
+    var oauthSaveRequests = 0;
+    var oauthSaveBytes = new byte[] { 1, 2, 3 };
+    var oauthSaveSha = Convert.ToHexString(SHA256.HashData(oauthSaveBytes));
+    var oauthPlatformSaveBytes = new byte[] { 4, 5 };
+    var oauthPlatformSaveSha = Convert.ToHexString(SHA256.HashData(oauthPlatformSaveBytes));
+    using (var oauthSaveHttp = new HttpClient(new TestHttpHandler(async (request, cancellationToken) =>
+    {
+        oauthSaveRequests++;
+        var path = request.RequestUri!.AbsolutePath;
+        if (request.Method == HttpMethod.Get && path.EndsWith("/repos/pozpo/viewer", StringComparison.Ordinal))
+            return JsonResponse("""{"full_name":"pozpo/viewer","default_branch":"user","private":false,"permissions":{"push":true}}""");
+        if (request.Method == HttpMethod.Get && (path.EndsWith("/contents/AppID/730/restoration-manifest.json", StringComparison.Ordinal)
+            || path.EndsWith("/contents/AppID/_platforms/GOG/root/portable-game/restoration-manifest.json", StringComparison.Ordinal)))
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        if (request.Method == HttpMethod.Get && path.EndsWith("/contents/AppID/730/achievements.json", StringComparison.Ordinal))
+            return JsonResponse(JsonSerializer.Serialize(new
+            {
+                type = "file", encoding = "base64", sha = "remote-achievements",
+                content = Convert.ToBase64String(Encoding.UTF8.GetBytes("""{"ACH_REMOTE":{"earned":true,"earned_time":1700000001}}"""))
+            }));
+        if (request.Method == HttpMethod.Get && path.EndsWith("/contents/AppID/730/save/save.dat", StringComparison.Ordinal))
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        if (request.Method == HttpMethod.Get && path.EndsWith("/contents/AppID/_platforms/GOG/root/portable-game/save/game.sav", StringComparison.Ordinal))
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        if (request.Method == HttpMethod.Put && path.EndsWith("/contents/AppID/730/achievements.json", StringComparison.Ordinal))
+        {
+            var payload = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+            var merged = Encoding.UTF8.GetString(Convert.FromBase64String(payload.RootElement.GetProperty("content").GetString()!));
+            oauthSaveWriteVerified = merged.Contains("ACH_REMOTE", StringComparison.Ordinal)
+                && merged.Contains("ACH_LOCAL", StringComparison.Ordinal)
+                && payload.RootElement.GetProperty("sha").GetString() == "remote-achievements";
+            return JsonResponse("""{"commit":{"sha":"oauth-save-achievements","html_url":"https://github.com/pozpo/viewer/commit/oauth-save-achievements"}}""");
+        }
+        if (request.Method == HttpMethod.Put && path.EndsWith("/contents/AppID/730/save/save.dat", StringComparison.Ordinal))
+        {
+            var payload = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+            var body = payload.RootElement;
+            var bytes = Convert.FromBase64String(body.GetProperty("content").GetString()!);
+            oauthSaveWriteVerified &= !body.TryGetProperty("sha", out _)
+                && bytes.SequenceEqual(oauthSaveBytes)
+                && body.GetProperty("branch").GetString() == "user";
+            return JsonResponse("""{"commit":{"sha":"oauth-save-file","html_url":"https://github.com/pozpo/viewer/commit/oauth-save-file"}}""");
+        }
+        if (request.Method == HttpMethod.Put && path.EndsWith("/contents/AppID/730/restoration-manifest.json", StringComparison.Ordinal))
+        {
+            var payload = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+            var manifest = Encoding.UTF8.GetString(Convert.FromBase64String(payload.RootElement.GetProperty("content").GetString()!));
+            oauthSaveWriteVerified &= manifest.Contains("AppID/730/save/save.dat", StringComparison.Ordinal)
+                && manifest.Contains(oauthSaveSha, StringComparison.Ordinal);
+            return JsonResponse("""{"commit":{"sha":"oauth-save-manifest","html_url":"https://github.com/pozpo/viewer/commit/oauth-save-manifest"}}""");
+        }
+        if (request.Method == HttpMethod.Put && path.EndsWith("/contents/AppID/_platforms/GOG/root/portable-game/save/game.sav", StringComparison.Ordinal))
+        {
+            var payload = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+            var body = payload.RootElement;
+            oauthSaveWriteVerified &= Convert.FromBase64String(body.GetProperty("content").GetString()!).SequenceEqual(oauthPlatformSaveBytes)
+                && !body.TryGetProperty("sha", out _);
+            return JsonResponse("""{"commit":{"sha":"oauth-platform-save","html_url":"https://github.com/pozpo/viewer/commit/oauth-platform-save"}}""");
+        }
+        if (request.Method == HttpMethod.Put && path.EndsWith("/contents/AppID/_platforms/GOG/root/portable-game/restoration-manifest.json", StringComparison.Ordinal))
+        {
+            var payload = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+            var manifestText = Encoding.UTF8.GetString(Convert.FromBase64String(payload.RootElement.GetProperty("content").GetString()!));
+            oauthSaveWriteVerified &= manifestText.Contains("AppID/_platforms/GOG/root/portable-game/save/game.sav", StringComparison.Ordinal)
+                && manifestText.Contains(oauthPlatformSaveSha, StringComparison.Ordinal);
+            return JsonResponse("""{"commit":{"sha":"oauth-platform-manifest","html_url":"https://github.com/pozpo/viewer/commit/oauth-platform-manifest"}}""");
+        }
+        throw new InvalidOperationException($"Unexpected OAuth save request: {request.Method} {path}");
+    })))
+    {
+        var target = new GitHubSyncTarget("pozpo", "viewer", "user");
+        var achievementBytes = Encoding.UTF8.GetBytes("""{"ACH_LOCAL":{"earned":true,"earned_time":1700000002}}""");
+        var saveItem = new SaveBackupItem("730", "AppID/730/save/save.dat", "fixture-save.dat", oauthSaveSha, oauthSaveBytes, oauthSaveBytes.Length);
+        var achievementItem = new SaveBackupItem("730", "AppID/730/achievements.json", "fixture-achievements.json", "not-used", achievementBytes);
+        var oauthSaveManifest = RestorationManifest.Create("730", "json", "%LOCALAPPDATA%\\AchievementSync\\metadata\\730\\achievements.json",
+            "achievements.json",
+            [new ManifestSaveEntry("Native", "save.dat", "%APPDATA%\\Fixture\\save.dat", saveItem.RepoPath, oauthSaveBytes.Length, oauthSaveSha)]);
+        var oauthSavePlan = new SaveBackupPlan("730", [achievementItem, saveItem], oauthSaveManifest);
+        const string platformSaveRoot = "AppID/_platforms/GOG/root/portable-game";
+        var platformSavePath = $"{platformSaveRoot}/save/game.sav";
+        var platformSaveItem = new SaveBackupItem("portable-game", platformSavePath, "fixture-game.sav",
+            oauthPlatformSaveSha, oauthPlatformSaveBytes, oauthPlatformSaveBytes.Length);
+        var platformSaveManifest = RestorationManifest.Create("portable-game", "json", null, null,
+            [new ManifestSaveEntry("GOG", "save/game.sav", "%APPDATA%\\Fixture\\game.sav", platformSavePath,
+                oauthPlatformSaveBytes.Length, oauthPlatformSaveSha)], platformSaveRoot);
+        var platformSavePlan = new SaveBackupPlan("portable-game", [platformSaveItem], platformSaveManifest, platformSaveRoot);
+        var result = await new GitHubAchievementSyncClient(oauthSaveHttp).PushSaveBackupAsync("gho_synthetic", target, [oauthSavePlan, platformSavePlan]);
+        Check(result.Pushed && result.FilesPushed == 5 && result.FilesFailed == 0
+            && oauthSaveWriteVerified && oauthSaveRequests == 13,
+            "OAuth save backup uploads AppID and configured-platform saves, preserves unlocks, and records both manifests serially");
+    }
+
+    var write401KeptCredential = false;
+    var write401Calls = 0;
+    using (var write401Http = new HttpClient(new TestHttpHandler((request, _) =>
+    {
+        write401Calls++;
+        if (request.Method == HttpMethod.Get)
+            return Task.FromResult(JsonResponse("""{"object":{"sha":"base-commit"}}"""));
+        var response = new HttpResponseMessage(HttpStatusCode.Unauthorized);
+        response.Headers.Add("X-GitHub-Request-Id", "C123:WRITE:123456:ABCDEF12");
+        return Task.FromResult(response);
+    })))
+    {
+        var write401Preview = new GitHubSyncPreview(new GitHubSyncTarget("pozpo", "viewer", "user"), "base-commit", "base-tree",
+            [new GitHubSyncChange("AppID/730/achievements.json", "730", null, "{}", 0, 0)]);
+        try { _ = await new GitHubAchievementSyncClient(write401Http).PushAsync("github_pat_synthetic", write401Preview); }
+        catch (GitHubApiException exception)
+        {
+            write401KeptCredential = exception.Message.Contains("The saved credential was kept", StringComparison.Ordinal)
+                && exception.Message.Contains("POST git blob upload (HTTP 401)", StringComparison.Ordinal)
+                && exception.Message.Contains("C123WRITE123456ABCDEF12", StringComparison.Ordinal);
+        }
+        Check(write401KeptCredential && write401Calls == 2,
+            "GitHub write authorization failures report a safe request reference without clearing the saved sign-in");
     }
 
     var unauthorizedMapped = false;
+    var unauthorizedDiagnosticIsSafe = false;
     using (var unauthorizedHttp = new HttpClient(new TestHttpHandler((_, _) =>
-        Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized)))))
+    {
+        var response = new HttpResponseMessage(HttpStatusCode.Unauthorized);
+        response.Headers.Add("X-GitHub-Request-Id", "C123:ABCD:EF00:123456:ABCDEF12");
+        return Task.FromResult(response);
+    })))
     {
         try { _ = await new GitHubAchievementSyncClient(unauthorizedHttp).GetCurrentUserAsync("revoked-token"); }
-        catch (GitHubAuthorizationException) { unauthorizedMapped = true; }
+        catch (GitHubAuthorizationException exception)
+        {
+            unauthorizedMapped = true;
+            unauthorizedDiagnosticIsSafe = exception.Message.Contains("GET user profile access (HTTP 401)", StringComparison.Ordinal)
+                && exception.Message.Contains("C123ABCDEF00123456ABCDEF12", StringComparison.Ordinal)
+                && !exception.Message.Contains("revoked-token", StringComparison.Ordinal);
+        }
     }
     Check(unauthorizedMapped, "GitHub revoked-token responses require a fresh sign-in");
+    Check(unauthorizedDiagnosticIsSafe, "GitHub authorization failures expose only safe endpoint and request-reference diagnostics");
 
     using (var badRefreshHttp = new HttpClient(new TestHttpHandler((_, _) =>
         Task.FromResult(JsonResponse("""{"error":"bad_refresh_token"}""")))))
@@ -644,11 +875,11 @@ try
         Check(preview.Changes[0].RelativePath == "AppID/730/achievements.json"
             && preview.Changes[0].ProposedJson.Contains("ACH_REMOTE", StringComparison.Ordinal),
             "GitHub preview preserves remote-only achievements and restricts output paths");
-        var push = await github.PushAsync("synthetic-token", preview);
+        var push = await github.PushAsync("github_pat_synthetic", preview);
         Check(push.Pushed && push.UpdatedFiles == 1 && githubPushCalls == 5,
             "GitHub API push creates one reviewed achievement commit and its restoration manifest");
         var concurrentWriteStopped = false;
-        try { _ = await github.PushAsync("synthetic-token", preview); }
+        try { _ = await github.PushAsync("github_pat_synthetic", preview); }
         catch (GitHubConcurrentUpdateException) { concurrentWriteStopped = true; }
         Check(concurrentWriteStopped && githubPushCalls == 5,
             "GitHub push refuses a stale preview before creating commit data");
@@ -1807,7 +2038,7 @@ try
             """{"ACH_KEEP":{"earned":true,"earned_time":1700000000},"ACH_NEW":{"earned":true,"earned_time":1700000100}}""");
         var unchangedFile = new AchievementExportFile("AppID/570/achievements.json", "570", 1, bulkRemoteAchievement);
         var markerFile = new AchievementExportFile("AppID/730/GOG.platform", "730", 0, string.Empty);
-        var bulkResult = await bulkClient.PushBulkAsync("synthetic-token", bulkTarget, [changedFile, unchangedFile, markerFile]);
+        var bulkResult = await bulkClient.PushBulkAsync("github_pat_synthetic", bulkTarget, [changedFile, unchangedFile, markerFile]);
         Check(bulkResult.Pushed && bulkResult.AchievementFilesPushed == 2 && bulkResult.AchievementFilesUnchanged == 1
             && bulkResult.Entries.Count == 5,
             "bulk sync pushes achievement JSON, empty markers, and restore manifests while reporting unchanged files");
@@ -1896,6 +2127,31 @@ try
         Environment.SetEnvironmentVariable("APPDATA", originalSaveRootAppData);
     }
 
+    // Settings and cache files that sit next to real saves (same extensions) are never discovered for backup.
+    var auxiliaryAppData = Path.Combine(tempRoot, "isolated-auxiliary-appdata");
+    var auxiliaryRemote = Path.Combine(auxiliaryAppData, "GSE Saves", "99000124", "remote");
+    Directory.CreateDirectory(Path.Combine(auxiliaryRemote, "steam_settings"));
+    Directory.CreateDirectory(Path.Combine(auxiliaryRemote, "ShaderCaches"));
+    File.WriteAllBytes(Path.Combine(auxiliaryRemote, "slot.dat"), [1, 2, 3]);
+    File.WriteAllBytes(Path.Combine(auxiliaryRemote, "settings.xml"), [4]);
+    File.WriteAllBytes(Path.Combine(auxiliaryRemote, "GameSettings.dat"), [5]);
+    File.WriteAllBytes(Path.Combine(auxiliaryRemote, "shadercache.bin"), [6]);
+    File.WriteAllBytes(Path.Combine(auxiliaryRemote, "config.xml"), [7]);
+    File.WriteAllBytes(Path.Combine(auxiliaryRemote, "steam_settings", "extra.dat"), [8]);
+    File.WriteAllBytes(Path.Combine(auxiliaryRemote, "ShaderCaches", "blob.dat"), [9]);
+    try
+    {
+        Environment.SetEnvironmentVariable("APPDATA", auxiliaryAppData);
+        var auxiliaryFilteredSaves = await SaveFileDiscoverer.DiscoverAsync(
+            new Dictionary<string, string>(StringComparer.Ordinal) { ["99000124"] = "Synthetic Game" });
+        Check(auxiliaryFilteredSaves.Count == 1 && auxiliaryFilteredSaves[0].SourcePath == Path.Combine(auxiliaryRemote, "slot.dat"),
+            "save discovery ignores settings, config and cache files (and their folders) found next to the real saves");
+    }
+    finally
+    {
+        Environment.SetEnvironmentVariable("APPDATA", originalSaveRootAppData);
+    }
+
     // Save backup planner: only save files + manifest (achievements data is synced separately).
     var saveRoot = Path.Combine(tempRoot, "backup-planner-saves");
     var saveFile = Path.Combine(saveRoot, "save.dat");
@@ -1909,6 +2165,24 @@ try
     Check(plan.Items.Count == 1 && plan.Items[0].RepoPath == "AppID/730/save/remote/save.dat"
         && plan.Manifest.AppId == "730" && plan.Manifest.Saves.Count == 1,
         "backup planner packs only save files plus the manifest; achievements are synced separately");
+
+    // The same relative save found in two roots maps to one repository path and must be uploaded only once.
+    var duplicateSaveOld = Path.Combine(saveRoot, "dup-old.dat");
+    var duplicateSaveNew = Path.Combine(saveRoot, "dup-new.dat");
+    File.WriteAllBytes(duplicateSaveOld, [1]);
+    File.WriteAllBytes(duplicateSaveNew, [2]);
+    File.SetLastWriteTimeUtc(duplicateSaveOld, new DateTime(2024, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+    File.SetLastWriteTimeUtc(duplicateSaveNew, new DateTime(2025, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+    var duplicatePlan = await SaveBackupPlanner.BuildAsync("730",
+        [
+            new DiscoveredSaveFile("730", "GSE Saves", "remote/slot.dat", duplicateSaveOld, 1, "aa", "AppID/730/save/remote/slot.dat"),
+            new DiscoveredSaveFile("730", "Goldberg SteamEmu Saves", "remote/slot.dat", duplicateSaveNew, 1, "bb", "AppID/730/save/remote/slot.dat"),
+            new DiscoveredSaveFile("730", "GSE Saves", "remote/other.dat", saveFile, 3, "cc", "AppID/730/save/remote/other.dat"),
+        ],
+        null, "json");
+    Check(duplicatePlan.Items.Count == 2 && duplicatePlan.Manifest.Saves.Count == 2
+        && duplicatePlan.Items.Single(item => item.RepoPath == "AppID/730/save/remote/slot.dat").SourcePath == duplicateSaveNew,
+        "backup planner uploads a repository path once, from the newest copy, when two roots contain the same relative save");
 
     // Save backup push: skips unchanged saves by SHA-256, merges achievements.json, reports per file.
     var backupCalls = 0;
@@ -1948,7 +2222,7 @@ try
             ],
             RestorationManifest.Create("730", "json", @"%USERPROFILE%\AppData\Local\AchievementSync\metadata\730\achievements.json", "achievements.json",
                 [new ManifestSaveEntry("GSE Saves", "remote/save.dat", @"%USERPROFILE%\AppData\Roaming\GSE Saves\730\remote\save.dat", "AppID/730/save/save.dat", 999, "a1b2c3d4")]));
-        var backupResult = await backupClient.PushSaveBackupAsync("synthetic-token", backupTarget, [backupPlan]);
+        var backupResult = await backupClient.PushSaveBackupAsync("github_pat_synthetic", backupTarget, [backupPlan]);
         Check(backupResult.Pushed && backupResult.FilesPushed >= 2 && backupCalls >= 4
             && backupResult.Report.Any(line => line.Contains("achievements.json pushed")),
             "save backup push uploads achievements.json merged with remote unlocks plus save files, reporting each file");
@@ -1962,18 +2236,30 @@ try
     var configuredSavePath = Path.Combine(configuredXeniaRoot, "GameOne", "Save", "slot.sav");
     var configuredBrowserSavePath = Path.Combine(configuredXeniaRoot, "Chrome", "User Data", "Default", "Save", "browser.sav");
     var configuredGameConfigPath = Path.Combine(configuredXeniaRoot, "GameOne", "Save", "settings.ini");
+    var configuredExtensionlessLogPath = Path.Combine(configuredXeniaRoot, "GameOne", "Save", "LOG");
+    var configuredEmbeddedWebCacheSavePath = Path.Combine(configuredXeniaRoot, "GameOne", "Save", "webcache_6613", "Default", "Save", "browser.sav");
     Directory.CreateDirectory(Path.GetDirectoryName(configuredSavePath)!);
     Directory.CreateDirectory(Path.GetDirectoryName(configuredBrowserSavePath)!);
+    Directory.CreateDirectory(Path.GetDirectoryName(configuredEmbeddedWebCacheSavePath)!);
     File.WriteAllBytes(configuredSavePath, [7, 8, 9]);
     File.WriteAllBytes(configuredBrowserSavePath, [1, 1, 1]);
+    File.WriteAllBytes(configuredEmbeddedWebCacheSavePath, [2, 2, 2]);
     File.WriteAllText(configuredGameConfigPath, "not a game save");
+    File.WriteAllText(configuredExtensionlessLogPath, "not a game save");
     var configuredPlatformOptions = new PlatformSourceOptions { XeniaRoot = configuredXeniaRoot };
     var configuredPlatformSaves = await SaveFileDiscoverer.DiscoverPlatformSavesAsync([], configuredPlatformOptions);
     Check(configuredPlatformSaves.Count == 1
         && configuredPlatformSaves[0].SourcePath == configuredSavePath
         && configuredPlatformSaves[0].RootKey == "platform:xenia"
-        && configuredPlatformSaves[0].BackupFolder?.StartsWith("PlatformSave/xbox360/xenia/", StringComparison.Ordinal) == true,
-        "configured emulator save roots select game saves while excluding browser and settings files without an achievement snapshot");
+        && configuredPlatformSaves[0].BackupFolder == "AppID/_platforms/xbox360/xenia/GameOne",
+        "configured emulator save roots exclude browsers, embedded webcache, settings, and extensionless LOG files without an achievement snapshot");
+    var platformSaveResolver = new SteamAppIdResolver((title, _) =>
+        Task.FromResult<string?>(title.Equals("GameOne", StringComparison.OrdinalIgnoreCase) ? "730" : null));
+    var resolvedConfiguredPlatformSaves = await PlatformSaveAppIdResolver.ResolveAsync(
+        configuredPlatformSaves, [], platformSaveResolver);
+    Check(resolvedConfiguredPlatformSaves.Single() is
+        { AppId: "730", BackupFolder: null, RepoPath: "AppID/730/save/xenia/GameOne/Save/slot.sav" },
+        "configured platform saves without an achievement snapshot still resolve by exact Steam title and move under AppID/<id>");
     var configuredChromeProfileRoot = Path.Combine(tempRoot, "Google", "Chrome", "User Data");
     var configuredChromeSavePath = Path.Combine(configuredChromeProfileRoot, "Default", "Save", "browser.sav");
     Directory.CreateDirectory(Path.GetDirectoryName(configuredChromeSavePath)!);
@@ -2037,6 +2323,8 @@ try
     var uninstalledNestedSavePath = Path.Combine(isolatedAppData, "NestedGame", "Save", "slot.dat");
     var unknownNativeSavePath = Path.Combine(isolatedAppData, "UnlinkedGame", "slot.sav");
     var unknownAppSavePath = Path.Combine(isolatedAppData, "UnlinkedApplication", "Save", "slot.sav");
+    var goldbergUplaySavePath = Path.Combine(isolatedAppData, "Goldberg UplayEmu Saves", "66088", "ACBlackFlag[AutoSave01].save");
+    var goldbergNestedUplaySavePath = Path.Combine(isolatedAppData, "GoldbergUplayEmuSaves", "save", "66088", "ACBlackFlag[Options].save");
     var mozillaProfileDatabase = Path.Combine(isolatedAppData, "Mozilla", "Firefox", "Profiles",
         "test.default", "storage", "default", "places.sqlite");
     Directory.CreateDirectory(Path.GetDirectoryName(roamingSavePath)!);
@@ -2045,6 +2333,8 @@ try
     Directory.CreateDirectory(Path.GetDirectoryName(uninstalledNestedSavePath)!);
     Directory.CreateDirectory(Path.GetDirectoryName(unknownNativeSavePath)!);
     Directory.CreateDirectory(Path.GetDirectoryName(unknownAppSavePath)!);
+    Directory.CreateDirectory(Path.GetDirectoryName(goldbergUplaySavePath)!);
+    Directory.CreateDirectory(Path.GetDirectoryName(goldbergNestedUplaySavePath)!);
     Directory.CreateDirectory(Path.GetDirectoryName(mozillaProfileDatabase)!);
     File.WriteAllBytes(roamingSavePath, [4, 5, 6]);
     File.WriteAllBytes(eldenRingSavePath, [7, 8, 9]);
@@ -2054,6 +2344,8 @@ try
     File.WriteAllBytes(uninstalledNestedSavePath, [8, 9, 10]);
     File.WriteAllBytes(unknownNativeSavePath, [10, 11, 12]);
     File.WriteAllBytes(unknownAppSavePath, [13, 14, 15]);
+    File.WriteAllBytes(goldbergUplaySavePath, [16, 17, 18]);
+    File.WriteAllBytes(goldbergNestedUplaySavePath, [19, 20, 21]);
     File.WriteAllBytes(mozillaProfileDatabase, [1, 2, 3]);
     try
     {
@@ -2123,6 +2415,16 @@ try
     Check(resolvedUninstalledCandidates.Where(save => save.SourcePath == unknownNativeSavePath || save.SourcePath == unknownAppSavePath)
             .All(save => save.AppId.StartsWith("native-", StringComparison.Ordinal)),
         "native save candidates without an exact Steam title match are not assigned an AppID or uploaded as games");
+    Check(resolvedUninstalledCandidates.Where(save => save.SourcePath == unknownNativeSavePath || save.SourcePath == unknownAppSavePath)
+            .All(save => save.BackupFolder?.StartsWith("AppID/_platforms/Native/", StringComparison.Ordinal) == true
+                && save.RepoPath.StartsWith("AppID/_platforms/Native/", StringComparison.Ordinal))
+        && resolvedUninstalledCandidates.Any(save => save.SourcePath == goldbergUplaySavePath
+            && save.AppId == "3751950"
+            && save.RepoPath == "AppID/3751950/save/native-appdata-roaming/66088/ACBlackFlag[AutoSave01].save")
+        && resolvedUninstalledCandidates.Any(save => save.SourcePath == goldbergNestedUplaySavePath
+            && save.AppId == "3751950"
+            && save.RepoPath == "AppID/3751950/save/native-appdata-roaming/save/66088/ACBlackFlag[Options].save"),
+        "unmapped native saves use AppID/_platforms while both Goldberg Uplay 65043/66088 save layouts map to Steam AppID 3751950");
 
     // Lichii profile save IDs and optional explicitly present achievement JSON are detected without inventing a native API.
     var lichiiRoot = Path.Combine(tempRoot, "lichii-profile");
@@ -2160,6 +2462,11 @@ try
             "AppID/730/save/remote/save.dat", 3, "sha256")], "AppID/730").ToJson();
     var encodedManifest = Convert.ToBase64String(Encoding.UTF8.GetBytes(remoteManifest));
     var encodedAchievements = Convert.ToBase64String(Encoding.UTF8.GetBytes("{\"ACH_REMOTE\":{\"earned\":true,\"earned_time\":1700000000}}"));
+    var platformRestoreManifest = RestorationManifest.Create("portable-game", "json", null, null,
+        [new ManifestSaveEntry("platform:gog", "save/game.sav", "%APPDATA%\\Fixture\\game.sav",
+            "AppID/_platforms/GOG/root/portable-game/save/game.sav", 2, "sha256")],
+        "AppID/_platforms/GOG/root/portable-game").ToJson();
+    var encodedPlatformRestoreManifest = Convert.ToBase64String(Encoding.UTF8.GetBytes(platformRestoreManifest));
     using (var restoreHttp = new HttpClient(new TestHttpHandler((request, _) =>
     {
         var path = request.RequestUri!.AbsolutePath;
@@ -2168,9 +2475,11 @@ try
         if (request.Method == HttpMethod.Get && path.EndsWith("/git/commits/restore-head", StringComparison.Ordinal))
             return Task.FromResult(JsonResponse("""{"tree":{"sha":"restore-tree"}}"""));
         if (request.Method == HttpMethod.Get && path.EndsWith("/git/trees/restore-tree", StringComparison.Ordinal))
-            return Task.FromResult(JsonResponse("""{"truncated":false,"tree":[{"path":"AppID/730/restoration-manifest.json","type":"blob"},{"path":"AppID/730/achievements.json","type":"blob"},{"path":"AppID/730/save/remote/save.dat","type":"blob"}]}"""));
+            return Task.FromResult(JsonResponse("""{"truncated":false,"tree":[{"path":"AppID/730/restoration-manifest.json","type":"blob"},{"path":"AppID/730/achievements.json","type":"blob"},{"path":"AppID/730/save/remote/save.dat","type":"blob"},{"path":"AppID/_platforms/GOG/root/portable-game/restoration-manifest.json","type":"blob"},{"path":"AppID/_platforms/GOG/root/portable-game/save/game.sav","type":"blob"}]}"""));
         if (request.Method == HttpMethod.Get && path.EndsWith("/contents/AppID/730/restoration-manifest.json", StringComparison.Ordinal))
             return Task.FromResult(JsonResponse("{\"type\":\"file\",\"encoding\":\"base64\",\"content\":\"" + encodedManifest + "\"}"));
+        if (request.Method == HttpMethod.Get && path.EndsWith("/contents/AppID/_platforms/GOG/root/portable-game/restoration-manifest.json", StringComparison.Ordinal))
+            return Task.FromResult(JsonResponse("{\"type\":\"file\",\"encoding\":\"base64\",\"content\":\"" + encodedPlatformRestoreManifest + "\"}"));
         if (request.Method == HttpMethod.Get && path.EndsWith("/contents/AppID/730/achievements.json", StringComparison.Ordinal))
             return Task.FromResult(JsonResponse("{\"type\":\"file\",\"encoding\":\"base64\",\"content\":\"" + encodedAchievements + "\"}"));
         throw new InvalidOperationException($"Unexpected synthetic restore request: {request.Method} {path}");
@@ -2179,12 +2488,15 @@ try
         var restoreClient = new GitHubAchievementSyncClient(restoreHttp);
         var restorePlans = await restoreClient.PullSaveBackupAsync("synthetic-token",
             new GitHubSyncTarget("pozpo", "viewer", "user"), Array.Empty<string>(), new PlatformSourceOptions());
-        Check(restorePlans.Count == 1
-            && restorePlans[0].AppId == "730"
-            && restorePlans[0].AchievementsJson?.Contains("ACH_REMOTE", StringComparison.Ordinal) == true
-            && restorePlans[0].Saves.Count == 1
-            && restorePlans[0].Saves[0].TargetPath == Path.Combine(restoreRoot, "remote", "save.dat"),
-            "GitHub restore discovers remote achievements and resolves saves to their recorded local paths on a clean PC");
+        var appIdRestore = restorePlans.SingleOrDefault(plan => plan.AppId == "730");
+        var platformRestore = restorePlans.SingleOrDefault(plan => plan.AppId == "portable-game");
+        Check(restorePlans.Count == 2
+            && appIdRestore is not null
+            && appIdRestore.AchievementsJson?.Contains("ACH_REMOTE", StringComparison.Ordinal) == true
+            && appIdRestore.Saves.Count == 1
+            && appIdRestore.Saves[0].TargetPath == Path.Combine(restoreRoot, "remote", "save.dat")
+            && platformRestore is { Saves.Count: 1, RepositoryFolder: "AppID/_platforms/GOG/root/portable-game" },
+            "GitHub restore discovers AppID and AppID/_platforms backups and resolves saves on a clean PC");
     }
 
     var restoreSource = File.ReadAllText(Path.Combine(repositoryRoot.FullName, "src", "AchievementSync.Desktop", "ViewModels", "MainViewModel.cs"));
@@ -2765,6 +3077,10 @@ try
         Check(uplayMappedRes.Confidence >= SteamMappingConfidence.High,
             "SteamAppIdResolver resolves Ubisoft product IDs using embedded uplay-steam.json mapping");
     }
+    var blackFlagUplayAlias = await resolver.ResolveAsync(
+        new PlatformGameSnapshot("uplay", "66088", "Assassin's Creed Black Flag Resynced", "dummy-path", []));
+    Check(blackFlagUplayAlias.ResolvedSteamAppId == "3751950",
+        "SteamAppIdResolver maps Goldberg Uplay ID 66088 to Steam AppID 3751950");
 
     // Title lookup fallback
     var snapTitleLookup = new PlatformGameSnapshot("gog", "123456", "Half-Life 2 (Game of the Year Edition)", "dummy-path",

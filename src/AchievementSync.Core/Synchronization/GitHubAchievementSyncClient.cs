@@ -13,9 +13,19 @@ namespace AchievementSync.Core.Synchronization;
 public sealed class GitHubAchievementSyncClient
 {
     private static readonly Uri ApiBase = new("https://api.github.com/");
+    public const string GitHubWriteCredentialRequirement = "GitHub writes require OAuth with the repo scope or a fine-grained personal access token with Contents: read and write. Connect an account in Sync Activity.";
     private readonly HttpClient _httpClient;
 
     public GitHubAchievementSyncClient(HttpClient httpClient) => _httpClient = httpClient;
+
+    public static bool IsFineGrainedPersonalAccessToken(string token) =>
+        token?.StartsWith("github_pat_", StringComparison.Ordinal) == true;
+
+    public static bool IsOAuthAccessToken(string token) =>
+        token?.StartsWith("gho_", StringComparison.Ordinal) == true;
+
+    private static bool UsesContentsApi(string token) =>
+        IsOAuthAccessToken(token) || token.StartsWith("ghp_", StringComparison.Ordinal);
 
     public async Task<GitHubAccount> GetCurrentUserAsync(string token, CancellationToken cancellationToken = default)
     {
@@ -121,6 +131,9 @@ public sealed class GitHubAchievementSyncClient
     {
         ValidateTarget(preview.Target);
         if (preview.Changes.Count == 0) return new GitHubPushResult(false, null, 0, 0);
+        if (UsesContentsApi(token))
+            return await PushWithContentsApiAsync(token, preview, cancellationToken).ConfigureAwait(false);
+        EnsureGitBlobWriteToken(token);
 
         using var referenceResponse = await SendAsync(HttpMethod.Get, RefPath(preview.Target), token, null, cancellationToken);
         using var reference = await GitHubDeviceFlowClient.ReadJsonAsync(referenceResponse, cancellationToken);
@@ -199,10 +212,211 @@ public sealed class GitHubAchievementSyncClient
             preview.Changes.Sum(change => change.NewUnlockCount));
     }
 
+    private async Task<GitHubPushResult> PushWithContentsApiAsync(
+        string token,
+        GitHubSyncPreview preview,
+        CancellationToken cancellationToken)
+    {
+        var target = preview.Target;
+        var repository = await GetRepositoryAsync(token, target.Owner, target.Repository, cancellationToken).ConfigureAwait(false);
+        ValidateWritablePublicRepository(repository, target);
+        var currentHead = await GetBranchHeadAsync(token, target, cancellationToken).ConfigureAwait(false);
+        if (!string.Equals(currentHead, preview.BaseCommitSha, StringComparison.Ordinal))
+            throw new GitHubConcurrentUpdateException("The repository changed after this preview. Build a new preview before syncing.");
+
+        var pushedChanges = 0;
+        var newUnlocks = 0;
+        string? commitUrl = null;
+        var achievementAppIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var change in preview.Changes)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            ValidateChange(change);
+            var remote = await ReadContentsFileAsync(token, target, change.RelativePath, cancellationToken).ConfigureAwait(false);
+            if (string.Equals(change.RelativePath, $"AppID/{change.AppId}/achievements.json", StringComparison.Ordinal))
+            {
+                achievementAppIds.Add(change.AppId);
+                if (remote is { Content: null })
+                    throw new GitHubApiException("The remote achievement file is too large to merge safely through GitHub OAuth. Use a fine-grained token or reduce the file size.");
+
+                var remoteJson = remote is null ? null : Encoding.UTF8.GetString(remote.Content!);
+                var merged = remoteJson is null ? change.ProposedJson : AchievementJsonMerge.Merge(change.ProposedJson, remoteJson);
+                if (remoteJson is not null && AchievementJsonMerge.SemanticallyEqual(remoteJson, merged)) continue;
+                newUnlocks += AchievementJsonMerge.CountNewUnlocks(remoteJson, merged);
+                var result = await PutContentsApiFileAsync(token, target, change.RelativePath,
+                    Encoding.UTF8.GetBytes(merged), "AchievementSync: sync achievement data", remote, cancellationToken).ConfigureAwait(false);
+                commitUrl = result.CommitUrl;
+                pushedChanges++;
+            }
+            else
+            {
+                var content = Encoding.UTF8.GetBytes(change.ProposedJson);
+                if (remote?.Content is { } remoteBytes && remoteBytes.AsSpan().SequenceEqual(content)) continue;
+                var result = await PutContentsApiFileAsync(token, target, change.RelativePath,
+                    content, "AchievementSync: sync achievement data", remote, cancellationToken).ConfigureAwait(false);
+                commitUrl = result.CommitUrl;
+                pushedChanges++;
+            }
+        }
+
+        foreach (var appId in achievementAppIds.Order(StringComparer.Ordinal))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var manifestPath = $"AppID/{appId}/restoration-manifest.json";
+            var remote = await ReadContentsFileAsync(token, target, manifestPath, cancellationToken).ConfigureAwait(false);
+            if (remote is { Content: null })
+                throw new GitHubApiException("The remote restoration manifest is too large to merge safely through GitHub OAuth.");
+            var existingJson = remote is null ? null : Encoding.UTF8.GetString(remote.Content!);
+            var manifestJson = BuildAchievementRestorationManifest(appId, existingJson).ToJson();
+            if (string.Equals(existingJson, manifestJson, StringComparison.Ordinal)) continue;
+            var result = await PutContentsApiFileAsync(token, target, manifestPath,
+                Encoding.UTF8.GetBytes(manifestJson), "AchievementSync: update restoration manifest", remote, cancellationToken).ConfigureAwait(false);
+            commitUrl = result.CommitUrl;
+        }
+
+        return new GitHubPushResult(pushedChanges > 0 || commitUrl is not null, commitUrl,
+            pushedChanges, newUnlocks);
+    }
+
+    private async Task<string> GetBranchHeadAsync(
+        string token,
+        GitHubSyncTarget target,
+        CancellationToken cancellationToken)
+    {
+        using var referenceResponse = await SendAsync(HttpMethod.Get, RefPath(target), token, null, cancellationToken).ConfigureAwait(false);
+        using var reference = await GitHubDeviceFlowClient.ReadJsonAsync(referenceResponse, cancellationToken).ConfigureAwait(false);
+        return GitHubDeviceFlowClient.RequiredString(reference.RootElement.GetProperty("object"), "sha");
+    }
+
+    private static void ValidateWritablePublicRepository(GitHubRepository repository, GitHubSyncTarget target)
+    {
+        if (!string.Equals(repository.FullName, $"{target.Owner}/{target.Repository}", StringComparison.OrdinalIgnoreCase))
+            throw new GitHubApiException("GitHub redirected the repository name. Verify the owner and repository again.");
+        if (!repository.CanPush) throw new GitHubApiException("The connected GitHub account does not have push access to this repository.");
+        if (repository.IsPrivate) throw new GitHubApiException("AchievementSync writes only to public repositories. Choose a public fork.");
+    }
+
+    private async Task<RemoteContentsFile?> ReadContentsFileAsync(
+        string token,
+        GitHubSyncTarget target,
+        string repositoryPath,
+        CancellationToken cancellationToken)
+    {
+        ValidateContentsApiPath(repositoryPath);
+        var path = $"repos/{Escape(target.Owner)}/{Escape(target.Repository)}/contents/{EscapePath(repositoryPath)}?ref={Uri.EscapeDataString(target.Branch)}";
+        using var response = await SendAsync(HttpMethod.Get, path, token, null, cancellationToken, allowNotFound: true).ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.NotFound) return null;
+        using var json = await GitHubDeviceFlowClient.ReadJsonAsync(response, cancellationToken).ConfigureAwait(false);
+        var root = json.RootElement;
+        if (GitHubDeviceFlowClient.OptionalString(root, "type") != "file")
+            throw new GitHubApiException("The requested repository path is not a regular file.");
+
+        var sha = GitHubDeviceFlowClient.RequiredString(root, "sha");
+        var encoding = GitHubDeviceFlowClient.OptionalString(root, "encoding");
+        if (encoding == "none") return new RemoteContentsFile(sha, null);
+        if (encoding != "base64") throw new GitHubApiException("GitHub returned an unsupported file encoding.");
+        var encoded = GitHubDeviceFlowClient.RequiredString(root, "content").Replace("\n", "").Replace("\r", "");
+        try { return new RemoteContentsFile(sha, Convert.FromBase64String(encoded)); }
+        catch (FormatException exception) { throw new GitHubApiException("GitHub returned invalid Base64 file content.", exception); }
+    }
+
+    private async Task<GitHubContentsWriteResult> PutContentsApiFileAsync(
+        string token,
+        GitHubSyncTarget target,
+        string repositoryPath,
+        byte[] content,
+        string message,
+        RemoteContentsFile? remote,
+        CancellationToken cancellationToken)
+    {
+        ValidateContentsApiPath(repositoryPath);
+        if (content.LongLength > 100L * 1024 * 1024)
+            throw new GitHubApiException("GitHub's repository contents API does not support files larger than 100 MB.");
+
+        var body = new Dictionary<string, object?>
+        {
+            ["message"] = message,
+            ["content"] = Convert.ToBase64String(content),
+            ["branch"] = target.Branch
+        };
+        if (remote is not null) body["sha"] = remote.Sha;
+        var path = $"repos/{Escape(target.Owner)}/{Escape(target.Repository)}/contents/{EscapePath(repositoryPath)}";
+
+        // Every Contents API write is its own commit on the branch. Many quick writes (a bulk sync or a backup of
+        // hundreds of files) can collide with each other, with a push-triggered workflow, or with GitHub's burst
+        // rate limit. Retry those cases a few times instead of reporting the file as failed straight away.
+        const int maxAttempts = 4;
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                using var response = await SendAsync(HttpMethod.Put, path, token, body, cancellationToken).ConfigureAwait(false);
+                using var json = await GitHubDeviceFlowClient.ReadJsonAsync(response, cancellationToken).ConfigureAwait(false);
+                var commit = json.RootElement.GetProperty("commit");
+                var commitSha = GitHubDeviceFlowClient.RequiredString(commit, "sha");
+                var commitUrl = GitHubDeviceFlowClient.OptionalString(commit, "html_url")
+                    ?? $"https://github.com/{target.Owner}/{target.Repository}/commit/{commitSha}";
+                return new GitHubContentsWriteResult(commitSha, commitUrl);
+            }
+            catch (GitHubRateLimitException exception) when (attempt < maxAttempts)
+            {
+                var wait = exception.RetryAfter ?? TimeSpan.FromSeconds(15 * attempt);
+                if (wait < TimeSpan.FromSeconds(2)) wait = TimeSpan.FromSeconds(2);
+                if (wait > TimeSpan.FromSeconds(90)) wait = TimeSpan.FromSeconds(90);
+                await Task.Delay(wait, cancellationToken).ConfigureAwait(false);
+            }
+            catch (GitHubConcurrentUpdateException) when (attempt < maxAttempts)
+            {
+                // HTTP 409/422: either the branch tip moved because of some other commit, or this very file changed.
+                // Retrying is only safe in the first case; if the file itself changed, the caller must re-merge.
+                var current = await ReadContentsFileAsync(token, target, repositoryPath, cancellationToken).ConfigureAwait(false);
+                if (!string.Equals(current?.Sha, remote?.Sha, StringComparison.Ordinal)) throw;
+                await Task.Delay(TimeSpan.FromMilliseconds(750 * attempt), cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static string EscapePath(string path) => string.Join('/', path.Split('/').Select(Escape));
+
+    private static void ValidateContentsApiPath(string repositoryPath)
+    {
+        if (!IsSafeRepositoryRelativePath(repositoryPath))
+            throw new InvalidDataException("The GitHub Contents API path is invalid.");
+
+        var segments = repositoryPath.Split('/');
+        var validAppIdPath = segments.Length >= 3
+            && segments[0] == "AppID"
+            && AppIdValidator.IsValid(segments[1]);
+        var validUnmappedPlatformSavePath = segments.Length >= 7
+            && segments[0] == "AppID"
+            && segments[1] == "_platforms"
+            && segments[5] == "save"
+            && segments.Skip(2).Take(3).All(IsSafeRepositorySegment);
+        var validUnmappedPlatformManifestPath = segments.Length == 6
+            && segments[0] == "AppID"
+            && segments[1] == "_platforms"
+            && segments[5] == "restoration-manifest.json"
+            && segments.Skip(2).Take(3).All(IsSafeRepositorySegment);
+        var validPlatformSavePath = segments.Length >= 6
+            && segments[0] == "PlatformSave"
+            && segments[4] == "save"
+            && segments.Skip(1).Take(3).All(IsSafeRepositorySegment);
+        var validPlatformManifestPath = segments.Length == 5
+            && segments[0] == "PlatformSave"
+            && segments[4] == "restoration-manifest.json"
+            && segments.Skip(1).Take(3).All(IsSafeRepositorySegment);
+        if (!validAppIdPath && !validUnmappedPlatformSavePath && !validUnmappedPlatformManifestPath
+            && !validPlatformSavePath && !validPlatformManifestPath)
+            throw new InvalidDataException("The GitHub Contents API path must remain inside an AppID or platform-save folder.");
+    }
+
+    private sealed record RemoteContentsFile(string Sha, byte[]? Content);
+    private sealed record GitHubContentsWriteResult(string CommitSha, string CommitUrl);
+
     /// <summary>
-    /// Pushes viewer-compatible achievement JSON and empty marker files in a single non-forced commit.
-    /// Achievement JSON is merged with the remote file (remote unlocks are preserved); unchanged files
-    /// are skipped. Per-file failures are collected in the report instead of aborting the whole sync.
+    /// Pushes viewer-compatible achievement JSON and empty marker files. Fine-grained PATs use a single
+    /// non-forced Git database commit; OAuth writes files serially through the Contents API. Achievement
+    /// JSON is merged with remote data and per-file failures are reported without aborting the full sync.
     /// </summary>
     public async Task<BulkSyncResult> PushBulkAsync(
         string token,
@@ -211,6 +425,9 @@ public sealed class GitHubAchievementSyncClient
         CancellationToken cancellationToken = default)
     {
         ValidateTarget(target);
+        if (UsesContentsApi(token))
+            return await PushBulkWithContentsApiAsync(token, target, achievementFiles, cancellationToken).ConfigureAwait(false);
+        EnsureGitBlobWriteToken(token);
         var files = achievementFiles.ToArray();
         var repository = await GetRepositoryAsync(token, target.Owner, target.Repository, cancellationToken).ConfigureAwait(false);
         if (!string.Equals(repository.FullName, $"{target.Owner}/{target.Repository}", StringComparison.OrdinalIgnoreCase))
@@ -343,11 +560,114 @@ public sealed class GitHubAchievementSyncClient
             achievementFilesPushed, achievementFilesUnchanged, achievementFilesFailed, entries);
     }
 
+    private async Task<BulkSyncResult> PushBulkWithContentsApiAsync(
+        string token,
+        GitHubSyncTarget target,
+        IEnumerable<AchievementExportFile> achievementFiles,
+        CancellationToken cancellationToken)
+    {
+        var files = achievementFiles.ToArray();
+        var repository = await GetRepositoryAsync(token, target.Owner, target.Repository, cancellationToken).ConfigureAwait(false);
+        ValidateWritablePublicRepository(repository, target);
+
+        var entries = new List<BulkSyncEntry>();
+        var pushed = 0;
+        var unchanged = 0;
+        var failed = 0;
+        string? commitUrl = null;
+        foreach (var file in files.OrderBy(file => file.AppId, StringComparer.Ordinal).ThenBy(file => file.RelativePath, StringComparer.Ordinal))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                ValidateExportFilePath(file.RelativePath, file.AppId);
+                var remote = await ReadContentsFileAsync(token, target, file.RelativePath, cancellationToken).ConfigureAwait(false);
+                if (file.RelativePath.EndsWith("achievements.json", StringComparison.Ordinal))
+                {
+                    if (remote is { Content: null })
+                        throw new GitHubApiException("The remote achievement file is too large to merge safely through OAuth.");
+                    var remoteJson = remote is null ? null : Encoding.UTF8.GetString(remote.Content!);
+                    var merged = remoteJson is null ? file.Json : AchievementJsonMerge.Merge(file.Json, remoteJson);
+                    if (remoteJson is not null && AchievementJsonMerge.SemanticallyEqual(remoteJson, merged))
+                    {
+                        unchanged++;
+                        entries.Add(new BulkSyncEntry(file.AppId, "unchanged", "achievements.json is up to date"));
+                        continue;
+                    }
+
+                    var result = await PutContentsApiFileAsync(token, target, file.RelativePath,
+                        Encoding.UTF8.GetBytes(merged), "AchievementSync: sync achievement data", remote, cancellationToken).ConfigureAwait(false);
+                    commitUrl = result.CommitUrl;
+                    pushed++;
+                    entries.Add(new BulkSyncEntry(file.AppId, "pushed",
+                        $"achievements.json committed ({AchievementJsonMerge.CountNewUnlocks(remoteJson, merged):N0} new unlock(s) merged with remote)"));
+                }
+                else
+                {
+                    var content = Encoding.UTF8.GetBytes(file.Json);
+                    if (remote?.Content is { } remoteBytes && remoteBytes.AsSpan().SequenceEqual(content))
+                    {
+                        unchanged++;
+                        entries.Add(new BulkSyncEntry(file.AppId, "unchanged", $"{Path.GetFileName(file.RelativePath)} is up to date"));
+                        continue;
+                    }
+
+                    var result = await PutContentsApiFileAsync(token, target, file.RelativePath,
+                        content, "AchievementSync: sync achievement data", remote, cancellationToken).ConfigureAwait(false);
+                    commitUrl = result.CommitUrl;
+                    pushed++;
+                    entries.Add(new BulkSyncEntry(file.AppId, "pushed", $"{Path.GetFileName(file.RelativePath)} committed"));
+                }
+            }
+            catch (Exception exception) when (exception is GitHubApiException or InvalidDataException or IOException or ArgumentException)
+            {
+                failed++;
+                entries.Add(new BulkSyncEntry(file.AppId, "failed", $"{Path.GetFileName(file.RelativePath)}: {exception.Message}"));
+            }
+        }
+
+        var appIds = files
+            .Where(file => AppIdValidator.IsValid(file.AppId)
+                && string.Equals(file.RelativePath, $"AppID/{file.AppId}/achievements.json", StringComparison.Ordinal))
+            .Select(file => file.AppId)
+            .Distinct(StringComparer.Ordinal)
+            .Order(StringComparer.Ordinal);
+        foreach (var appId in appIds)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var manifestPath = $"AppID/{appId}/restoration-manifest.json";
+            try
+            {
+                var remote = await ReadContentsFileAsync(token, target, manifestPath, cancellationToken).ConfigureAwait(false);
+                if (remote is { Content: null })
+                    throw new GitHubApiException("The remote restoration manifest is too large to merge safely through OAuth.");
+                var existingJson = remote is null ? null : Encoding.UTF8.GetString(remote.Content!);
+                var manifestJson = BuildAchievementRestorationManifest(appId, existingJson).ToJson();
+                if (string.Equals(existingJson, manifestJson, StringComparison.Ordinal))
+                {
+                    entries.Add(new BulkSyncEntry(appId, "unchanged", "restoration-manifest.json is up to date"));
+                    continue;
+                }
+
+                var result = await PutContentsApiFileAsync(token, target, manifestPath,
+                    Encoding.UTF8.GetBytes(manifestJson), "AchievementSync: update restoration manifest", remote, cancellationToken).ConfigureAwait(false);
+                commitUrl = result.CommitUrl;
+                entries.Add(new BulkSyncEntry(appId, "pushed", "restoration-manifest.json committed"));
+            }
+            catch (Exception exception) when (exception is GitHubApiException or IOException or ArgumentException)
+            {
+                failed++;
+                entries.Add(new BulkSyncEntry(appId, "failed", $"restoration-manifest.json: {exception.Message}"));
+            }
+        }
+
+        return new BulkSyncResult(commitUrl is not null, commitUrl, pushed, unchanged, failed, entries);
+    }
+
     /// <summary>
-    /// Pushes one commit containing the achievements.json, the discovered save files, and the restoration
-    /// manifest for each AppID. Save files are skipped when the remote manifest already records the same
-    /// SHA-256; achievements.json files are merged with the remote file (remote unlocks preserved). Only
-    /// AppID-scoped paths are ever written. Per-file failures are reported without aborting the sync.
+    /// Pushes achievements.json, discovered saves, and restoration manifests. Fine-grained PATs use one
+    /// Git database commit; OAuth writes files serially through the Contents API. Files already recorded
+    /// with the same SHA-256 are skipped, and achievement unlocks are merged without downgrades.
     /// </summary>
     public async Task<SaveBackupResult> PushSaveBackupAsync(
         string token,
@@ -357,6 +677,9 @@ public sealed class GitHubAchievementSyncClient
         CancellationToken cancellationToken = default)
     {
         ValidateTarget(target);
+        if (UsesContentsApi(token))
+            return await PushSaveBackupWithContentsApiAsync(token, target, plans, progress, cancellationToken).ConfigureAwait(false);
+        EnsureGitBlobWriteToken(token);
 
         var totalFiles = plans.Sum(plan => plan.Items.Count + 1); // one extra slot per plan for the manifest
         var totalBytes = plans.Sum(plan => plan.Manifest.Saves.Sum(s => s.Size)); // Content is lazy now
@@ -419,6 +742,7 @@ public sealed class GitHubAchievementSyncClient
             // Phase B: classify items and detect no-ops. SHA-256 comes from discovery (stored on the item),
             // so no re-hashing or byte loading happens here. Items needing upload are queued for Phase C.
             var toUpload = new List<SaveBackupItem>();
+            var successfullyStoredPaths = new HashSet<string>(StringComparer.Ordinal);
             foreach (var item in plan.Items.OrderBy(item => item.RepoPath, StringComparer.Ordinal))
             {
                 try
@@ -459,6 +783,7 @@ public sealed class GitHubAchievementSyncClient
                     var sha256 = item.Sha256;
                     if (remoteSaves.TryGetValue(item.RepoPath, out var recorded) && string.Equals(recorded, sha256, StringComparison.OrdinalIgnoreCase))
                     {
+                        successfullyStoredPaths.Add(item.RepoPath);
                         unchanged++;
                         report.Add($"{plan.AppId} — {item.RepoPath} unchanged");
                         filesProcessed++;
@@ -492,14 +817,12 @@ public sealed class GitHubAchievementSyncClient
                     {
                         try
                         {
+                            progress?.Report(new SaveBackupProgress(filesProcessed, totalFiles, bytesProcessed, totalBytes,
+                                $"Uploading save file {Path.GetFileName(item.SourcePath)}…"));
                             byte[] content;
                             try
                             {
-                                await using var stream = new FileStream(item.SourcePath, FileMode.Open, FileAccess.Read, FileShare.Read,
-                                    256 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
-                                using var buffer = new MemoryStream();
-                                await stream.CopyToAsync(buffer, ct).ConfigureAwait(false);
-                                content = buffer.ToArray();
+                                content = await ReadSaveFileBytesAsync(item.SourcePath, ct).ConfigureAwait(false);
                             }
                             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                             {
@@ -522,6 +845,7 @@ public sealed class GitHubAchievementSyncClient
                 {
                     if (blobShaOf.TryGetValue(item, out var saveSha) && saveSha is not null)
                     {
+                        successfullyStoredPaths.Add(item.RepoPath);
                         treeEntries.Add(new { path = item.RepoPath, mode = "100644", type = "blob", sha = saveSha });
                         pushed++;
                         report.Add($"{plan.AppId} — {item.RepoPath} pushed");
@@ -541,7 +865,7 @@ public sealed class GitHubAchievementSyncClient
             try
             {
                 var mergedSaves = (remoteManifest?.Saves ?? [])
-                    .Concat(plan.Manifest.Saves)
+                    .Concat(plan.Manifest.Saves.Where(entry => successfullyStoredPaths.Contains(entry.RepoPath)))
                     .GroupBy(entry => entry.RepoPath, StringComparer.Ordinal)
                     .Select(group => group.Last())
                     .OrderBy(entry => entry.RepoPath, StringComparer.Ordinal)
@@ -610,6 +934,199 @@ public sealed class GitHubAchievementSyncClient
         return new SaveBackupResult(true,
             $"https://github.com/{target.Owner}/{target.Repository}/commit/{newCommitSha}",
             pushed, unchanged, failed, report);
+    }
+
+    private async Task<SaveBackupResult> PushSaveBackupWithContentsApiAsync(
+        string token,
+        GitHubSyncTarget target,
+        IReadOnlyList<SaveBackupPlan> plans,
+        IProgress<SaveBackupProgress>? progress,
+        CancellationToken cancellationToken)
+    {
+        var totalFiles = plans.Sum(plan => plan.Items.Count + 1);
+        var totalBytes = plans.Sum(plan => plan.Manifest.Saves.Sum(save => save.Size));
+        var filesProcessed = 0;
+        long bytesProcessed = 0;
+        progress?.Report(new SaveBackupProgress(0, totalFiles, 0, totalBytes, "Preparing OAuth backup plan…"));
+
+        var repository = await GetRepositoryAsync(token, target.Owner, target.Repository, cancellationToken).ConfigureAwait(false);
+        ValidateWritablePublicRepository(repository, target);
+        var remoteManifests = new ConcurrentDictionary<string, RestorationManifest>(StringComparer.OrdinalIgnoreCase);
+        await Task.WhenAll(plans.Select(async plan =>
+        {
+            var folder = plan.EffectiveRepositoryFolder;
+            try
+            {
+                ValidateBackupFolder(folder);
+                var remoteFile = await ReadContentsFileAsync(token, target, $"{folder}/restoration-manifest.json", cancellationToken).ConfigureAwait(false);
+                if (remoteFile?.Content is { } content)
+                {
+                    var manifest = RestorationManifest.FromJson(Encoding.UTF8.GetString(content));
+                    if (manifest is not null) remoteManifests[folder] = manifest;
+                }
+                else if (remoteFile is not null)
+                {
+                    remoteManifests[folder] = RestorationManifest.Create(plan.AppId, "json", null, null, [], folder);
+                }
+            }
+            catch (Exception exception) when (exception is GitHubApiException or IOException or ArgumentException or InvalidDataException)
+            {
+                remoteManifests[folder] = RestorationManifest.Create(plan.AppId, "json", null, null, [], folder);
+            }
+        })).ConfigureAwait(false);
+
+        var report = new List<string>();
+        var pushed = 0;
+        var unchanged = 0;
+        var failed = 0;
+        string? commitUrl = null;
+        foreach (var plan in plans.OrderBy(plan => plan.AppId, StringComparer.Ordinal))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var folder = plan.EffectiveRepositoryFolder;
+            ValidateBackupFolder(folder);
+            var remoteManifest = remoteManifests.GetValueOrDefault(folder);
+            var remoteSaves = remoteManifest?.Saves
+                .GroupBy(save => save.RepoPath, StringComparer.Ordinal)
+                .ToDictionary(group => group.Key, group => group.First().Sha256, StringComparer.Ordinal)
+                ?? new Dictionary<string, string>(StringComparer.Ordinal);
+            var successfullyStoredPaths = new HashSet<string>(StringComparer.Ordinal);
+
+            foreach (var item in plan.Items.OrderBy(item => item.RepoPath, StringComparer.Ordinal))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                progress?.Report(new SaveBackupProgress(filesProcessed, totalFiles, bytesProcessed, totalBytes,
+                    $"Uploading {Path.GetFileName(item.SourcePath)} for {plan.AppId}…"));
+                try
+                {
+                    if (string.IsNullOrEmpty(item.RepoPath)
+                        || !item.RepoPath.StartsWith(folder + "/", StringComparison.Ordinal)
+                        || item.RepoPath.Contains("..", StringComparison.Ordinal))
+                        throw new InvalidDataException("A backup item contained a path outside its backup folder.");
+
+                    if (string.Equals(item.RepoPath, $"AppID/{plan.AppId}/achievements.json", StringComparison.Ordinal))
+                    {
+                        var remote = await ReadContentsFileAsync(token, target, item.RepoPath, cancellationToken).ConfigureAwait(false);
+                        if (remote is { Content: null })
+                            throw new GitHubApiException("The remote achievement file is too large to merge safely through OAuth.");
+                        var remoteJson = remote is null ? null : Encoding.UTF8.GetString(remote.Content!);
+                        var localJson = item.Content is not null
+                            ? Encoding.UTF8.GetString(item.Content)
+                            : await File.ReadAllTextAsync(item.SourcePath, cancellationToken).ConfigureAwait(false);
+                        var merged = remoteJson is null ? localJson : AchievementJsonMerge.Merge(localJson, remoteJson);
+                        if (remoteJson is not null && AchievementJsonMerge.SemanticallyEqual(remoteJson, merged))
+                        {
+                            unchanged++;
+                            report.Add($"{plan.AppId} — achievements.json unchanged");
+                        }
+                        else
+                        {
+                            var result = await PutContentsApiFileAsync(token, target, item.RepoPath, Encoding.UTF8.GetBytes(merged),
+                                "AchievementSync: back up achievement data", remote, cancellationToken).ConfigureAwait(false);
+                            commitUrl = result.CommitUrl;
+                            pushed++;
+                            report.Add($"{plan.AppId} — achievements.json pushed");
+                        }
+
+                        filesProcessed++;
+                        bytesProcessed += item.Content?.Length ?? 0;
+                        progress?.Report(new SaveBackupProgress(filesProcessed, totalFiles, bytesProcessed, totalBytes,
+                            $"{filesProcessed}/{totalFiles} files: {plan.AppId}"));
+                        continue;
+                    }
+
+                    if (!item.RepoPath.StartsWith(folder + "/save/", StringComparison.Ordinal))
+                        throw new InvalidDataException("A backup item contained an unexpected path.");
+
+                    if (remoteSaves.TryGetValue(item.RepoPath, out var recorded)
+                        && string.Equals(recorded, item.Sha256, StringComparison.OrdinalIgnoreCase))
+                    {
+                        successfullyStoredPaths.Add(item.RepoPath);
+                        unchanged++;
+                        report.Add($"{plan.AppId} — {item.RepoPath} unchanged");
+                        filesProcessed++;
+                        bytesProcessed += item.SizeBytes;
+                        progress?.Report(new SaveBackupProgress(filesProcessed, totalFiles, bytesProcessed, totalBytes,
+                            $"{filesProcessed}/{totalFiles} files: {plan.AppId}"));
+                        continue;
+                    }
+
+                    var remoteSave = await ReadContentsFileAsync(token, target, item.RepoPath, cancellationToken).ConfigureAwait(false);
+                    var content = item.Content ?? await ReadSaveFileBytesAsync(item.SourcePath, cancellationToken).ConfigureAwait(false);
+                    var actualSha = Convert.ToHexString(SHA256.HashData(content));
+                    if (!string.Equals(actualSha, item.Sha256, StringComparison.OrdinalIgnoreCase))
+                        throw new IOException("The save changed during backup. Retry after the game finishes writing it.");
+                    var upload = await PutContentsApiFileAsync(token, target, item.RepoPath, content,
+                        "AchievementSync: back up game saves", remoteSave, cancellationToken).ConfigureAwait(false);
+                    commitUrl = upload.CommitUrl;
+                    successfullyStoredPaths.Add(item.RepoPath);
+                    pushed++;
+                    report.Add($"{plan.AppId} — {item.RepoPath} pushed");
+                    filesProcessed++;
+                    bytesProcessed += item.SizeBytes;
+                    progress?.Report(new SaveBackupProgress(filesProcessed, totalFiles, bytesProcessed, totalBytes,
+                        $"{filesProcessed}/{totalFiles} files: {plan.AppId}"));
+                }
+                catch (Exception exception) when (exception is GitHubApiException or InvalidDataException or IOException or ArgumentException)
+                {
+                    failed++;
+                    report.Add($"{plan.AppId} — {item.RepoPath} failed: {exception.Message}");
+                    filesProcessed++;
+                    bytesProcessed += item.SizeBytes;
+                    progress?.Report(new SaveBackupProgress(filesProcessed, totalFiles, bytesProcessed, totalBytes,
+                        $"{filesProcessed}/{totalFiles} files: {plan.AppId}"));
+                }
+            }
+
+            try
+            {
+                var mergedSaves = (remoteManifest?.Saves ?? [])
+                    .Concat(plan.Manifest.Saves.Where(save => successfullyStoredPaths.Contains(save.RepoPath)))
+                    .GroupBy(save => save.RepoPath, StringComparer.Ordinal)
+                    .Select(group => group.Last())
+                    .OrderBy(save => save.RepoPath, StringComparer.Ordinal)
+                    .ToArray();
+                var mergedManifest = plan.Manifest with
+                {
+                    AchievementSourcePath = plan.Manifest.AchievementSourcePath ?? remoteManifest?.AchievementSourcePath,
+                    AchievementSourceName = plan.Manifest.AchievementSourceName ?? remoteManifest?.AchievementSourceName,
+                    Saves = mergedSaves,
+                    RepositoryFolder = folder
+                };
+                var manifestPath = $"{folder}/restoration-manifest.json";
+                var currentRemoteManifest = await ReadContentsFileAsync(token, target, manifestPath, cancellationToken).ConfigureAwait(false);
+                if (currentRemoteManifest is { Content: null })
+                    throw new GitHubApiException("The remote restoration manifest is too large to merge safely through OAuth.");
+                var currentManifestText = currentRemoteManifest is null ? null : Encoding.UTF8.GetString(currentRemoteManifest.Content!);
+                var manifestText = mergedManifest.ToJson();
+                if (string.Equals(currentManifestText, manifestText, StringComparison.Ordinal))
+                {
+                    unchanged++;
+                    report.Add($"{plan.AppId} — restoration-manifest.json unchanged");
+                }
+                else
+                {
+                    var result = await PutContentsApiFileAsync(token, target, manifestPath, Encoding.UTF8.GetBytes(manifestText),
+                        "AchievementSync: update restoration manifest", currentRemoteManifest, cancellationToken).ConfigureAwait(false);
+                    commitUrl = result.CommitUrl;
+                    pushed++;
+                    report.Add($"{plan.AppId} — restoration-manifest.json pushed");
+                }
+            }
+            catch (Exception exception) when (exception is GitHubApiException or IOException or ArgumentException or InvalidDataException)
+            {
+                failed++;
+                report.Add($"{plan.AppId} — restoration-manifest.json failed: {exception.Message}");
+            }
+
+            filesProcessed++;
+            progress?.Report(new SaveBackupProgress(filesProcessed, totalFiles, bytesProcessed, totalBytes,
+                $"{filesProcessed}/{totalFiles} files: {plan.AppId} manifest done"));
+        }
+
+        progress?.Report(new SaveBackupProgress(totalFiles, totalFiles, totalBytes, totalBytes,
+            commitUrl is null ? "Nothing to upload" : "OAuth backup pushed"));
+        return new SaveBackupResult(commitUrl is not null, commitUrl, pushed, unchanged, failed, report);
     }
 
     /// <summary>Reads one AppID's backup from the repository: the manifest, achievements.json, and every save file.</summary>
@@ -787,14 +1304,28 @@ public sealed class GitHubAchievementSyncClient
     }
 
     private static readonly HttpMethod GetMethod = HttpMethod.Get;
-    private static readonly TimeSpan[] RetryDelays = [TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(4), TimeSpan.FromSeconds(8)];
+    private static readonly TimeSpan[] RetryDelays = [TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(12)];
+
+    /// <summary>
+    /// Reads a save file for upload. A running game (or a cloud-sync client) often still has the file open for
+    /// writing; the default share mode would make that a sharing violation, so allow other writers and deleters.
+    /// </summary>
+    private static async Task<byte[]> ReadSaveFileBytesAsync(string path, CancellationToken cancellationToken)
+    {
+        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete, 256 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        using var buffer = new MemoryStream();
+        await stream.CopyToAsync(buffer, cancellationToken).ConfigureAwait(false);
+        return buffer.ToArray();
+    }
 
     /// <summary>Classify an exception as transient (eligible for retry).</summary>
     private static bool IsTransient(Exception exception)
     {
         // HttpRequestException wraps IOException / SocketException; 5xx / 429 / 408 all surface as ApiException here handled inside SendAsync.
         return exception is HttpRequestException or IOException or InvalidOperationException
-            or TaskCanceledException or TimeoutException or System.Net.Sockets.SocketException;
+            or TaskCanceledException or TimeoutException or System.Net.Sockets.SocketException
+            or GitHubRateLimitException;
     }
 
     private async Task<string> CreateBlobAsync(string token, GitHubSyncTarget target, string content, string encoding, CancellationToken cancellationToken)
@@ -812,14 +1343,15 @@ public sealed class GitHubAchievementSyncClient
                 using var blob = await GitHubDeviceFlowClient.ReadJsonAsync(blobResponse, cancellationToken).ConfigureAwait(false);
                 return GitHubDeviceFlowClient.RequiredString(blob.RootElement, "sha");
             }
-            catch (Exception exception) when (IsTransient(exception) && attempt < RetryDelays.Length && !cancellationToken.IsCancellationRequested)
+            catch (Exception exception) when (IsTransient(exception) && !cancellationToken.IsCancellationRequested)
             {
                 lastError = exception;
+                if (attempt >= RetryDelays.Length) break;
                 await Task.Delay(RetryDelays[attempt], cancellationToken).ConfigureAwait(false);
             }
         }
 
-        throw new GitHubApiException($"The GitHub restore remote closed the connection while uploading a blob. Last error: {lastError?.Message ?? "unknown"}. Please try the backup again.");
+        throw new GitHubApiException($"GitHub could not finish a file upload after retrying. Completed files remain backed up; retry the save backup. Last error: {lastError?.GetType().Name ?? "unknown"}.");
     }
 
     private async Task<string?> ReadAchievementFileAsync(
@@ -861,11 +1393,46 @@ public sealed class GitHubAchievementSyncClient
         if (!response.IsSuccessStatusCode && !(allowNotFound && response.StatusCode == HttpStatusCode.NotFound))
         {
             var status = (int)response.StatusCode;
+            var requestId = response.Headers.TryGetValues("X-GitHub-Request-Id", out var requestIds)
+                ? requestIds.FirstOrDefault(value => !string.IsNullOrWhiteSpace(value))
+                : null;
+            requestId = SanitizeRequestId(requestId);
+            TimeSpan? retryAfter = null;
+            if (response.Headers.RetryAfter is { } retryHeader)
+            {
+                if (retryHeader.Delta is { } retryDelta) retryAfter = retryDelta;
+                else if (retryHeader.Date is { } retryDate) retryAfter = retryDate - DateTimeOffset.UtcNow;
+            }
+            var isRateLimited = status == 429;
+            if (status == 403)
+            {
+                // GitHub reports secondary (burst) rate limits as HTTP 403, so look at the body as well.
+                try
+                {
+                    var errorBody = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+                    isRateLimited = retryAfter is not null
+                        || errorBody.Contains("rate limit", StringComparison.OrdinalIgnoreCase)
+                        || errorBody.Contains("abuse detection", StringComparison.OrdinalIgnoreCase);
+                }
+                catch (Exception exception) when (exception is HttpRequestException or IOException or TaskCanceledException) { }
+            }
             response.Dispose();
+            if (isRateLimited)
+                throw new GitHubRateLimitException(
+                    "GitHub is temporarily rate limiting these requests. Wait a minute, then retry.", retryAfter);
             if (status == 409 || status == 422)
                 throw new GitHubConcurrentUpdateException("GitHub rejected the update because the branch changed or the repository no longer matches the preview. Refresh and preview again.");
             if (status == 401)
-                throw new GitHubAuthorizationException("GitHub rejected the saved sign-in. It may have expired or been revoked; connect your account again.");
+            {
+                var requestReference = requestId is null ? string.Empty : $" Request reference: {requestId}.";
+                var endpoint = GetSafeEndpointName(relativePath);
+                if (endpoint == "user profile access")
+                    throw new GitHubAuthorizationException(
+                        $"GitHub rejected the saved sign-in during {method.Method} {endpoint} (HTTP 401). Connect again and retry.{requestReference}");
+
+                throw new GitHubApiException(
+                    $"GitHub rejected repository access during {method.Method} {endpoint} (HTTP 401). The saved credential was kept. Confirm OAuth granted the repo scope or the fine-grained token has Contents: read and write access to the selected repository.{requestReference}");
+            }
             if (status == 403)
                 throw new GitHubApiException("GitHub denied this request. Check that your account can write public repositories and that the selected repository is public.");
             if (status == 404)
@@ -873,6 +1440,33 @@ public sealed class GitHubAchievementSyncClient
             throw new GitHubApiException($"GitHub returned HTTP {status}. Check repository access and try again.");
         }
         return response;
+    }
+
+    private static string GetSafeEndpointName(string relativePath)
+    {
+        if (relativePath.Contains("/git/blobs", StringComparison.OrdinalIgnoreCase)) return "git blob upload";
+        if (relativePath.Contains("/git/trees", StringComparison.OrdinalIgnoreCase)) return "git tree update";
+        if (relativePath.Contains("/git/commits", StringComparison.OrdinalIgnoreCase)) return "git commit update";
+        if (relativePath.Contains("/git/refs", StringComparison.OrdinalIgnoreCase)
+            || relativePath.Contains("/git/ref/", StringComparison.OrdinalIgnoreCase)) return "git reference update";
+        if (relativePath.Contains("/contents/", StringComparison.OrdinalIgnoreCase)) return "repository content access";
+        if (relativePath.Equals("user", StringComparison.OrdinalIgnoreCase)
+            || relativePath.EndsWith("/user", StringComparison.OrdinalIgnoreCase)) return "user profile access";
+        if (relativePath.StartsWith("repos/", StringComparison.OrdinalIgnoreCase)) return "repository access";
+        return "GitHub API request";
+    }
+
+    private static string? SanitizeRequestId(string? requestId)
+    {
+        if (string.IsNullOrWhiteSpace(requestId)) return null;
+        var safe = new string(requestId.Where(character => char.IsAsciiLetterOrDigit(character) || character == '-').Take(64).ToArray());
+        return safe.Length == 0 ? null : safe;
+    }
+
+    private static void EnsureGitBlobWriteToken(string token)
+    {
+        if (!IsFineGrainedPersonalAccessToken(token))
+            throw new GitHubApiException(GitHubWriteCredentialRequirement);
     }
 
     private static int CountAchievements(string json)
@@ -929,11 +1523,15 @@ public sealed class GitHubAchievementSyncClient
         var validAppId = segments.Length == 2
             && segments[0] == "AppID"
             && AppIdValidator.IsValid(segments[1]);
+        var validUnmappedPlatformSave = segments.Length == 5
+            && segments[0] == "AppID"
+            && segments[1] == "_platforms"
+            && segments.Skip(2).All(IsSafeRepositorySegment);
         var validPlatformSave = segments.Length == 4
             && segments[0] == "PlatformSave"
             && segments.Skip(1).All(IsSafeRepositorySegment);
-        if (!validAppId && !validPlatformSave)
-            throw new InvalidDataException("A backup folder must be AppID/<id> or PlatformSave/<platform>/<root>/<game>.");
+        if (!validAppId && !validUnmappedPlatformSave && !validPlatformSave)
+            throw new InvalidDataException("A backup folder must be AppID/<id>, AppID/_platforms/<platform>/<root>/<game>, or a legacy PlatformSave/<platform>/<root>/<game> path.");
     }
 
     private static bool IsSafeRepositoryRelativePath(string path) =>
@@ -975,7 +1573,8 @@ public sealed class GitHubAchievementSyncClient
 
 public sealed record GitHubAccount(string Login, string? DisplayName, string? AvatarUrl, IReadOnlySet<string> OAuthScopes)
 {
-    public bool HasPublicRepositoryAccess => OAuthScopes.Contains("public_repo");
+    public bool HasPublicRepositoryAccess => OAuthScopes.Contains("public_repo") || OAuthScopes.Contains("repo");
+    public bool HasRepositoryWriteAccess => OAuthScopes.Contains("repo");
 }
 public sealed record GitHubRepository(string FullName, string DefaultBranch, bool CanPush, bool IsPrivate);
 public sealed record GitHubSyncTarget(string Owner, string Repository, string Branch);
@@ -984,3 +1583,7 @@ public sealed record GitHubSyncPreview(GitHubSyncTarget Target, string BaseCommi
 public sealed record GitHubPushResult(bool Pushed, string? CommitUrl, int UpdatedFiles, int NewUnlocks);
 public class GitHubApiException(string message, Exception? innerException = null) : Exception(message, innerException);
 public sealed class GitHubConcurrentUpdateException(string message) : GitHubApiException(message);
+public sealed class GitHubRateLimitException(string message, TimeSpan? retryAfter = null) : GitHubApiException(message)
+{
+    public TimeSpan? RetryAfter { get; } = retryAfter;
+}

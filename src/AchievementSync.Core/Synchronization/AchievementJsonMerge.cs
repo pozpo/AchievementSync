@@ -25,7 +25,7 @@ public static class AchievementJsonMerge
             var current = localEntry.Value;
             var unlocked = (remote?.Earned ?? false) || (current?.Earned ?? false);
             var timestamp = unlocked
-                ? Math.Max(ValidTimestamp(remote?.EarnedTime), ValidTimestamp(current?.EarnedTime))
+                ? EarliestKnownTimestamp(ValidTimestamp(remote?.EarnedTime), ValidTimestamp(current?.EarnedTime))
                 : 0;
             merged[name] = new State(unlocked, timestamp);
         }
@@ -113,6 +113,14 @@ public static class AchievementJsonMerge
     }
 
     private static long ValidTimestamp(long? value) => value is > 0 and <= 253402300799 ? value.Value : 0;
+
+    /// <summary>
+    /// Chooses the unlock time to keep when two copies of the same earned achievement are merged: the earliest
+    /// known (non-zero) time, because that is when the achievement was really first unlocked. A zero means
+    /// "unknown", so it never wins over a real time and never pulls a real time back to zero.
+    /// </summary>
+    internal static long EarliestKnownTimestamp(long left, long right) =>
+        left > 0 && right > 0 ? Math.Min(left, right) : Math.Max(left, right);
 
     private sealed record State(
         [property: JsonPropertyName("earned")] bool Earned,

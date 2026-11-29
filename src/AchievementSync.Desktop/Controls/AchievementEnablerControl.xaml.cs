@@ -93,6 +93,7 @@ public sealed partial class AchievementEnablerControl : WpfUserControl, System.C
         }
 
         IsBusy = true;
+        AppLog.Action("Achievement Enabler Steam authentication started.");
         ActivityStatus = "Authenticating with Steam and generating refresh token...";
         try
         {
@@ -117,6 +118,7 @@ public sealed partial class AchievementEnablerControl : WpfUserControl, System.C
                 SteamPasswordBox.Clear();
                 RefreshSteamAccountStatus();
                 ActivityStatus = $"✓ Steam account connected: '{user}' (Refresh token active ✓)";
+                AppLog.Info("Achievement Enabler Steam authentication succeeded; credentials stored securely.");
                 new Views.SteamLoginResultDialog("Steam login saved", $"Signed in as {user}. A refresh token is stored in Windows Credential Manager, so you can use the schema generator without entering your password again.", true)
                 {
                     Owner = Window.GetWindow(this)
@@ -126,6 +128,8 @@ public sealed partial class AchievementEnablerControl : WpfUserControl, System.C
             {
                 RefreshSteamAccountStatus();
                 ActivityStatus = $"Steam authentication failed: {result.Message}";
+                var safeAuthMessage = AppLog.SafeText(result.Message.Replace(user, "[username redacted]", StringComparison.OrdinalIgnoreCase));
+                AppLog.Warning("Achievement Enabler Steam authentication failed: " + safeAuthMessage);
                 new Views.SteamLoginResultDialog("Steam authentication failed", result.Message, false)
                 {
                     Owner = Window.GetWindow(this)
@@ -135,6 +139,7 @@ public sealed partial class AchievementEnablerControl : WpfUserControl, System.C
         catch (Exception ex)
         {
             ActivityStatus = $"Authentication error: {ex.Message}";
+            AppLog.Failure("Achievement Enabler Steam authentication", ex);
             new Views.SteamLoginResultDialog("Steam authentication error", ex.Message, false)
             {
                 Owner = Window.GetWindow(this)
@@ -149,6 +154,7 @@ public sealed partial class AchievementEnablerControl : WpfUserControl, System.C
     private void ClearSteamLogin_Click(object sender, RoutedEventArgs e)
     {
         _generatorService.ClearCredentials();
+        AppLog.Action("Achievement Enabler Steam credentials cleared.");
         SteamPasswordBox.Clear();
         RefreshSteamAccountStatus();
         ActivityStatus = "Steam credentials cleared.";
@@ -336,12 +342,14 @@ public sealed partial class AchievementEnablerControl : WpfUserControl, System.C
         }
 
         SetBusy(true, "Inspecting the selected folder. This window remains active during the scan…");
+        AppLog.Action("Achievement Enabler game detection started.");
         try
         {
             var explicitExe = !string.IsNullOrWhiteSpace(ExecutablePath) && File.Exists(ExecutablePath)
                 ? ExecutablePath.Trim()
                 : null;
             _detection = await _service.DetectAsync(GamePath, explicitExe);
+            AppLog.Info($"Achievement Enabler detection completed; target={_detection.SuggestedTarget}; appId={_detection.SteamAppId ?? "unresolved"}; evidence={_detection.Evidence.Count}.");
 
             var searchRoot = Directory.Exists(GamePath) ? GamePath : Path.GetDirectoryName(GamePath)!;
             var candidates = _service.FindCandidateExecutables(searchRoot, _detection.SuggestedTarget).ToList();
@@ -373,6 +381,7 @@ public sealed partial class AchievementEnablerControl : WpfUserControl, System.C
         catch (Exception ex)
         {
             ActivityStatus = "Detection failed. Check the selected path and try again.";
+            AppLog.Failure("Achievement Enabler game detection", ex);
             MessageBox.Show($"Detection failed: {ex.Message}", "Achievement Enabler", MessageBoxButton.OK, MessageBoxImage.Error);
         }
         finally { SetBusy(false, ActivityStatus); }
@@ -401,6 +410,7 @@ public sealed partial class AchievementEnablerControl : WpfUserControl, System.C
         SetBusy(true, shouldRefreshMetadata
             ? "Refreshing metadata & compatibility data for the selected target…"
             : "Preparing the plan preview…");
+        AppLog.Action($"Achievement Enabler plan generation started; target={target}; appId={gameId ?? detection.SteamAppId ?? "unresolved"}; refreshMetadata={shouldRefreshMetadata}.");
         try
         {
             if (shouldRefreshMetadata)
@@ -424,6 +434,8 @@ public sealed partial class AchievementEnablerControl : WpfUserControl, System.C
                 }
 
                 refreshMessage = refresh.Message;
+                AppLog.Info($"Achievement Enabler metadata refresh finished; target={target}; attempted={refresh.Attempted}; succeeded={refresh.Succeeded}.");
+                if (!refresh.Succeeded) AppLog.Warning("Achievement Enabler metadata refresh reported: " + AppLog.SafeText(refresh.Message));
                 operation.Token.ThrowIfCancellationRequested();
                 ActivityStatus = string.IsNullOrWhiteSpace(refreshMessage)
                     ? "Building the plan preview…"
@@ -435,6 +447,7 @@ public sealed partial class AchievementEnablerControl : WpfUserControl, System.C
             _plan = await Task.Run(() => _service.BuildPlan(detection, target, gameId, includeSteamStubHelpers), operation.Token);
             operation.Token.ThrowIfCancellationRequested();
             PlanItems = _plan.Items.Select(item => new PlanItemViewModel(item)).ToArray();
+            AppLog.Info($"Achievement Enabler plan generated; target={target}; appId={_plan.MetadataGameId ?? "unresolved"}; operations={_plan.Items.Count}; warnings={_plan.Warnings.Count}; blockers={_plan.Blockers.Count}.");
             var refreshSummary = string.IsNullOrWhiteSpace(refreshMessage) ? string.Empty : " " + refreshMessage;
             ActivityStatus = _plan.Blockers.Count > 0
                 ? $"Plan preview has {_plan.Blockers.Count} blocking issue(s); Apply is disabled until they are resolved.{refreshSummary}"
@@ -446,11 +459,13 @@ public sealed partial class AchievementEnablerControl : WpfUserControl, System.C
             _plan = null;
             PlanItems = [];
             ActivityStatus = "Operation canceled. No plan files were applied.";
+            AppLog.Info("Achievement Enabler plan generation canceled; no files were applied.");
             UpdateBindings();
         }
         catch (Exception ex)
         {
             ActivityStatus = "Plan generation failed. Your game folder has not been changed.";
+            AppLog.Failure("Achievement Enabler plan generation", ex);
             MessageBox.Show($"Plan generation failed: {ex.Message}", "Achievement Enabler", MessageBoxButton.OK, MessageBoxImage.Error);
         }
         finally
@@ -487,10 +502,13 @@ public sealed partial class AchievementEnablerControl : WpfUserControl, System.C
             return;
 
         ApplyButton.IsEnabled = false;
+        AppLog.Action($"Achievement Enabler plan apply started; operations={_plan.Items.Count}; target={_plan.Target}; appId={_plan.MetadataGameId ?? "unresolved"}.");
         ApplyButton.Content = "Applying…";
         try
         {
             var result = await Task.Run(() => _service.Apply(_plan)).ConfigureAwait(true);
+            AppLog.Info($"Achievement Enabler plan apply succeeded; filesWritten={result.FilesWritten}; filesSkipped={result.FilesSkipped}.");
+            foreach (var detail in result.Messages) AppLog.Info("Achievement Enabler apply detail: " + AppLog.SafeText(detail));
             var message = result.FilesWritten > 0
                 ? $"Applied {result.FilesWritten} file(s). {result.FilesSkipped} skipped."
                 : "No files were written.";
@@ -502,6 +520,7 @@ public sealed partial class AchievementEnablerControl : WpfUserControl, System.C
         }
         catch (Exception ex)
         {
+            AppLog.Failure("Achievement Enabler plan apply", ex);
             MessageBox.Show($"Apply failed: {ex.Message}", "Achievement Enabler", MessageBoxButton.OK, MessageBoxImage.Error);
         }
         finally

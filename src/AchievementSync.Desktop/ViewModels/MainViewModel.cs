@@ -932,7 +932,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         catch (Exception exception)
         {
             UpdateStatus = "The update could not be installed. Your current app is still available.";
-            AppLog.Warning($"GitHub release update installation failed: {exception}");
+            AppLog.Failure("GitHub release update installation", exception);
         }
         finally
         {
@@ -1303,11 +1303,13 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     {
         if (!HasGitHubOAuthClientId)
         {
+            AppLog.Warning("GitHub OAuth sign-in unavailable: this build has no configured OAuth client ID.");
             GitHubStatus = "This build has no publisher-configured GitHub OAuth Client ID. Sign-in cannot start yet.";
             return;
         }
 
         IsSignInRunning = true;
+        AppLog.Action("GitHub OAuth sign-in attempt started.");
         GitHubStatus = "Requesting a one-time GitHub device code…";
         try
         {
@@ -1324,6 +1326,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             if (choice != MessageBoxResult.OK)
             {
                 GitHubStatus = "GitHub sign-in was cancelled. No data was sent.";
+                AppLog.Info("GitHub OAuth sign-in cancelled by the user.");
                 return;
             }
 
@@ -1349,7 +1352,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             IsGitHubSignedIn = true;
             GitHubStatus = $"Connected as {account.Login}. OAuth can sync the selected public repository. The repo permission is broader than this target; use a fine-grained token for narrower access.";
             RefreshGitHubAvatar();
-            AppLog.Info("GitHub account connected.");
+            AppLog.Info("GitHub OAuth sign-in succeeded; credential stored securely.");
         }
         catch (Exception exception)
         {
@@ -1357,7 +1360,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             GitHubStatus = exception is GitHubAuthorizationException or GitHubApiException
                 ? exception.Message
                 : "GitHub sign-in failed. Check your network and the local log.";
-            AppLog.Warning($"GitHub sign-in failed: {exception.GetType().Name}.");
+            AppLog.Failure("GitHub OAuth sign-in", exception);
         }
         finally
         {
@@ -1371,16 +1374,19 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         var cleaned = token?.Trim() ?? string.Empty;
         if (cleaned.Length is < 20 or > 5000)
         {
+            AppLog.Warning("GitHub token sign-in failed: token input length was invalid.");
             GitHubStatus = "Paste a fine-grained GitHub personal access token, then choose Connect with token.";
             return;
         }
         if (!GitHubAchievementSyncClient.IsFineGrainedPersonalAccessToken(cleaned))
         {
+            AppLog.Warning("GitHub token sign-in failed: token type was not a supported fine-grained PAT.");
             GitHubStatus = "Connect with token accepts a fine-grained PAT with Contents: read and write. Use Sign in with OAuth to authorize repository uploads through GitHub.";
             return;
         }
 
         IsSignInRunning = true;
+        AppLog.Action("GitHub fine-grained token verification started.");
         GitHubStatus = "Checking the token with GitHub…";
         try
         {
@@ -1410,7 +1416,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             IsGitHubSignedIn = true;
             GitHubStatus = $"Connected as {account.Login}; {repository.FullName} allows pushes. Review the target and preview before syncing.";
             RefreshGitHubAvatar();
-            AppLog.Info("GitHub account connected with a fine-grained personal access token.");
+            AppLog.Info("GitHub fine-grained token authentication succeeded; credential stored securely.");
         }
         catch (Exception exception)
         {
@@ -1418,7 +1424,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             GitHubStatus = exception is GitHubAuthorizationException or GitHubApiException
                 ? exception.Message
                 : "GitHub token verification failed. Check the token and local log.";
-            AppLog.Warning($"GitHub personal access token was rejected: {exception.GetType().Name}.");
+            AppLog.Failure("GitHub fine-grained token authentication", exception);
         }
         finally
         {
@@ -1428,6 +1434,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
     private void DisconnectGitHub()
     {
+        AppLog.Action("GitHub disconnect requested.");
         try
         {
             _githubTokenStore.Delete();
@@ -1439,11 +1446,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             IsGitHubSignedIn = false;
             InvalidateGitHubPreview("GitHub account disconnected. Connect again before previewing changes.");
             GitHubStatus = "GitHub account disconnected. The credential was removed from Windows Credential Manager.";
+            AppLog.Info("GitHub credential disconnected and removed from secure storage.");
         }
         catch (Exception exception)
         {
             GitHubStatus = "Could not remove the GitHub credential. Check the local log.";
-            AppLog.Warning($"Could not disconnect GitHub: {exception.GetType().Name}.");
+            AppLog.Failure("GitHub disconnect", exception);
         }
     }
 
@@ -1452,6 +1460,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         var token = await ReadGitHubTokenAsync();
         if (token is null) return;
         IsPushPreviewRunning = true;
+        AppLog.Action("GitHub achievement preview generation started.");
         GitHubStatus = "Checking your repository and merging achievement progress…";
         try
         {
@@ -1473,11 +1482,13 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                     ? "No games with an unlocked achievement are ready to preview. Scan configured sources and review Steam AppID mappings."
                     : "No usable local exports. " + string.Join(" ", failures.Take(3));
                 GitHubStatus = "Nothing to preview.";
+                AppLog.Warning($"GitHub achievement preview had no exportable files; localFailures={failures.Count}.");
                 return;
             }
             if (failures.Count > 0)
                 AppLog.Warning($"GitHub preview skipped {failures.Count} local source item(s).");
             _githubPreview = await _githubSyncClient.BuildPreviewAsync(token, target, planned);
+            AppLog.Info($"GitHub achievement preview completed; plannedFiles={planned.Count}; remoteChanges={_githubPreview.Changes.Count}; newUnlocks={_githubPreview.Changes.Sum(change => change.NewUnlockCount)}.");
             ExportFiles.Clear();
             foreach (var change in _githubPreview.Changes)
             {
@@ -1506,7 +1517,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             GitHubStatus = exception is GitHubAuthorizationException or GitHubApiException or ArgumentException or InvalidDataException
                 ? exception.Message
                 : "Could not build a GitHub preview. Check the local log.";
-            AppLog.Warning($"GitHub preview failed: {exception.GetType().Name}.");
+            AppLog.Failure("GitHub achievement preview", exception);
         }
         finally
         {
@@ -1547,6 +1558,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         }
 
         IsPushRunning = true;
+        AppLog.Action($"Reviewed achievement push started; files={preview.Changes.Count}.");
         GitHubStatus = "Uploading the reviewed changes to GitHub…";
         try
         {
@@ -1559,7 +1571,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 ? $"Pushed {result.UpdatedFiles:N0} file(s) with {result.NewUnlocks:N0} new unlock(s). Latest commit: {result.CommitUrl}"
                 : "No changes were pushed.";
             PreviewStatus = "Push completed. Build a new preview to check for further changes.";
-            AppLog.Info($"GitHub sync completed. Files={result.UpdatedFiles}; new unlocks={result.NewUnlocks}.");
+            AppLog.Info($"Reviewed achievement push finished; pushed={result.Pushed}; files={result.UpdatedFiles}; newUnlocks={result.NewUnlocks}.");
         }
         catch (Exception exception)
         {
@@ -1570,7 +1582,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             GitHubStatus = exception is GitHubAuthorizationException or GitHubApiException
                 ? exception.Message
                 : "GitHub push failed. Rebuild the preview before retrying.";
-            AppLog.Warning($"GitHub push failed: {exception.GetType().Name}.");
+            AppLog.Failure("Reviewed achievement push", exception);
         }
         finally
         {
@@ -1622,13 +1634,14 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         {
             IsGitHubSignedIn = false;
             GitHubStatus = "Could not read or refresh the secure GitHub credential. Check Windows Credential Manager or connect again.";
-            AppLog.Warning($"Could not read GitHub credential: {exception.GetType().Name}.");
+            AppLog.Failure("Reading or refreshing the secure GitHub credential", exception);
             return null;
         }
     }
 
     private void HandleGitHubAuthorizationFailure(GitHubAuthorizationException exception)
     {
+        AppLog.Failure("GitHub authorization", exception);
         try
         {
             _githubTokenStore.Delete();
@@ -1736,6 +1749,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 if (preview.Changes.Count == 0) { AutoSyncStatus = $"Auto-sync: AppID {appId} is already up to date."; return; }
                 var result = await _githubSyncClient.PushAsync(token, preview);
                 AutoSyncStatus = $"Auto-sync: pushed AppID {appId} ({result.NewUnlocks:N0} new unlock(s)).";
+                AppLog.Info($"Unlock-triggered achievement push succeeded; appId={appId}; files={result.UpdatedFiles}; newUnlocks={result.NewUnlocks}.");
                 AppLog.Info(AutoSyncStatus);
                 InvalidateGitHubPreview($"AppID {appId} was just auto-synced, so the repository changed. Build a new preview before reviewing files.");
                 return;
@@ -1748,7 +1762,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                     AutoSyncStatus = exception is GitHubApiException or GitHubAuthorizationException
                         ? $"Auto-sync failed for AppID {appId}: {exception.Message}"
                         : $"Auto-sync failed for AppID {appId}. Check the local log.";
-                    AppLog.Warning($"Auto-sync failed for {appId}: {exception.GetType().Name}.");
+                    AppLog.Failure($"Unlock-triggered achievement push for AppID {appId}", exception);
                     return;
                 }
                 await Task.Delay(TimeSpan.FromSeconds(2 * attempt));
@@ -1760,6 +1774,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     {
         if (_isSyncAllRunning) return;
         IsSyncAllRunning = true;
+        AppLog.Action("Bulk achievement sync started.");
         BulkSyncStatus = "Collecting local achievement sources…";
         try
         {
@@ -1803,9 +1818,20 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             var result = await _githubSyncClient.PushBulkAsync(token, target, planned);
             BulkSyncResults.Clear();
             foreach (var failure in failures)
+            {
                 BulkSyncResults.Add($"Local export — skipped — {failure}");
+                AppLog.Warning("Achievement export skipped: " + AppLog.SafeText(failure));
+            }
             foreach (var entry in result.Entries)
+            {
                 BulkSyncResults.Add($"{entry.AppId} — {entry.Action} — {entry.Detail}");
+                var detail = AppLog.SafeText(entry.Detail);
+                if (entry.Action.Equals("failed", StringComparison.OrdinalIgnoreCase)
+                    || entry.Action.Equals("error", StringComparison.OrdinalIgnoreCase))
+                    AppLog.Warning($"Achievement push failed for AppID {entry.AppId}: {detail}");
+                else
+                    AppLog.Info($"Achievement push {entry.Action} for AppID {entry.AppId}: {detail}");
+            }
             var gamesPushed = result.Entries.Count(entry => entry.Action == "pushed"
                 && entry.Detail.StartsWith("achievements.json committed", StringComparison.OrdinalIgnoreCase));
             BulkSyncStatus = result.Pushed
@@ -1828,7 +1854,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 ? "Bulk sync failed: " + exception.Message
                 : "Bulk sync failed. Check the local log.";
             GitHubStatus = BulkSyncStatus;
-            AppLog.Warning($"Bulk achievement sync failed: {exception.GetType().Name}.");
+            AppLog.Failure("Bulk achievement sync", exception);
         }
         finally
         {
@@ -2014,9 +2040,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             titles, cancellationToken);
         unlinkedNativeSaves = await NativeSaveAppIdResolver.ResolveAsync(
             unlinkedNativeSaves,
-            (title, token) => SteamDbAppIdLookup.LookupExactAppIdAsync(title, token),
+            (title, token) => SteamDbAppIdLookup.LookupAppIdWithSearchFallbackAsync(title, token),
             _settings.SteamAppIdOverrides,
             cancellationToken);
+        var nativeMappedCount = unlinkedNativeSaves.Count(save => AppIdValidator.IsValid(save.AppId));
+        var nativeUnmappedCount = unlinkedNativeSaves.Count - nativeMappedCount;
+        AppLog.Info($"Native AppData save title resolution finished; saves={unlinkedNativeSaves.Count}; SteamMapped={nativeMappedCount}; noSteamMapping={nativeUnmappedCount}.");
 
         var platformSnapshots = new List<PlatformGameSnapshot>();
         foreach (var adapter in _platformScanService.Adapters.Where(adapter =>
@@ -2086,6 +2115,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     {
         if (_isBackupRunning) return false;
         IsBackupRunning = true;
+        AppLog.Action(requireConfirmation ? "Manual save backup started." : "Automatic post-session save backup started.");
         _backupFilesProcessed = 0;
         _backupFilesTotal = 0;
         _backupBytesProcessed = 0;
@@ -2112,6 +2142,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 .ToDictionary(group => group.Key, group => (IReadOnlyList<DiscoveredSaveFile>)group.ToArray(), StringComparer.Ordinal);
             if (saves.Count == 0)
             {
+                AppLog.Warning("Save backup stopped: no eligible save files were discovered.");
                 BackupStatus = "No save files were discovered under the known locations.";
                 return false;
             }
@@ -2135,6 +2166,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                     repositoryFolder: group.Key));
             }
 
+            AppLog.Info($"Save discovery finished; saves={saves.Count}; games={savesByApp.Count}; backupPlans={plans.Count}.");
             _backupFilesTotal = plans.Sum(p => p.Items.Count + 1); // items + 1 manifest per AppID
             _backupBytesTotal = plans.Sum(p => p.Manifest.Saves.Sum(s => s.Size));
             _backupFilesProcessed = 0;
@@ -2178,7 +2210,16 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             });
             var result = await _githubSyncClient.PushSaveBackupAsync(token, target, plans, saveBackupProgress);
             BackupResults.Clear();
-            foreach (var line in result.Report) BackupResults.Add(line);
+            foreach (var line in result.Report)
+            {
+                BackupResults.Add(line);
+                var safeLine = AppLog.SafeText(line);
+                if (line.Contains(" failed: ", StringComparison.OrdinalIgnoreCase))
+                    AppLog.Warning("Save upload failed: " + safeLine);
+                else if (line.Contains(" pushed", StringComparison.OrdinalIgnoreCase)
+                    || line.Contains(" committed", StringComparison.OrdinalIgnoreCase))
+                    AppLog.Info("Save upload succeeded: " + safeLine);
+            }
             var operationName = requireConfirmation ? "Backup" : "Automatic save backup";
             BackupStatus = result.FilesFailed > 0
                 ? $"{operationName} partially completed: {result.Summary}. Failed files will be retried."
@@ -2193,7 +2234,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             {
                 AppLog.Warning($"Save backup item failures: {failureGroup.Count()} {failureGroup.Key}.");
             }
-            AppLog.Info($"Save backup finished. pushed={result.Pushed}; filesPushed={result.FilesPushed}; unchanged={result.FilesUnchanged}; failed={result.FilesFailed}.");
+            AppLog.Info($"{operationName} finished; pushed={result.Pushed}; filesPushed={result.FilesPushed}; unchanged={result.FilesUnchanged}; failed={result.FilesFailed}.");
             return result.FilesFailed == 0;
         }
         catch (Exception exception)
@@ -2205,9 +2246,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                     ? "Backup failed: " + exception.Message
                     : "Backup failed due to a network or file access error. Retry the backup.";
             GitHubStatus = BackupStatus;
-            AppLog.Warning(exception is GitHubAuthorizationException
-                ? $"Save backup failed: {exception.Message}"
-                : $"Save backup failed: {exception.GetType().Name}.");
+            AppLog.Failure(requireConfirmation ? "Manual save backup" : "Automatic post-session save backup", exception);
             return false;
         }
         finally
@@ -2385,7 +2424,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 ? "Restore failed: " + exception.Message
                 : "Restore failed. Check the local log.";
             GitHubStatus = RestoreStatus;
-            AppLog.Warning($"Save restore failed: {exception}");
+            AppLog.Failure("Save restore", exception);
         }
         finally
         {

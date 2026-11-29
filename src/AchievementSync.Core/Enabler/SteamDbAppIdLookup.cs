@@ -138,12 +138,176 @@ public static class SteamDbAppIdLookup
         return null;
     }
 
-    private static IEnumerable<string> BuildSearchTerms(string gameName)
+
+    /// <summary>
+    /// Resolves a native save-folder title using Steam Store and Steam Community search in the background,
+    /// then verifies candidates with Steam's official App Details endpoint. No browser or other application
+    /// is opened. Ambiguous results, DLC, soundtracks and non-game entries are rejected.
+    /// </summary>
+    public static async Task<string?> LookupAppIdWithSearchFallbackAsync(
+        string gameName,
+        CancellationToken cancellationToken = default)
     {
+        if (string.IsNullOrWhiteSpace(gameName)) return null;
+        try
+        {
+            var candidates = await LookupCandidateAppIdsAsync(gameName, cancellationToken).ConfigureAwait(false);
+            var verifiedIds = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var candidate in candidates.Take(12))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                try
+                {
+                    var verified = await VerifySteamGameAppIdAsync(gameName, candidate, cancellationToken).ConfigureAwait(false);
+                    if (verified is not null) verifiedIds.Add(verified);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception exception) when (exception is HttpRequestException or IOException or JsonException or InvalidOperationException or TaskCanceledException)
+                {
+                    // Continue verifying other candidates when one request or response fails.
+                }
+            }
+            return verifiedIds.Count == 1 ? verifiedIds.Single() : null;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception) when (exception is HttpRequestException or IOException or JsonException or InvalidOperationException or OperationCanceledException)
+        {
+            // AppID discovery is best-effort; unverified titles remain in the Native namespace.
+            return null;
+        }
+    }
+
+    private static async Task<IReadOnlyList<string>> LookupCandidateAppIdsAsync(
+        string gameName,
+        CancellationToken cancellationToken)
+    {
+        var matchingIds = new List<string>();
+        var seenIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var searchTerm in BuildSearchTerms(gameName))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            // Steam Store search.
+            try
+            {
+                var storeUrl = $"https://store.steampowered.com/api/storesearch/?term={Uri.EscapeDataString(searchTerm)}&cc=us&l=en";
+                using var request = new HttpRequestMessage(HttpMethod.Get, storeUrl);
+                request.Headers.TryAddWithoutValidation("User-Agent", "AchievementSync/1.0");
+                using var response = await Http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+                if (response.IsSuccessStatusCode)
+                {
+                    var json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(json) && JsonNode.Parse(json) is JsonObject obj)
+                    {
+                        var items = obj["items"] as JsonArray ?? obj["results"] as JsonArray;
+                        if (items is not null)
+                        {
+                            foreach (var item in items.OfType<JsonObject>())
+                            {
+                                var title = item["name"]?.GetValue<string>();
+                                if (string.IsNullOrWhiteSpace(title) || !IsExactTitleMatch(gameName, title)) continue;
+                                var id = ParseSteamAppId(item["id"] ?? item["appid"] ?? item["app_id"]);
+                                if (id is not null && seenIds.Add(id)) matchingIds.Add(id);
+                            }
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception exception) when (exception is HttpRequestException or IOException or JsonException or InvalidOperationException or TaskCanceledException)
+            {
+                // Try Steam Community search even when the Store request fails.
+            }
+
+            // Steam Community SearchApps search; HTTP-only, no external process or browser.
+            try
+            {
+                var communityUrl = $"https://steamcommunity.com/actions/SearchApps/{Uri.EscapeDataString(searchTerm)}";
+                using var request = new HttpRequestMessage(HttpMethod.Get, communityUrl);
+                request.Headers.TryAddWithoutValidation("User-Agent", "AchievementSync/1.0");
+                using var response = await Http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+                if (response.IsSuccessStatusCode)
+                {
+                    var json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(json) && JsonNode.Parse(json) is JsonArray items)
+                    {
+                        foreach (var item in items.OfType<JsonObject>())
+                        {
+                            var title = item["name"]?.GetValue<string>();
+                            if (string.IsNullOrWhiteSpace(title) || !IsExactTitleMatch(gameName, title)) continue;
+                            var id = ParseSteamAppId(item["appid"] ?? item["id"] ?? item["app_id"]);
+                            if (id is not null && seenIds.Add(id)) matchingIds.Add(id);
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception exception) when (exception is HttpRequestException or IOException or JsonException or InvalidOperationException or TaskCanceledException)
+            {
+                // A valid Store result can still be used if Community search is unavailable.
+            }
+        }
+        return matchingIds;
+    }
+
+    private static string? ParseSteamAppId(JsonNode? idNode)
+    {
+        if (idNode is not JsonValue value) return null;
+        if (value.TryGetValue(out int numericId) && numericId > 0) return numericId.ToString();
+        if (value.TryGetValue(out string? textId) && int.TryParse(textId, out var parsedId) && parsedId > 0)
+            return parsedId.ToString();
+        return null;
+    }
+
+    private static async Task<string?> VerifySteamGameAppIdAsync(
+        string folderTitle,
+        string appId,
+        CancellationToken cancellationToken)
+    {
+        if (!int.TryParse(appId, out var numericId) || numericId <= 0) return null;
+        var url = $"https://store.steampowered.com/api/appdetails?appids={numericId}&cc=us&l=en";
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        request.Headers.TryAddWithoutValidation("User-Agent", "AchievementSync/1.0");
+        using var response = await Http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode) return null;
+        var json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(json) || JsonNode.Parse(json) is not JsonObject root
+            || root[numericId.ToString()] is not JsonObject app
+            || app["success"] is not JsonValue successValue
+            || !successValue.TryGetValue(out bool success) || !success
+            || app["data"] is not JsonObject data)
+            return null;
+        var type = data["type"]?.GetValue<string>();
+        var storeTitle = data["name"]?.GetValue<string>();
+        if (!string.Equals(type, "game", StringComparison.OrdinalIgnoreCase)
+            || data["fullgame"] is JsonObject
+            || string.IsNullOrWhiteSpace(storeTitle)
+            || !IsExactTitleMatch(folderTitle, storeTitle)) return null;
+        return numericId.ToString();
+    }
+
+    public static IReadOnlyList<string> BuildSearchTerms(string gameName)
+    {
+        if (string.IsNullOrWhiteSpace(gameName)) return [];
         var compact = gameName.Trim();
         var spaced = Regex.Replace(compact, @"(?<=[a-z])(?=[A-Z])|(?<=[A-Za-z])(?=\d)|(?<=\d)(?=[A-Za-z])", " ");
-        return new[] { compact, spaced }.Where(term => !string.IsNullOrWhiteSpace(term))
-            .Distinct(StringComparer.OrdinalIgnoreCase);
+        var terms = new List<string> { compact, spaced };
+        var projectCode = Regex.Match(compact, @"^[A-Za-z]{1,5}[-_ ]*(?<digits>\d{3,})$", RegexOptions.CultureInvariant);
+        if (projectCode.Success) terms.Add(projectCode.Groups["digits"].Value);
+        return terms.Where(term => !string.IsNullOrWhiteSpace(term))
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
     /// <summary>
@@ -161,6 +325,9 @@ public static class SteamDbAppIdLookup
         var storeWords = Regex.Matches(storeTitle, @"[\p{L}\p{N}]+")
             .Cast<Match>().Select(match => NormalizeTitle(match.Value)).Where(word => word.Length > 0).ToArray();
         if (folderWords.Length == 0 || storeWords.Length < folderWords.Length) return false;
+        var projectCode = Regex.Match(folderTitle.Trim(), @"^[A-Za-z]{1,5}[-_ ]*(?<digits>\d{3,})$", RegexOptions.CultureInvariant);
+        if (projectCode.Success && string.Equals(storeWords[0], projectCode.Groups["digits"].Value, StringComparison.Ordinal))
+            return true;
         // A short one-word suffix is too ambiguous (for example, "Ring").
         if (folderWords.Length == 1 && folderWords[0].Length < 7) return false;
         return storeWords.Skip(storeWords.Length - folderWords.Length)

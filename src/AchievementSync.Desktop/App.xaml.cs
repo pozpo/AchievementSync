@@ -11,6 +11,7 @@ public partial class App : Application
 
     protected override void OnStartup(StartupEventArgs e)
     {
+        AppLog.BeginSession();
         try { System.IO.Directory.SetCurrentDirectory(AppContext.BaseDirectory); } catch { }
         DispatcherUnhandledException += OnDispatcherUnhandledException;
         AppDomain.CurrentDomain.UnhandledException += OnUnhandledException;
@@ -45,6 +46,7 @@ public partial class App : Application
         {
             disposable.Dispose();
         }
+        AppLog.EndSession();
         base.OnExit(e);
     }
 

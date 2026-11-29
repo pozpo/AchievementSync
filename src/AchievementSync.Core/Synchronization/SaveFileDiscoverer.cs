@@ -357,9 +357,19 @@ public static class SaveFileDiscoverer
                     foreach (var saveDirectory in saveDirectories)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
+                        var saveGameDirectory = ResolveNativeAppDataGameDirectory(gameDirectory, saveDirectory);
+                        var saveGameTitle = Path.GetFileName(saveGameDirectory);
+                        var normalizedSaveGameTitle = NormalizeAlphaNumeric(saveGameTitle);
+                        if (normalizedSaveGameTitle.Length < 3) continue;
+
+                        var saveAppId = titleToAppId.GetValueOrDefault(normalizedSaveGameTitle);
+                        saveAppId ??= saveGameDirectory.Equals(gameDirectory, StringComparison.OrdinalIgnoreCase)
+                            ? planId
+                            : $"native-{rootKey}-{normalizedSaveGameTitle}";
+                        var saveRepositoryPrefix = $"AppID/{saveAppId}/save/{platformRootKey}/";
                         var inferredSaveFolder = !NativeAppDataSaveLeafFolderNames.Contains(Path.GetFileName(saveDirectory));
-                        CollectLooseNativeSaveTree(gameDirectory, saveDirectory, platformRootKey, planId, title,
-                            null, nativeRepoPrefix, results, seen, cancellationToken,
+                        CollectLooseNativeSaveTree(saveGameDirectory, saveDirectory, platformRootKey, saveAppId, saveGameTitle,
+                            null, saveRepositoryPrefix, results, seen, cancellationToken,
                             distinctiveFilesOnly: inferredSaveFolder);
                     }
 
@@ -846,23 +856,77 @@ public static class SaveFileDiscoverer
         return results;
     }
 
+    private static readonly HashSet<string> NativeAppDataContainerDirectoryNames = new(StringComparer.Ordinal)
+    {
+        // Save and engine-generated containers.
+        "save", "saves", "saved", "saveddata", "savedgame", "savedgames", "savegame", "savegames",
+        "savefiles", "savefile", "gamedata", "gamesaves", "gamefiles", "playerdata", "userdata",
+        "autosave", "autosaves", "backup", "backups", "storage", "data", "datafiles", "appdata",
+        "applicationdata", "remote", "remotestorage", "cloud", "cloudstorage", "cloudsaves", "steamcloud",
+        // Generic publisher / installer / product hierarchy levels.
+        "game", "games", "app", "apps", "application", "applications", "product", "products",
+        "publisher", "publishers", "developer", "developers", "studio", "studios", "vendor", "vendors",
+        "install", "installed", "installer", "installers", "common", "shared", "library", "libraries",
+        // Generic identity and profile levels.
+        "user", "users", "profile", "profiles", "account", "accounts", "player", "players",
+        "default", "defaultuser", "defaultprofile", "slot", "slots", "saveslot", "saveslots",
+    };
+
+    private static bool IsNativeAppDataContainerDirectory(string name)
+    {
+        var normalized = NormalizeAlphaNumeric(name);
+        return NativeAppDataContainerDirectoryNames.Contains(normalized)
+            || Regex.IsMatch(normalized, @"^(?:profiles?|users?|accounts?|players?|slots?|saves?|clouds?|remotes?)\d+$",
+                RegexOptions.CultureInvariant);
+    }
+
+    private static bool IsNativeAppDataAccountDirectory(string name) =>
+        Regex.IsMatch(name, @"^(?:7656119\d{10}|[0-9A-Fa-f]{16,32}|[0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}|(?:profile|user|account|player|slot|save|cloud|remote)[ _.-]?\d{1,8})$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    private static string ResolveNativeAppDataGameDirectory(string topLevelDirectory, string saveDirectory)
+    {
+        var root = Path.GetFullPath(topLevelDirectory);
+        var candidate = Path.GetDirectoryName(saveDirectory);
+        while (!string.IsNullOrWhiteSpace(candidate) && IsUnderRoot(root, candidate))
+        {
+            var fullCandidate = Path.GetFullPath(candidate);
+            if (string.Equals(fullCandidate, root, StringComparison.OrdinalIgnoreCase))
+                return root;
+
+            var name = Path.GetFileName(fullCandidate);
+            if (IsNativeAppDataContainerDirectory(name) || IsNativeAppDataAccountDirectory(name))
+            {
+                candidate = Path.GetDirectoryName(fullCandidate);
+                continue;
+            }
+
+            // The first non-container ancestor is the closest plausible game directory.
+            // This handles publisher\game\Saved\SaveGames, studio\Games\game\Save,
+            // game\Profiles\<user>\RemoteStorage, and equivalent unknown layouts.
+            return fullCandidate;
+        }
+
+        return root;
+    }
+
     private static IEnumerable<string> FindCandidateNativeSaveLeafDirectories(string gameDirectory, CancellationToken cancellationToken)
     {
         var results = new List<string>();
         var pending = new Stack<(string Path, int Depth)>();
         pending.Push((gameDirectory, 0));
         var visited = 0;
-        while (pending.Count > 0 && visited++ < 256)
+        while (pending.Count > 0 && visited++ < 4096)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var (directory, depth) = pending.Pop();
-            if (depth >= 5) continue;
+            if (depth >= 12) continue;
             string[] children;
             try
             {
                 children = Directory.GetDirectories(directory)
                     .Where(child => !IsSkippedNativeAppDataDirectory(child))
-                    .Take(256)
+                    .Take(1024)
                     .ToArray();
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException

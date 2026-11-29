@@ -8,7 +8,6 @@ namespace AchievementSync.Core.Synchronization;
 /// <summary>Maps discovered native AppData save folders to Steam AppIDs without requiring the game to be installed.</summary>
 public static class NativeSaveAppIdResolver
 {
-    private const int MaximumTitleLookupsPerBackup = 24;
     private static readonly TimeSpan NegativeLookupCacheDuration = TimeSpan.FromMinutes(15);
     private static readonly ConcurrentDictionary<string, CachedTitleLookup> TitleLookupCache = new(StringComparer.Ordinal);
 
@@ -59,7 +58,6 @@ public static class NativeSaveAppIdResolver
         var titleGroupsToLookup = titleGroups
             .Where(group => !TitleLookupCache.TryGetValue(group.Key, out var cached)
                 || (cached.AppId is null && now - cached.CachedAt >= NegativeLookupCacheDuration))
-            .Take(MaximumTitleLookupsPerBackup)
             .ToArray();
         await Parallel.ForEachAsync(titleGroupsToLookup,
             new ParallelOptions { MaxDegreeOfParallelism = 3, CancellationToken = cancellationToken },

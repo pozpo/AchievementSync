@@ -382,7 +382,7 @@ public partial class AchievementToastWindow : Window
             }
             catch (Exception ex)
             {
-                AppLog.Warning($"Active game screen detection failed, falling back to primary screen: {ex.Message}");
+                AppLog.Failure("Active game screen detection; falling back to the primary screen", ex);
             }
         }
         return SystemParameters.WorkArea;

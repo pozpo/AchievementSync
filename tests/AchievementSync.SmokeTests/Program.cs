@@ -2339,6 +2339,11 @@ try
     var genericCrashBandicootSavePath = Path.Combine(isolatedLocalAppData, "CrashBandicoot", "Save", "profile.sav");
     var mortalShell2MetaSavePath = Path.Combine(isolatedLocalAppData, "MortalShell2", "Saved", "SaveGames", "MetaSaveGame.sav");
     var mortalShell2WorldSavePath = Path.Combine(isolatedLocalAppData, "MortalShell2", "Saved", "SaveGames", "WorldState_0.sav");
+    var mafiaOldCountrySavePath = Path.Combine(isolatedLocalAppData, "Hangar 13 Games", "Mafia The Old Country", "SaveGames", "76561199885609379", "StoryProgression.sav");
+    var p1348SavePath = Path.Combine(isolatedLocalAppData, "P1348", "Saved", "SaveGames", "profile.sav");
+    var genericPublisherGameSavePath = Path.Combine(isolatedLocalAppData, "Studio Group", "Games", "Action Title Alpha", "Profiles", "Profile_01", "SaveGames", "slot.sav");
+    var genericVendorGameSavePath = Path.Combine(isolatedLocalAppData, "Publisher Two", "Products", "Strategy Beta", "User_2", "RemoteStorage", "profile.sav");
+    var genericStudioGameSavePath = Path.Combine(isolatedLocalAppData, "Indie Studio", "Another RPG Gamma", "Saved", "PlayerData", "world.dat");
     var uninstalledNestedSavePath = Path.Combine(isolatedAppData, "NestedGame", "Save", "slot.dat");
     var unknownNativeSavePath = Path.Combine(isolatedAppData, "UnlinkedGame", "slot.sav");
     var unknownAppSavePath = Path.Combine(isolatedAppData, "UnlinkedApplication", "Save", "slot.sav");
@@ -2356,6 +2361,11 @@ try
     foreach (var genericPath in new[] { genericDownloadCachePath, genericCrashReportPath, genericTelemetryPath, genericDiagnosticPath, genericTempPath, genericUpdateStagingPath, genericLauncherSavePath, genericCacheFilePath, genericCacheDirectoryPath, genericNestedLauncherPath, genericUnrealSavePath, genericCrashBandicootSavePath })
         Directory.CreateDirectory(Path.GetDirectoryName(genericPath)!);
     Directory.CreateDirectory(Path.GetDirectoryName(mortalShell2MetaSavePath)!);
+    Directory.CreateDirectory(Path.GetDirectoryName(mafiaOldCountrySavePath)!);
+    Directory.CreateDirectory(Path.GetDirectoryName(p1348SavePath)!);
+    Directory.CreateDirectory(Path.GetDirectoryName(genericPublisherGameSavePath)!);
+    Directory.CreateDirectory(Path.GetDirectoryName(genericVendorGameSavePath)!);
+    Directory.CreateDirectory(Path.GetDirectoryName(genericStudioGameSavePath)!);
     Directory.CreateDirectory(Path.GetDirectoryName(uninstalledNestedSavePath)!);
     Directory.CreateDirectory(Path.GetDirectoryName(unknownNativeSavePath)!);
     Directory.CreateDirectory(Path.GetDirectoryName(unknownAppSavePath)!);
@@ -2382,6 +2392,11 @@ try
     File.WriteAllBytes(genericCrashBandicootSavePath, [85, 86, 87]);
     File.WriteAllBytes(mortalShell2MetaSavePath, [101, 102, 103]);
     File.WriteAllBytes(mortalShell2WorldSavePath, [104, 105, 106]);
+    File.WriteAllBytes(mafiaOldCountrySavePath, [111, 112, 113]);
+    File.WriteAllBytes(p1348SavePath, [114, 115, 116]);
+    File.WriteAllBytes(genericPublisherGameSavePath, [121, 122, 123]);
+    File.WriteAllBytes(genericVendorGameSavePath, [124, 125, 126]);
+    File.WriteAllBytes(genericStudioGameSavePath, [127, 128, 129]);
     File.WriteAllBytes(eldenRingCo2SavePath, [21, 22, 23]);
     File.WriteAllBytes(eldenRingCo2BackupPath, [24, 25, 26]);
     File.WriteAllBytes(eldenRingUnpairedBackupPath, [27, 28, 29]);
@@ -2444,6 +2459,69 @@ try
         && genericNativeAppDataResults.Any(save => save.SourcePath == genericUnrealSavePath)
         && genericNativeAppDataResults.Any(save => save.SourcePath == genericCrashBandicootSavePath),
         "game-agnostic native discovery filters cache, download, crash, telemetry, diagnostic, temp, update, launcher, and cache-named files while preserving unrelated games and a Crash Bandicoot title");
+    var resolvedNestedGameTitles = await NativeSaveAppIdResolver.ResolveAsync(genericNativeAppDataResults,
+        (title, _) => Task.FromResult<string?>(title.Equals("Mafia The Old Country", StringComparison.OrdinalIgnoreCase) ? "1941540"
+            : title.Equals("P1348", StringComparison.OrdinalIgnoreCase) && SteamDbAppIdLookup.IsExactTitleMatch(title, "1348 Ex Voto") ? "1895900"
+            : title.Equals("Action Title Alpha", StringComparison.OrdinalIgnoreCase) ? "1900101"
+            : title.Equals("Strategy Beta", StringComparison.OrdinalIgnoreCase) ? "1900102"
+            : title.Equals("Another RPG Gamma", StringComparison.OrdinalIgnoreCase) ? "1900103"
+            : null));
+    var genericNestedCandidates = new[]
+    {
+        genericNativeAppDataResults.SingleOrDefault(save => save.SourcePath == genericPublisherGameSavePath),
+        genericNativeAppDataResults.SingleOrDefault(save => save.SourcePath == genericVendorGameSavePath),
+        genericNativeAppDataResults.SingleOrDefault(save => save.SourcePath == genericStudioGameSavePath),
+    };
+    Check(genericNestedCandidates.All(save => save is not null)
+        && genericNestedCandidates[0]!.GameTitle == "Action Title Alpha"
+        && genericNestedCandidates[1]!.GameTitle == "Strategy Beta"
+        && genericNestedCandidates[2]!.GameTitle == "Another RPG Gamma",
+        "native AppData discovery infers the nearest game-title folder across unrelated publisher, product, profile, user, cloud-storage, and engine-save containers");
+    var generalizedNestedResolution = await NativeSaveAppIdResolver.ResolveAsync(
+        genericNestedCandidates.Select(save => save!).ToArray(),
+        (title, _) => Task.FromResult<string?>(title switch
+        {
+            "Action Title Alpha" => "1900101",
+            "Strategy Beta" => "1900102",
+            "Another RPG Gamma" => "1900103",
+            _ => null,
+        }));
+    Check(generalizedNestedResolution.Select(save => save.AppId).OrderBy(id => id, StringComparer.Ordinal)
+            .SequenceEqual(new[] { "1900101", "1900102", "1900103" })
+        && generalizedNestedResolution.All(save => save.BackupFolder is null
+            && save.RepoPath.StartsWith("AppID/19", StringComparison.Ordinal)),
+        "each independently discovered nested game folder is resolved to its own Steam AppID instead of inheriting the publisher-folder identity");
+    var mafiaOldCountrySave = resolvedNestedGameTitles.SingleOrDefault(save => save.SourcePath == mafiaOldCountrySavePath);
+    var p1348Save = resolvedNestedGameTitles.SingleOrDefault(save => save.SourcePath == p1348SavePath);
+    Check(mafiaOldCountrySave is { AppId: "1941540", BackupFolder: null }
+        && mafiaOldCountrySave.RepoPath == "AppID/1941540/save/native-appdata-local/SaveGames/76561199885609379/StoryProgression.sav",
+        "nested Mafia The Old Country saves inherit the inner game-folder title instead of the Hangar 13 publisher folder and map to AppID 1941540");
+    Check(SteamDbAppIdLookup.IsExactTitleMatch("P1348", "1348 Ex Voto")
+        && p1348Save is { AppId: "1895900", BackupFolder: null }
+        && p1348Save.RepoPath == "AppID/1895900/save/native-appdata-local/Saved/SaveGames/profile.sav",
+        "P1348 project-folder code maps to the verified 1348 Ex Voto Steam title and AppID 1895900");
+    var highVolumeNativeCandidates = Enumerable.Range(1, 30).Select(index =>
+    {
+        var title = $"LookupGame{index}";
+        var appId = $"native-local-{index}";
+        var relative = Path.Combine("Save", "slot.sav");
+        return new DiscoveredSaveFile(appId, "native-appdata-local", relative,
+            Path.Combine(tempRoot, $"lookup-{index}.sav"), 3, "fixture-hash", $"AppID/{appId}/save/{relative}",
+            GameTitle: title);
+    }).ToArray();
+    var highVolumeLookupAttempts = 0;
+    var highVolumeResolved = await NativeSaveAppIdResolver.ResolveAsync(highVolumeNativeCandidates,
+        (title, _) =>
+        {
+            Interlocked.Increment(ref highVolumeLookupAttempts);
+            return Task.FromResult<string?>("1890000");
+        });
+    Check(highVolumeLookupAttempts == 30 && highVolumeResolved.All(save => save.AppId == "1890000" && save.BackupFolder is null),
+        "native AppID resolution checks every discovered game title instead of leaving titles after the first 24 under _platforms");
+    Check(SteamDbAppIdLookup.BuildSearchTerms("P1348").Contains("1348", StringComparer.Ordinal)
+        && SteamDbAppIdLookup.BuildSearchTerms("STU-912345").Contains("912345", StringComparer.Ordinal)
+        && SteamDbAppIdLookup.IsExactTitleMatch("STU-912345", "912345 Project Name"),
+        "background Steam Store and Community search expand arbitrary alphabetic project-code folders into numeric title queries");
     var mortalShell2Candidates = await SaveFileDiscoverer.DiscoverUnlinkedNativeSavesAsync(
         new Dictionary<string, string>(StringComparer.Ordinal), roamingRootOverride: Path.Combine(tempRoot, "empty-roaming-appdata"),
         localAppDataRootOverride: isolatedLocalAppData);

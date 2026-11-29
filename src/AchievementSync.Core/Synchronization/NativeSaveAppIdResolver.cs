@@ -8,8 +8,10 @@ namespace AchievementSync.Core.Synchronization;
 /// <summary>Maps discovered native AppData save folders to Steam AppIDs without requiring the game to be installed.</summary>
 public static class NativeSaveAppIdResolver
 {
-    private static readonly TimeSpan NegativeLookupCacheDuration = TimeSpan.FromMinutes(15);
-    private static readonly ConcurrentDictionary<string, CachedTitleLookup> TitleLookupCache = new(StringComparer.Ordinal);
+    // Cache confirmed mappings only. A negative result can be caused by a transient network/API
+    // failure or by a lookup made before a later, more complete search. Keeping misses globally
+    // for 15 minutes prevented subsequent backup passes from resolving titles such as MortalShell2.
+    private static readonly ConcurrentDictionary<string, string> TitleLookupCache = new(StringComparer.Ordinal);
 
     public static async Task<IReadOnlyList<DiscoveredSaveFile>> ResolveAsync(
         IReadOnlyList<DiscoveredSaveFile> saves,
@@ -44,20 +46,20 @@ public static class NativeSaveAppIdResolver
             .ToArray();
 
         var appIdsByTitle = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
-        var now = DateTimeOffset.UtcNow;
         foreach (var group in titleGroups)
         {
-            if (TitleLookupCache.TryGetValue(group.Key, out var cached)
-                && (cached.AppId is not null || now - cached.CachedAt < NegativeLookupCacheDuration)
-                && AppIdValidator.IsValid(cached.AppId))
+            if (TitleLookupCache.TryGetValue(group.Key, out var cachedAppId)
+                && AppIdValidator.IsValid(cachedAppId))
             {
-                appIdsByTitle[group.Key] = cached.AppId!;
+                appIdsByTitle[group.Key] = cachedAppId;
             }
         }
 
+        // A failed lookup is deliberately not cached. A later backup pass must be able to retry
+        // after a transient Steam search failure or when a more complete title query is available.
         var titleGroupsToLookup = titleGroups
-            .Where(group => !TitleLookupCache.TryGetValue(group.Key, out var cached)
-                || (cached.AppId is null && now - cached.CachedAt >= NegativeLookupCacheDuration))
+            .Where(group => !TitleLookupCache.TryGetValue(group.Key, out var cachedAppId)
+                || !AppIdValidator.IsValid(cachedAppId))
             .ToArray();
         await Parallel.ForEachAsync(titleGroupsToLookup,
             new ParallelOptions { MaxDegreeOfParallelism = 3, CancellationToken = cancellationToken },
@@ -66,8 +68,15 @@ public static class NativeSaveAppIdResolver
                 var title = group.First().GameTitle!;
                 var appId = await titleLookupAsync(title, token).ConfigureAwait(false);
                 var validAppId = AppIdValidator.IsValid(appId) ? appId : null;
-                TitleLookupCache[group.Key] = new CachedTitleLookup(validAppId, DateTimeOffset.UtcNow);
-                if (validAppId is not null) appIdsByTitle[group.Key] = validAppId;
+                if (validAppId is not null)
+                {
+                    TitleLookupCache[group.Key] = validAppId;
+                    appIdsByTitle[group.Key] = validAppId;
+                }
+                else
+                {
+                    TitleLookupCache.TryRemove(group.Key, out _);
+                }
             }).ConfigureAwait(false);
 
         return saves.Select(save =>
@@ -163,5 +172,4 @@ public static class NativeSaveAppIdResolver
         return safe.Length == 0 ? "unknown" : safe;
     }
 
-    private sealed record CachedTitleLookup(string? AppId, DateTimeOffset CachedAt);
 }

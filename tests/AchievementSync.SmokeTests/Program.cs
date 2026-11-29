@@ -2533,7 +2533,7 @@ try
     var machinePartySave = resolvedNestedGameTitles.SingleOrDefault(save => save.SourcePath == appUserDataMachinePartySavePath);
     Check(machinePartySave is { GameTitle: "Machine Party", AppId: "1900104", BackupFolder: null }
         && machinePartySave.RepoPath == "AppID/1900104/save/native-appdata-local/profile.sav",
-        "app_userdata\save\Machine Party is discovered using the inner game-folder name and independently resolves to its Steam AppID");
+        "app_userdata\\save\\Machine Party is discovered using the inner game-folder name and independently resolves to its Steam AppID");
     var mafiaOldCountrySave = resolvedNestedGameTitles.SingleOrDefault(save => save.SourcePath == mafiaOldCountrySavePath);
     var p1348Save = resolvedNestedGameTitles.SingleOrDefault(save => save.SourcePath == p1348SavePath);
     Check(mafiaOldCountrySave is { AppId: "1941540", BackupFolder: null }

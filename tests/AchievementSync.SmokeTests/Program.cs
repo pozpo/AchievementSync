@@ -2320,6 +2320,25 @@ try
     var eldenRingCo2SavePath = Path.Combine(eldenRingAccountDirectory, "ER0000.co2");
     var eldenRingCo2BackupPath = Path.Combine(eldenRingAccountDirectory, "ER0000.co2.bak");
     var eldenRingUnpairedBackupPath = Path.Combine(eldenRingAccountDirectory, "settings.json.bak");
+    var nightreignSavePath = Path.Combine(isolatedAppData, "Nightreign", "76561199548635648", "NR0000.co2");
+    var isolatedLocalAppData = Path.Combine(tempRoot, "isolated-local-appdata");
+    var dinnerCachePath = Path.Combine(isolatedLocalAppData, "Dinner", "Saved", "PersistentDownloadDir", "WBASDK", "Save", "f09e73ec2b99e39e30b4252f497ef32b");
+    var epicLauncherCachePath = Path.Combine(isolatedLocalAppData, "EpicGamesLauncher", "Saved", "Data", "OC_bf8efdcf82404a1b9d65f3f9fe6c7de0.dat");
+    var projectPbzCrashMetadataPath = Path.Combine(isolatedLocalAppData, "ProjectPBZ", "Saved", "PBZCrashes", "metadata");
+    var genericDownloadCachePath = Path.Combine(isolatedLocalAppData, "GameWithDownloads", "Saved", "PersistentDownloadDir", "WBASDK", "Save", "payload.dat");
+    var genericCrashReportPath = Path.Combine(isolatedLocalAppData, "DifferentGame", "Saved", "CrashReports", "metadata");
+    var genericTelemetryPath = Path.Combine(isolatedLocalAppData, "AnotherGame", "Saved", "Telemetry", "events.dat");
+    var genericDiagnosticPath = Path.Combine(isolatedLocalAppData, "YetAnotherGame", "Saved", "Diagnostics", "report.dat");
+    var genericTempPath = Path.Combine(isolatedLocalAppData, "SomeOtherGame", "Saved", "TemporaryBuildData", "Save", "stale.dat");
+    var genericUpdateStagingPath = Path.Combine(isolatedLocalAppData, "PatchTestGame", "Saved", "UpdateStaging", "Save", "patch.dat");
+    var genericLauncherSavePath = Path.Combine(isolatedLocalAppData, "UnlistedVendorLauncher", "Save", "session.sav");
+    var genericCacheFilePath = Path.Combine(isolatedLocalAppData, "GameWithSaveExtras", "Save", "ProfileCache.dat");
+    var genericCacheDirectoryPath = Path.Combine(isolatedLocalAppData, "NetworkedGame", "Saved", "NetworkCache", "Save", "payload.dat");
+    var genericNestedLauncherPath = Path.Combine(isolatedLocalAppData, "ApplicationDataContainer", "SomeUnlistedLauncher", "Save", "session.sav");
+    var genericUnrealSavePath = Path.Combine(isolatedLocalAppData, "UnlistedUnrealGame", "Saved", "SaveGames", "slot.dat");
+    var genericCrashBandicootSavePath = Path.Combine(isolatedLocalAppData, "CrashBandicoot", "Save", "profile.sav");
+    var mortalShell2MetaSavePath = Path.Combine(isolatedLocalAppData, "MortalShell2", "Saved", "SaveGames", "MetaSaveGame.sav");
+    var mortalShell2WorldSavePath = Path.Combine(isolatedLocalAppData, "MortalShell2", "Saved", "SaveGames", "WorldState_0.sav");
     var uninstalledNestedSavePath = Path.Combine(isolatedAppData, "NestedGame", "Save", "slot.dat");
     var unknownNativeSavePath = Path.Combine(isolatedAppData, "UnlinkedGame", "slot.sav");
     var unknownAppSavePath = Path.Combine(isolatedAppData, "UnlinkedApplication", "Save", "slot.sav");
@@ -2330,6 +2349,13 @@ try
     Directory.CreateDirectory(Path.GetDirectoryName(roamingSavePath)!);
     Directory.CreateDirectory(Path.GetDirectoryName(eldenRingSavePath)!);
     Directory.CreateDirectory(eldenRingAccountDirectory);
+    Directory.CreateDirectory(Path.GetDirectoryName(nightreignSavePath)!);
+    Directory.CreateDirectory(Path.GetDirectoryName(dinnerCachePath)!);
+    Directory.CreateDirectory(Path.GetDirectoryName(epicLauncherCachePath)!);
+    Directory.CreateDirectory(Path.GetDirectoryName(projectPbzCrashMetadataPath)!);
+    foreach (var genericPath in new[] { genericDownloadCachePath, genericCrashReportPath, genericTelemetryPath, genericDiagnosticPath, genericTempPath, genericUpdateStagingPath, genericLauncherSavePath, genericCacheFilePath, genericCacheDirectoryPath, genericNestedLauncherPath, genericUnrealSavePath, genericCrashBandicootSavePath })
+        Directory.CreateDirectory(Path.GetDirectoryName(genericPath)!);
+    Directory.CreateDirectory(Path.GetDirectoryName(mortalShell2MetaSavePath)!);
     Directory.CreateDirectory(Path.GetDirectoryName(uninstalledNestedSavePath)!);
     Directory.CreateDirectory(Path.GetDirectoryName(unknownNativeSavePath)!);
     Directory.CreateDirectory(Path.GetDirectoryName(unknownAppSavePath)!);
@@ -2338,6 +2364,24 @@ try
     Directory.CreateDirectory(Path.GetDirectoryName(mozillaProfileDatabase)!);
     File.WriteAllBytes(roamingSavePath, [4, 5, 6]);
     File.WriteAllBytes(eldenRingSavePath, [7, 8, 9]);
+    File.WriteAllBytes(nightreignSavePath, [31, 32, 33]);
+    File.WriteAllBytes(dinnerCachePath, [41, 42, 43]);
+    File.WriteAllBytes(epicLauncherCachePath, [51, 52, 53]);
+    File.WriteAllBytes(projectPbzCrashMetadataPath, []);
+    File.WriteAllBytes(genericDownloadCachePath, [61, 62, 63]);
+    File.WriteAllBytes(genericCrashReportPath, []);
+    File.WriteAllBytes(genericTelemetryPath, [64, 65, 66]);
+    File.WriteAllBytes(genericDiagnosticPath, [67, 68, 69]);
+    File.WriteAllBytes(genericTempPath, [70, 71, 72]);
+    File.WriteAllBytes(genericUpdateStagingPath, [73, 74, 75]);
+    File.WriteAllBytes(genericLauncherSavePath, [76, 77, 78]);
+    File.WriteAllBytes(genericCacheFilePath, [79, 80, 81]);
+    File.WriteAllBytes(genericCacheDirectoryPath, [88, 89, 90]);
+    File.WriteAllBytes(genericNestedLauncherPath, [91, 92, 93]);
+    File.WriteAllBytes(genericUnrealSavePath, [82, 83, 84]);
+    File.WriteAllBytes(genericCrashBandicootSavePath, [85, 86, 87]);
+    File.WriteAllBytes(mortalShell2MetaSavePath, [101, 102, 103]);
+    File.WriteAllBytes(mortalShell2WorldSavePath, [104, 105, 106]);
     File.WriteAllBytes(eldenRingCo2SavePath, [21, 22, 23]);
     File.WriteAllBytes(eldenRingCo2BackupPath, [24, 25, 26]);
     File.WriteAllBytes(eldenRingUnpairedBackupPath, [27, 28, 29]);
@@ -2385,6 +2429,32 @@ try
         "unmatched AppData save candidates remain temporary native IDs until an exact Steam title match is confirmed");
     Check(!independentNativeSaves.Any(save => save.SourcePath == mozillaProfileDatabase),
         "Mozilla Firefox profile databases are excluded from independent native save backup discovery");
+    var nativeAppDataEdgeCases = await SaveFileDiscoverer.DiscoverUnlinkedNativeSavesAsync(
+        new Dictionary<string, string>(StringComparer.Ordinal), roamingRootOverride: isolatedAppData,
+        localAppDataRootOverride: isolatedLocalAppData);
+    Check(!nativeAppDataEdgeCases.Any(save => save.SourcePath == dinnerCachePath
+            || save.SourcePath == epicLauncherCachePath
+            || save.SourcePath == projectPbzCrashMetadataPath),
+        "native AppData discovery excludes PersistentDownloadDir, EpicGamesLauncher data, and PBZ crash metadata");
+    var genericNativeAppDataResults = await SaveFileDiscoverer.DiscoverUnlinkedNativeSavesAsync(
+        new Dictionary<string, string>(StringComparer.Ordinal), roamingRootOverride: Path.Combine(tempRoot, "empty-roaming-appdata"),
+        localAppDataRootOverride: isolatedLocalAppData);
+    var genericExcludedPaths = new[] { genericDownloadCachePath, genericCrashReportPath, genericTelemetryPath, genericDiagnosticPath, genericTempPath, genericUpdateStagingPath, genericLauncherSavePath, genericCacheFilePath, genericCacheDirectoryPath, genericNestedLauncherPath };
+    Check(genericExcludedPaths.All(path => !genericNativeAppDataResults.Any(save => save.SourcePath == path))
+        && genericNativeAppDataResults.Any(save => save.SourcePath == genericUnrealSavePath)
+        && genericNativeAppDataResults.Any(save => save.SourcePath == genericCrashBandicootSavePath),
+        "game-agnostic native discovery filters cache, download, crash, telemetry, diagnostic, temp, update, launcher, and cache-named files while preserving unrelated games and a Crash Bandicoot title");
+    var mortalShell2Candidates = await SaveFileDiscoverer.DiscoverUnlinkedNativeSavesAsync(
+        new Dictionary<string, string>(StringComparer.Ordinal), roamingRootOverride: Path.Combine(tempRoot, "empty-roaming-appdata"),
+        localAppDataRootOverride: isolatedLocalAppData);
+    var resolvedMortalShell2Saves = await NativeSaveAppIdResolver.ResolveAsync(mortalShell2Candidates,
+        (title, _) => Task.FromResult<string?>(title.Equals("MortalShell2", StringComparison.OrdinalIgnoreCase) ? "2584270" : null));
+    Check(SteamDbAppIdLookup.IsExactTitleMatch("MortalShell2", "Mortal Shell II")
+        && resolvedMortalShell2Saves.Count(save => save.SourcePath == mortalShell2MetaSavePath || save.SourcePath == mortalShell2WorldSavePath) == 2
+        && resolvedMortalShell2Saves.Where(save => save.SourcePath == mortalShell2MetaSavePath || save.SourcePath == mortalShell2WorldSavePath)
+            .All(save => save.AppId == "2584270" && save.BackupFolder is null
+                && save.RepoPath.StartsWith("AppID/2584270/save/native-appdata-local/Saved/SaveGames/", StringComparison.Ordinal)),
+        "MortalShell2 AppData SaveGames map both discovered saves to Mortal Shell II AppID 2584270");
     var independentSavePlan = await SaveBackupPlanner.BuildAsync("1245620", [eldenRingSave!], null, "json");
     Check(independentSavePlan.Items.Count == 1 && independentSavePlan.Manifest.AchievementSourcePath is null,
         "an AppID save backup is valid without any matching achievement source file");
@@ -2395,11 +2465,19 @@ try
     var resolvedUninstalledCandidates = await NativeSaveAppIdResolver.ResolveAsync(uninstalledNativeCandidates,
         (title, _) => Task.FromResult<string?>(title.Equals("EldenRing", StringComparison.OrdinalIgnoreCase) ? "1245620"
             : title.Equals("NestedGame", StringComparison.OrdinalIgnoreCase) ? "7654321"
+            : title.Equals("Nightreign", StringComparison.OrdinalIgnoreCase) ? "2622380"
             : null));
     var uninstalledEldenRingSave = resolvedUninstalledCandidates.SingleOrDefault(save => save.SourcePath == eldenRingSavePath);
     Check(uninstalledEldenRingSave is { AppId: "1245620", BackupFolder: null }
         && uninstalledEldenRingSave.RepoPath == "AppID/1245620/save/native-appdata-roaming/ER0000.sl2",
         "an uninstalled Elden Ring AppData save resolves by exact folder-title lookup and maps to AppID 1245620");
+    var resolvedNightreignSave = resolvedUninstalledCandidates.SingleOrDefault(save => save.SourcePath == nightreignSavePath);
+    Check(resolvedNightreignSave is { AppId: "2622380", BackupFolder: null }
+        && resolvedNightreignSave.RepoPath == "AppID/2622380/save/native-appdata-roaming/76561199548635648/NR0000.co2",
+        "an uninstalled Nightreign AppData save maps to Steam AppID 2622380 by its store-title suffix");
+    Check(SteamDbAppIdLookup.IsExactTitleMatch("Nightreign", "ELDEN RING NIGHTREIGN")
+        && !SteamDbAppIdLookup.IsExactTitleMatch("Nightreign", "ELDEN RING NIGHTREIGN DELUXE"),
+        "Steam title matching accepts a complete trailing folder-title word but rejects a non-terminal partial match");
     var resolvedEldenRingCo2Save = resolvedUninstalledCandidates.SingleOrDefault(save => save.SourcePath == eldenRingCo2SavePath);
     var resolvedEldenRingCo2Backup = resolvedUninstalledCandidates.SingleOrDefault(save => save.SourcePath == eldenRingCo2BackupPath);
     Check(resolvedEldenRingCo2Save is { AppId: "1245620" }
@@ -2425,6 +2503,13 @@ try
             && save.AppId == "3751950"
             && save.RepoPath == "AppID/3751950/save/native-appdata-roaming/save/66088/ACBlackFlag[Options].save"),
         "unmapped native saves use AppID/_platforms while both Goldberg Uplay 65043/66088 save layouts map to Steam AppID 3751950");
+    var autoSaveMainViewModelSource = await File.ReadAllTextAsync(Path.Combine(repositoryRoot.FullName, "src", "AchievementSync.Desktop", "ViewModels", "MainViewModel.cs"));
+    var autoSaveSessionEventSource = await File.ReadAllTextAsync(Path.Combine(repositoryRoot.FullName, "src", "AchievementSync.Desktop", "MainWindow.xaml.cs"));
+    Check(!autoSaveMainViewModelSource.Contains("AutoSaveMonitorLoopAsync", StringComparison.Ordinal)
+        && !autoSaveMainViewModelSource.Contains("AutoSaveMonitorInterval", StringComparison.Ordinal)
+        && autoSaveSessionEventSource.Contains("if (!e.Started && _viewModel.AutoBackupSavesAfterPlaytime)", StringComparison.Ordinal)
+        && autoSaveSessionEventSource.Contains("AutoBackupSavesAfterGameSessionAsync(game.AppId)", StringComparison.Ordinal),
+        "automatic save backup is triggered by tracked game-session end only, with no idle polling loop");
 
     // Lichii profile save IDs and optional explicitly present achievement JSON are detected without inventing a native API.
     var lichiiRoot = Path.Combine(tempRoot, "lichii-profile");

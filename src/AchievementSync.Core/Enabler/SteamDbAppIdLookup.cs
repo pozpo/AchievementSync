@@ -1,6 +1,7 @@
 using System.Net.Http;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 
 namespace AchievementSync.Core.Enabler;
 
@@ -98,30 +99,33 @@ public static class SteamDbAppIdLookup
         if (string.IsNullOrWhiteSpace(gameName)) return null;
         try
         {
-            var url = $"https://store.steampowered.com/api/storesearch/?term={Uri.EscapeDataString(gameName.Trim())}&cc=us&l=en";
-            using var request = new HttpRequestMessage(HttpMethod.Get, url);
-            request.Headers.Add("User-Agent", "Mozilla/5.0 AchievementSync/1.0");
-            using var response = await Http.SendAsync(request, cancellationToken).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode) return null;
-            var json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-            if (string.IsNullOrWhiteSpace(json) || JsonNode.Parse(json) is not JsonObject obj) return null;
-            var items = obj["items"] as JsonArray ?? obj["results"] as JsonArray;
-            if (items is null) return null;
-
-            var expectedTitle = NormalizeTitle(gameName);
             var matchingIds = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var item in items.OfType<JsonObject>())
+            foreach (var searchTerm in BuildSearchTerms(gameName))
             {
-                var returnedTitle = item["name"]?.GetValue<string>();
-                if (string.IsNullOrWhiteSpace(returnedTitle)
-                    || !string.Equals(NormalizeTitle(returnedTitle), expectedTitle, StringComparison.Ordinal)) continue;
-                var idNode = item["id"] ?? item["appid"] ?? item["app_id"];
-                if (idNode is JsonValue value)
+                var url = $"https://store.steampowered.com/api/storesearch/?term={Uri.EscapeDataString(searchTerm)}&cc=us&l=en";
+                using var request = new HttpRequestMessage(HttpMethod.Get, url);
+                request.Headers.Add("User-Agent", "Mozilla/5.0 AchievementSync/1.0");
+                using var response = await Http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+                if (!response.IsSuccessStatusCode) continue;
+                var json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(json) || JsonNode.Parse(json) is not JsonObject obj) continue;
+                var items = obj["items"] as JsonArray ?? obj["results"] as JsonArray;
+                if (items is null) continue;
+
+                foreach (var item in items.OfType<JsonObject>())
                 {
-                    if (value.TryGetValue(out int numericId) && numericId > 0) matchingIds.Add(numericId.ToString());
-                    if (value.TryGetValue(out string? textId) && int.TryParse(textId, out var parsedId) && parsedId > 0)
-                        matchingIds.Add(parsedId.ToString());
+                    var returnedTitle = item["name"]?.GetValue<string>();
+                    if (string.IsNullOrWhiteSpace(returnedTitle)
+                        || !IsExactTitleMatch(gameName, returnedTitle)) continue;
+                    var idNode = item["id"] ?? item["appid"] ?? item["app_id"];
+                    if (idNode is JsonValue value)
+                    {
+                        if (value.TryGetValue(out int numericId) && numericId > 0) matchingIds.Add(numericId.ToString());
+                        if (value.TryGetValue(out string? textId) && int.TryParse(textId, out var parsedId) && parsedId > 0)
+                            matchingIds.Add(parsedId.ToString());
+                    }
                 }
+                if (matchingIds.Count > 0) break;
             }
             return matchingIds.Count == 1 ? matchingIds.Single() : null;
         }
@@ -134,6 +138,53 @@ public static class SteamDbAppIdLookup
         return null;
     }
 
-    private static string NormalizeTitle(string value) =>
-        new(value.Where(char.IsLetterOrDigit).Select(char.ToLowerInvariant).ToArray());
+    private static IEnumerable<string> BuildSearchTerms(string gameName)
+    {
+        var compact = gameName.Trim();
+        var spaced = Regex.Replace(compact, @"(?<=[a-z])(?=[A-Z])|(?<=[A-Za-z])(?=\d)|(?<=\d)(?=[A-Za-z])", " ");
+        return new[] { compact, spaced }.Where(term => !string.IsNullOrWhiteSpace(term))
+            .Distinct(StringComparer.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Matches a folder title to an exact store title or to its complete trailing title words.
+    /// This handles games such as a folder named "Nightreign" whose store title is
+    /// "ELDEN RING NIGHTREIGN", without accepting arbitrary partial-word matches.
+    /// </summary>
+    public static bool IsExactTitleMatch(string folderTitle, string storeTitle)
+    {
+        if (string.IsNullOrWhiteSpace(folderTitle) || string.IsNullOrWhiteSpace(storeTitle)) return false;
+        if (string.Equals(NormalizeTitle(folderTitle), NormalizeTitle(storeTitle), StringComparison.Ordinal)) return true;
+
+        var folderWords = Regex.Matches(folderTitle, @"[\p{L}\p{N}]+")
+            .Cast<Match>().Select(match => NormalizeTitle(match.Value)).Where(word => word.Length > 0).ToArray();
+        var storeWords = Regex.Matches(storeTitle, @"[\p{L}\p{N}]+")
+            .Cast<Match>().Select(match => NormalizeTitle(match.Value)).Where(word => word.Length > 0).ToArray();
+        if (folderWords.Length == 0 || storeWords.Length < folderWords.Length) return false;
+        // A short one-word suffix is too ambiguous (for example, "Ring").
+        if (folderWords.Length == 1 && folderWords[0].Length < 7) return false;
+        return storeWords.Skip(storeWords.Length - folderWords.Length)
+            .SequenceEqual(folderWords, StringComparer.Ordinal);
+    }
+
+    private static string NormalizeTitle(string value)
+    {
+        // Join normalized title tokens so "Mortal Shell II" matches a folder named "MortalShell2".
+        var tokens = Regex.Matches(value, @"[\p{L}\p{N}]+")
+            .Cast<Match>().Select(match => NormalizeRomanNumeralToken(match.Value)).ToArray();
+        return string.Concat(tokens);
+    }
+
+    private static string NormalizeRomanNumeralToken(string token)
+    {
+        var normalized = new string(token.Where(char.IsLetterOrDigit).Select(char.ToLowerInvariant).ToArray());
+        if (!string.Equals(token, token.ToUpperInvariant(), StringComparison.Ordinal)) return normalized;
+        return normalized switch
+        {
+            "ii" => "2", "iii" => "3", "iv" => "4", "vi" => "6", "vii" => "7", "viii" => "8", "ix" => "9",
+            "x" => "10", "xi" => "11", "xii" => "12", "xiii" => "13", "xiv" => "14", "xv" => "15",
+            "xvi" => "16", "xvii" => "17", "xviii" => "18", "xix" => "19", "xx" => "20",
+            _ => normalized
+        };
+    }
 }

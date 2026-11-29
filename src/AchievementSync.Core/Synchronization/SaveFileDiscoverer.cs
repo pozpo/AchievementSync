@@ -62,6 +62,42 @@ public static class SaveFileDiscoverer
     // they are never discovered or backed up, whatever the backup mode.
     private static readonly string[] AuxiliaryFileNameFragments = ["setting", "config", "cache", "preferences", "prefs"];
     private static readonly string[] AuxiliaryDirectoryNameFragments = ["setting", "config", "cache"];
+    // Apply semantic exclusions to every nested AppData candidate, regardless of the game or publisher.
+    // The root game-title folder is handled separately so titles such as Crash Bandicoot are not rejected.
+    private static readonly string[] NativeAppDataSkippedDirectoryNameFragments = ["download", "telemetry", "diagnostic", "dump", "staging", "updatestaging", "patchstaging", "temporary", "launcher", "updater", "installer", "webhelper", "bootstrapper", "crashreporter", "crashhandler"];
+    private static readonly string[] NativeAppDataNonGameRootNameFragments = ["launcher", "updater", "installer", "webhelper", "bootstrapper", "crashreporter", "crashhandler"];
+    private static readonly string[] NativeAppDataSkippedFileNameFragments = ["download", "telemetry", "diagnostic", "dump", "staging", "temporary"];
+    private static bool IsNativeAppDataCrashDirectory(string name)
+    {
+        var normalized = NormalizeAlphaNumeric(name);
+        return normalized == "crash" || normalized.EndsWith("crashes", StringComparison.Ordinal)
+            || normalized.Contains("crashreport", StringComparison.Ordinal)
+            || normalized.Contains("crashdump", StringComparison.Ordinal)
+            || normalized.Contains("minidump", StringComparison.Ordinal);
+    }
+    private static bool IsSkippedNativeAppDataDirectory(string path)
+    {
+        var name = Path.GetFileName(path);
+        var normalized = NormalizeAlphaNumeric(name);
+        return IsSkippedDirectory(path) || IsNativeAppDataCrashDirectory(name)
+            || normalized is "temp" or "tmp"
+            || NativeAppDataSkippedDirectoryNameFragments.Any(fragment => normalized.Contains(fragment, StringComparison.Ordinal));
+    }
+    private static bool IsSkippedNativeAppDataRoot(string path)
+    {
+        var name = Path.GetFileName(path);
+        var normalized = NormalizeAlphaNumeric(name);
+        return IsSkippedDirectory(path) || SkipNativeAppDataRoots.Contains(name)
+            || NativeAppDataNonGameRootNameFragments.Any(fragment => normalized.Contains(fragment, StringComparison.Ordinal));
+    }
+    private static bool IsSkippedNativeAppDataFile(string path)
+    {
+        var name = Path.GetFileName(path);
+        var normalized = NormalizeAlphaNumeric(Path.GetFileNameWithoutExtension(name));
+        return IsSkippedFileName(name) || IsNativeAppDataCrashDirectory(normalized)
+            || normalized is "temp" or "tmp"
+            || NativeAppDataSkippedFileNameFragments.Any(fragment => normalized.Contains(fragment, StringComparison.Ordinal));
+    }
 
     private static bool IsAuxiliaryFileName(string fileName)
     {
@@ -93,12 +129,19 @@ public static class SaveFileDiscoverer
     // common in browser and application data and are only accepted in platform-specific configured roots.
     private static readonly HashSet<string> LooseNativeSaveLeafFolderNames = new(StringComparer.OrdinalIgnoreCase)
     {
-        "Save", "Saves", "SaveData", "SaveGames", "Saved", "SavedGames", "Remote", "PlayerData", "Autosave", "Autosaves",
+        "Save", "Saves", "SaveData", "SaveGames", "SavedGames", "Remote", "PlayerData", "Autosave", "Autosaves",
     };
 
     private static readonly HashSet<string> ConfiguredSaveLeafFolderNames = new(StringComparer.OrdinalIgnoreCase)
     {
         "Save", "Saves", "SaveData", "SaveGames", "Saved", "SavedGames", "PlayerData", "Autosave", "Autosaves",
+    };
+
+    // Do not treat a generic Unreal-style "Saved" folder as a game-save leaf in unlinked AppData.
+    // Its Data, crash-report and launcher-cache children are frequently not player saves.
+    private static readonly HashSet<string> NativeAppDataSaveLeafFolderNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Save", "Saves", "SaveData", "SaveGames", "SavedGames", "Remote", "PlayerData", "Autosave", "Autosaves",
     };
 
     /// <summary>AppID-scoped emulator/launcher roots. Placeholders: {appid}.</summary>
@@ -263,8 +306,7 @@ public static class SaveFileDiscoverer
                 try
                 {
                     gameDirectories = Directory.GetDirectories(root)
-                        .Where(directory => !IsSkippedDirectory(directory)
-                            && !SkipNativeAppDataRoots.Contains(Path.GetFileName(directory)))
+                        .Where(directory => !IsSkippedNativeAppDataRoot(directory))
                         .Order(StringComparer.OrdinalIgnoreCase)
                         .Take(2000)
                         .ToArray();
@@ -315,7 +357,7 @@ public static class SaveFileDiscoverer
                     foreach (var saveDirectory in saveDirectories)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
-                        var inferredSaveFolder = !ConfiguredSaveLeafFolderNames.Contains(Path.GetFileName(saveDirectory));
+                        var inferredSaveFolder = !NativeAppDataSaveLeafFolderNames.Contains(Path.GetFileName(saveDirectory));
                         CollectLooseNativeSaveTree(gameDirectory, saveDirectory, platformRootKey, planId, title,
                             null, nativeRepoPrefix, results, seen, cancellationToken,
                             distinctiveFilesOnly: inferredSaveFolder);
@@ -776,7 +818,7 @@ public static class SaveFileDiscoverer
             try
             {
                 children = Directory.GetDirectories(directory)
-                    .Where(child => !IsSkippedDirectory(child))
+                    .Where(child => !IsSkippedNativeAppDataDirectory(child))
                     .Take(500)
                     .ToArray();
             }
@@ -819,7 +861,7 @@ public static class SaveFileDiscoverer
             try
             {
                 children = Directory.GetDirectories(directory)
-                    .Where(child => !IsSkippedDirectory(child))
+                    .Where(child => !IsSkippedNativeAppDataDirectory(child))
                     .Take(256)
                     .ToArray();
             }
@@ -829,7 +871,7 @@ public static class SaveFileDiscoverer
             foreach (var child in children)
             {
                 var name = Path.GetFileName(child);
-                if (ConfiguredSaveLeafFolderNames.Contains(name))
+                if (NativeAppDataSaveLeafFolderNames.Contains(name))
                 {
                     results.Add(child);
                     continue;
@@ -862,7 +904,7 @@ public static class SaveFileDiscoverer
 
     private static bool IsDirectNativeSaveFile(string path)
     {
-        if (IsAuxiliaryFileName(Path.GetFileName(path))) return false;
+        if (IsSkippedNativeAppDataFile(path)) return false;
         var extension = Path.GetExtension(path);
         if (DirectNativeSaveExtensions.Contains(extension)) return true;
         return extension.Equals(".bak", StringComparison.OrdinalIgnoreCase) && IsPairedSaveBackup(path);
@@ -1061,7 +1103,7 @@ public static class SaveFileDiscoverer
             {
                 files = Directory.GetFiles(directory);
                 children = Directory.GetDirectories(directory)
-                    .Where(child => !IsSkippedDirectory(child)).ToArray();
+                    .Where(child => !IsSkippedNativeAppDataDirectory(child)).ToArray();
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
                                                or System.Security.SecurityException) { continue; }
@@ -1104,7 +1146,7 @@ public static class SaveFileDiscoverer
         try
         {
             fullPath = Path.GetFullPath(file);
-            if (!IsUnderRoot(gameDirectory, fullPath) || !seen.Add(fullPath)) return;
+            if (!IsUnderRoot(gameDirectory, fullPath) || IsSkippedNativeAppDataFile(fullPath) || !seen.Add(fullPath)) return;
             if ((File.GetAttributes(fullPath) & FileAttributes.ReparsePoint) != 0) return;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException

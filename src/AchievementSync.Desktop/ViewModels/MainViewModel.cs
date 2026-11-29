@@ -60,13 +60,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     private readonly AchievementUnlockTracker _unlockTracker;
     private readonly IStartupRegistration _startupRegistration;
     private readonly SemaphoreSlim _changedSourceGate = new(1, 1);
-    private readonly object _autoSaveMonitorSync = new();
-    private CancellationTokenSource? _autoSaveMonitorCancellation;
-    private Task? _autoSaveMonitorTask;
-    private bool _isDisposed;
 
-    private static readonly TimeSpan AutoSaveMonitorInterval = TimeSpan.FromSeconds(45);
-    private static readonly TimeSpan AutoSaveStableDuration = TimeSpan.FromSeconds(90);
     private static readonly HashSet<string> SaveBackupAdapterPlatforms = new(StringComparer.OrdinalIgnoreCase)
     {
         "xbox", "gfwl", "xbox360", "playstation", "gog", "epic", "uplay", "ea",
@@ -179,7 +173,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         _enableDiagnostics = enableDiagnostics;
         _settings = settings ?? _settingsStore.Load();
         if (_settings.AutoBackupSavesAfterPlaytime)
-            _backupStatus = "Automatic save backups are on. Monitoring known game-save and configured platform locations.";
+            _backupStatus = "Automatic save backup is enabled. Saves are uploaded only when a tracked play session ends.";
         MigrateLegacyPlatformCredentials();
         _platformSourceOptions = BuildPlatformSourceOptions();
         _enablerService = new AchievementEnablerService(
@@ -286,8 +280,6 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         RefreshGitHubAvatar();
         if (_isGitHubSignedIn && (string.IsNullOrWhiteSpace(_settings.GitHubDisplayName) || string.IsNullOrWhiteSpace(_settings.GitHubAvatarUrl)))
             _ = RefreshGitHubAccountDetailsAsync();
-        if (_settings.AutoBackupSavesAfterPlaytime && Application.Current is not null)
-            StartAutoSaveMonitoring();
     }
 
     private void RefreshGitHubAvatar()
@@ -678,10 +670,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             SaveSettings();
             OnPropertyChanged();
             BackupStatus = value
-                ? "Automatic save backups are on. Monitoring known game-save and configured platform locations."
+                ? "Automatic save backup is enabled. Saves are uploaded only when a tracked play session ends."
                 : "Automatic save backups are off.";
-            if (value) StartAutoSaveMonitoring();
-            else StopAutoSaveMonitoring();
         }
     }
     public Visibility AutoSyncStatusVisibility => AutoSyncAfterUnlock ? Visibility.Visible : Visibility.Collapsed;
@@ -2081,212 +2071,6 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             StringComparer.Ordinal);
     }
 
-    private void StartAutoSaveMonitoring()
-    {
-        lock (_autoSaveMonitorSync)
-        {
-            if (_isDisposed || !AutoBackupSavesAfterPlaytime
-                || _autoSaveMonitorTask is { IsCompleted: false }) return;
-
-            var cancellation = new CancellationTokenSource();
-            _autoSaveMonitorCancellation = cancellation;
-            _autoSaveMonitorTask = Task.Run(() => AutoSaveMonitorLoopAsync(cancellation));
-        }
-    }
-
-    private void StopAutoSaveMonitoring()
-    {
-        lock (_autoSaveMonitorSync)
-            _autoSaveMonitorCancellation?.Cancel();
-    }
-
-    private async Task AutoSaveMonitorLoopAsync(CancellationTokenSource lifetime)
-    {
-        var cancellationToken = lifetime.Token;
-        var lastObserved = new Dictionary<string, DiscoveredSaveFile>(StringComparer.OrdinalIgnoreCase);
-        var pendingChanges = new Dictionary<string, PendingAutoSaveChange>(StringComparer.OrdinalIgnoreCase);
-        var hasBaseline = false;
-        try
-        {
-            // Let startup discovery and the user's sign-in finish before the first snapshot.
-            await Task.Delay(TimeSpan.FromSeconds(15), cancellationToken);
-            while (!cancellationToken.IsCancellationRequested && AutoBackupSavesAfterPlaytime)
-            {
-                try
-                {
-                    var discovered = await DiscoverAllSaveFilesAsync(cancellationToken);
-                    var current = discovered
-                        .GroupBy(save => save.SourcePath, StringComparer.OrdinalIgnoreCase)
-                        .Select(group => group.First())
-                        .ToDictionary(save => save.SourcePath, StringComparer.OrdinalIgnoreCase);
-                    var now = DateTimeOffset.UtcNow;
-
-                    if (!hasBaseline)
-                    {
-                        foreach (var (path, save) in current) lastObserved[path] = save;
-                        hasBaseline = true;
-                        await UpdateAutoSaveStatusAsync(
-                            $"Monitoring {current.Count:N0} game-save files across known and configured locations for new or changed files.");
-                    }
-                    else
-                    {
-                        foreach (var stalePath in pendingChanges.Keys.Where(path => !current.ContainsKey(path)).ToArray())
-                            pendingChanges.Remove(stalePath);
-
-                        var ready = new List<DiscoveredSaveFile>();
-                        foreach (var (path, save) in current)
-                        {
-                            if (!lastObserved.TryGetValue(path, out var previous)
-                                || !SameAutoSaveSnapshot(previous, save))
-                            {
-                                pendingChanges[path] = new PendingAutoSaveChange(save, now, 0, DateTimeOffset.MinValue);
-                            }
-                            else if (pendingChanges.TryGetValue(path, out var pending))
-                            {
-                                if (!SameAutoSaveSnapshot(pending.Save, save))
-                                {
-                                    pendingChanges[path] = new PendingAutoSaveChange(save, now, 0, DateTimeOffset.MinValue);
-                                }
-                                else
-                                {
-                                    pending = pending with { StableObservations = pending.StableObservations + 1 };
-                                    pendingChanges[path] = pending;
-                                    if (pending.StableObservations >= 2
-                                        && now - pending.ChangedAt >= AutoSaveStableDuration
-                                        && now >= pending.NextAttemptAt)
-                                    {
-                                        ready.Add(save);
-                                    }
-                                }
-                            }
-
-                            lastObserved[path] = save;
-                        }
-                        foreach (var stalePath in lastObserved.Keys.Where(path => !current.ContainsKey(path)).ToArray())
-                            lastObserved.Remove(stalePath);
-
-                        if (ready.Count > 0)
-                        {
-                            if (!IsGitHubSignedIn)
-                            {
-                                await UpdateAutoSaveStatusAsync(
-                                    $"{ready.Count:N0} changed save file(s) are ready; connect GitHub to upload them.");
-                            }
-                            else
-                            {
-                                await UpdateAutoSaveStatusAsync(
-                                    $"Uploading {ready.Count:N0} new or changed save file(s)…");
-                                while (_isRestoreRunning || _isSyncAllRunning || _isPushRunning || _isPushPreviewRunning)
-                                    await Task.Delay(TimeSpan.FromMilliseconds(500), cancellationToken);
-
-                                await _saveBackupGate.WaitAsync(cancellationToken);
-                                bool succeeded;
-                                try
-                                {
-                                    var dispatcher = Application.Current?.Dispatcher;
-                                    if (dispatcher is null)
-                                    {
-                                        succeeded = false;
-                                    }
-                                    else
-                                    {
-                                        var backupTask = await dispatcher.InvokeAsync(
-                                            () => BackupSavesCoreAsync(null, requireConfirmation: false, ready));
-                                        succeeded = await backupTask;
-                                    }
-                                }
-                                finally
-                                {
-                                    _saveBackupGate.Release();
-                                }
-
-                                if (succeeded)
-                                {
-                                    foreach (var save in ready)
-                                    {
-                                        if (pendingChanges.TryGetValue(save.SourcePath, out var pending)
-                                            && SameAutoSaveSnapshot(pending.Save, save))
-                                            pendingChanges.Remove(save.SourcePath);
-                                    }
-                                }
-                                else
-                                {
-                                    var retryAt = DateTimeOffset.UtcNow.AddMinutes(2);
-                                    foreach (var save in ready)
-                                    {
-                                        if (pendingChanges.TryGetValue(save.SourcePath, out var pending)
-                                            && SameAutoSaveSnapshot(pending.Save, save))
-                                            pendingChanges[save.SourcePath] = pending with { NextAttemptAt = retryAt };
-                                    }
-                                }
-                            }
-                        }
-                        else if (pendingChanges.Count > 0)
-                        {
-                            await UpdateAutoSaveStatusAsync(
-                                $"Monitoring {current.Count:N0} save file(s); {pendingChanges.Count:N0} change(s) are settling.");
-                        }
-                        else
-                        {
-                            await UpdateAutoSaveStatusAsync(
-                                $"Monitoring {current.Count:N0} game-save files across known and configured locations.");
-                        }
-                    }
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    break;
-                }
-                catch (Exception exception)
-                {
-                    AppLog.Warning($"Automatic save discovery failed: {exception.GetType().Name}.");
-                    await UpdateAutoSaveStatusAsync("Automatic save monitoring had a scan error and will retry.");
-                }
-
-                await Task.Delay(AutoSaveMonitorInterval, cancellationToken);
-            }
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            // The user turned off automatic save backup or the app is closing.
-        }
-        finally
-        {
-            var restart = false;
-            lock (_autoSaveMonitorSync)
-            {
-                if (ReferenceEquals(_autoSaveMonitorCancellation, lifetime))
-                {
-                    _autoSaveMonitorCancellation = null;
-                    _autoSaveMonitorTask = null;
-                }
-                restart = !_isDisposed && AutoBackupSavesAfterPlaytime;
-            }
-            lifetime.Dispose();
-            if (restart) StartAutoSaveMonitoring();
-        }
-    }
-
-    private static bool SameAutoSaveSnapshot(DiscoveredSaveFile left, DiscoveredSaveFile right) =>
-        string.Equals(left.Sha256, right.Sha256, StringComparison.OrdinalIgnoreCase)
-        && string.Equals(left.AppId, right.AppId, StringComparison.Ordinal)
-        && string.Equals(left.RepoPath, right.RepoPath, StringComparison.Ordinal);
-
-    private async Task UpdateAutoSaveStatusAsync(string status)
-    {
-        var dispatcher = Application.Current?.Dispatcher;
-        if (dispatcher is null || dispatcher.CheckAccess())
-            BackupStatus = status;
-        else
-            await dispatcher.InvokeAsync(() => BackupStatus = status);
-    }
-
-    private sealed record PendingAutoSaveChange(
-        DiscoveredSaveFile Save,
-        DateTimeOffset ChangedAt,
-        int StableObservations,
-        DateTimeOffset NextAttemptAt);
-
     /// <summary>Backs up discovered save files and the restoration manifest for every game.</summary>
     private async Task BackupSavesAsync()
     {
@@ -3469,8 +3253,6 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
     public void Dispose()
     {
-        lock (_autoSaveMonitorSync) _isDisposed = true;
-        StopAutoSaveMonitoring();
         _viewerCatalogHttp.Dispose();
         _githubHttpClient.Dispose();
         _metadataSlots.Dispose();

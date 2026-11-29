@@ -862,7 +862,7 @@ public static class SaveFileDiscoverer
         "save", "saves", "saved", "saveddata", "savedgame", "savedgames", "savegame", "savegames",
         "savefiles", "savefile", "gamedata", "gamesaves", "gamefiles", "playerdata", "userdata",
         "autosave", "autosaves", "backup", "backups", "storage", "data", "datafiles", "appdata",
-        "applicationdata", "remote", "remotestorage", "cloud", "cloudstorage", "cloudsaves", "steamcloud",
+        "applicationdata", "appuserdata", "appuser", "remote", "remotestorage", "cloud", "cloudstorage", "cloudsaves", "steamcloud",
         // Generic publisher / installer / product hierarchy levels.
         "game", "games", "app", "apps", "application", "applications", "product", "products",
         "publisher", "publishers", "developer", "developers", "studio", "studios", "vendor", "vendors",
@@ -887,7 +887,21 @@ public static class SaveFileDiscoverer
     private static string ResolveNativeAppDataGameDirectory(string topLevelDirectory, string saveDirectory)
     {
         var root = Path.GetFullPath(topLevelDirectory);
-        var candidate = Path.GetDirectoryName(saveDirectory);
+        var savePath = Path.GetFullPath(saveDirectory);
+        var saveDirectoryName = Path.GetFileName(savePath);
+        var saveParentName = Path.GetFileName(Path.GetDirectoryName(savePath) ?? string.Empty);
+        if (!IsNativeAppDataContainerDirectory(saveDirectoryName)
+            && !IsNativeAppDataAccountDirectory(saveDirectoryName)
+            && IsNativeAppDataContainerDirectory(saveParentName)
+            && ContainsDirectNativeSaveFile(savePath))
+        {
+            // A real title can sit directly inside a generic grouping directory, e.g.
+            // app_userdata\save\Machine Party\profile.sav. In that layout the title folder
+            // itself is the candidate save root, not app_userdata or save.
+            return savePath;
+        }
+
+        var candidate = Path.GetDirectoryName(savePath);
         while (!string.IsNullOrWhiteSpace(candidate) && IsUnderRoot(root, candidate))
         {
             var fullCandidate = Path.GetFullPath(candidate);
@@ -937,6 +951,14 @@ public static class SaveFileDiscoverer
                 var name = Path.GetFileName(child);
                 if (NativeAppDataSaveLeafFolderNames.Contains(name))
                 {
+                    if (IsNativeAppDataContainerDirectory(Path.GetFileName(gameDirectory))
+                        && !ContainsDirectNativeSaveFile(child)
+                        && HasNestedNativeGameTitleDirectory(child))
+                    {
+                        pending.Push((child, depth + 1));
+                        continue;
+                    }
+
                     results.Add(child);
                     continue;
                 }
@@ -964,6 +986,22 @@ public static class SaveFileDiscoverer
         try { return Directory.EnumerateFiles(directory, "*", SearchOption.TopDirectoryOnly).Any(IsDirectNativeSaveFile); }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
                                            or System.Security.SecurityException) { return false; }
+    }
+
+    private static bool HasNestedNativeGameTitleDirectory(string directory)
+    {
+        try
+        {
+            return Directory.EnumerateDirectories(directory, "*", SearchOption.TopDirectoryOnly)
+                .Any(child => !IsSkippedNativeAppDataDirectory(child)
+                    && !IsNativeAppDataContainerDirectory(Path.GetFileName(child))
+                    && !IsNativeAppDataAccountDirectory(Path.GetFileName(child)));
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
+                                           or System.Security.SecurityException)
+        {
+            return false;
+        }
     }
 
     private static bool IsDirectNativeSaveFile(string path)

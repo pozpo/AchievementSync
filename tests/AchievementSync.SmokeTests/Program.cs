@@ -2187,6 +2187,10 @@ try
     // Save backup push: skips unchanged saves by SHA-256, merges achievements.json, reports per file.
     var backupCalls = 0;
     var backupRemoteJson = "{\"ACH_X\":{\"earned\":false,\"earned_time\":0}}";
+    var doubleDotMetaSavePath = Path.Combine(saveRoot, "savegame..meta.sav");
+    var doubleDotSavePath = Path.Combine(saveRoot, "savegame..sav");
+    File.WriteAllBytes(doubleDotMetaSavePath, [141, 142, 143]);
+    File.WriteAllBytes(doubleDotSavePath, [144, 145, 146]);
     using (var backupHttp = new HttpClient(new TestHttpHandler((request, _) =>
     {
         var path = request.RequestUri!.AbsolutePath;
@@ -2219,13 +2223,28 @@ try
                     "dummy-sha-json", System.Text.Encoding.UTF8.GetBytes("""{"ACH_X":{"earned":true,"earned_time":1700000100}}""")),
                 new SaveBackupItem("730", "AppID/730/save/save.dat", @"%USERPROFILE%\AppData\Roaming\GSE Saves\730\remote\save.dat",
                     "dummy-sha-save", new byte[0]),
+                new SaveBackupItem("730", "AppID/730/save/native-appdata-roaming/save_data/savegame..meta.sav",
+                    doubleDotMetaSavePath, "dummy-sha-meta"),
+                new SaveBackupItem("730", "AppID/730/save/native-appdata-roaming/save_data/savegame..sav",
+                    doubleDotSavePath, "dummy-sha-savegame"),
+                new SaveBackupItem("730", "AppID/730/save/../outside.sav",
+                    Path.Combine(saveRoot, "must-not-be-read.sav"), "invalid-traversal"),
             ],
             RestorationManifest.Create("730", "json", @"%USERPROFILE%\AppData\Local\AchievementSync\metadata\730\achievements.json", "achievements.json",
-                [new ManifestSaveEntry("GSE Saves", "remote/save.dat", @"%USERPROFILE%\AppData\Roaming\GSE Saves\730\remote\save.dat", "AppID/730/save/save.dat", 999, "a1b2c3d4")]));
+                [
+                    new ManifestSaveEntry("GSE Saves", "remote/save.dat", @"%USERPROFILE%\AppData\Roaming\GSE Saves\730\remote\save.dat", "AppID/730/save/save.dat", 999, "a1b2c3d4"),
+                    new ManifestSaveEntry("native-appdata-roaming", "save_data/savegame..meta.sav", doubleDotMetaSavePath,
+                        "AppID/730/save/native-appdata-roaming/save_data/savegame..meta.sav", 3, "dummy-sha-meta"),
+                    new ManifestSaveEntry("native-appdata-roaming", "save_data/savegame..sav", doubleDotSavePath,
+                        "AppID/730/save/native-appdata-roaming/save_data/savegame..sav", 3, "dummy-sha-savegame")
+                ]));
         var backupResult = await backupClient.PushSaveBackupAsync("github_pat_synthetic", backupTarget, [backupPlan]);
-        Check(backupResult.Pushed && backupResult.FilesPushed >= 2 && backupCalls >= 4
-            && backupResult.Report.Any(line => line.Contains("achievements.json pushed")),
-            "save backup push uploads achievements.json merged with remote unlocks plus save files, reporting each file");
+        Check(backupResult.Pushed && backupResult.FilesPushed >= 4 && backupCalls >= 6
+            && backupResult.Report.Any(line => line.Contains("achievements.json pushed"))
+            && backupResult.Report.Any(line => line.Contains("savegame..meta.sav pushed", StringComparison.Ordinal))
+            && backupResult.Report.Any(line => line.Contains("savegame..sav pushed", StringComparison.Ordinal))
+            && backupResult.Report.Any(line => line.Contains("AppID/730/save/../outside.sav failed: A backup item contained a path outside its backup folder.", StringComparison.Ordinal)),
+            "save backup uploads harmless double-dot filenames while still rejecting actual parent-directory traversal");
     }
 
     var itemWithSize = new SaveBackupItem("4115450", "AppID/4115450/save/real.sav", "C:\\nonexistent.sav", "sha", null, 12345);
@@ -2344,9 +2363,14 @@ try
     var genericPublisherGameSavePath = Path.Combine(isolatedLocalAppData, "Studio Group", "Games", "Action Title Alpha", "Profiles", "Profile_01", "SaveGames", "slot.sav");
     var genericVendorGameSavePath = Path.Combine(isolatedLocalAppData, "Publisher Two", "Products", "Strategy Beta", "User_2", "RemoteStorage", "profile.sav");
     var genericStudioGameSavePath = Path.Combine(isolatedLocalAppData, "Indie Studio", "Another RPG Gamma", "Saved", "PlayerData", "world.dat");
+    var appUserDataMachinePartySavePath = Path.Combine(isolatedLocalAppData, "app_userdata", "save", "Machine Party", "profile.sav");
     var uninstalledNestedSavePath = Path.Combine(isolatedAppData, "NestedGame", "Save", "slot.dat");
     var unknownNativeSavePath = Path.Combine(isolatedAppData, "UnlinkedGame", "slot.sav");
     var unknownAppSavePath = Path.Combine(isolatedAppData, "UnlinkedApplication", "Save", "slot.sav");
+    var pratfallMetaSavePath = Path.Combine(isolatedAppData, "Pratfall", "save_data", "savegame..meta.sav");
+    var pratfallSavePath = Path.Combine(isolatedAppData, "Pratfall", "save_data", "savegame..sav");
+    var pratfallSettingsPath = Path.Combine(isolatedAppData, "Pratfall", "save_data", "settings.json");
+    var pratfallSteamAutoCloudPath = Path.Combine(isolatedAppData, "Pratfall", "save_data", "steam_autocloud.vdf");
     var goldbergUplaySavePath = Path.Combine(isolatedAppData, "Goldberg UplayEmu Saves", "66088", "ACBlackFlag[AutoSave01].save");
     var goldbergNestedUplaySavePath = Path.Combine(isolatedAppData, "GoldbergUplayEmuSaves", "save", "66088", "ACBlackFlag[Options].save");
     var mozillaProfileDatabase = Path.Combine(isolatedAppData, "Mozilla", "Firefox", "Profiles",
@@ -2358,7 +2382,7 @@ try
     Directory.CreateDirectory(Path.GetDirectoryName(dinnerCachePath)!);
     Directory.CreateDirectory(Path.GetDirectoryName(epicLauncherCachePath)!);
     Directory.CreateDirectory(Path.GetDirectoryName(projectPbzCrashMetadataPath)!);
-    foreach (var genericPath in new[] { genericDownloadCachePath, genericCrashReportPath, genericTelemetryPath, genericDiagnosticPath, genericTempPath, genericUpdateStagingPath, genericLauncherSavePath, genericCacheFilePath, genericCacheDirectoryPath, genericNestedLauncherPath, genericUnrealSavePath, genericCrashBandicootSavePath })
+    foreach (var genericPath in new[] { genericDownloadCachePath, genericCrashReportPath, genericTelemetryPath, genericDiagnosticPath, genericTempPath, genericUpdateStagingPath, genericLauncherSavePath, genericCacheFilePath, genericCacheDirectoryPath, genericNestedLauncherPath, genericUnrealSavePath, genericCrashBandicootSavePath, appUserDataMachinePartySavePath })
         Directory.CreateDirectory(Path.GetDirectoryName(genericPath)!);
     Directory.CreateDirectory(Path.GetDirectoryName(mortalShell2MetaSavePath)!);
     Directory.CreateDirectory(Path.GetDirectoryName(mafiaOldCountrySavePath)!);
@@ -2369,6 +2393,7 @@ try
     Directory.CreateDirectory(Path.GetDirectoryName(uninstalledNestedSavePath)!);
     Directory.CreateDirectory(Path.GetDirectoryName(unknownNativeSavePath)!);
     Directory.CreateDirectory(Path.GetDirectoryName(unknownAppSavePath)!);
+    Directory.CreateDirectory(Path.GetDirectoryName(pratfallMetaSavePath)!);
     Directory.CreateDirectory(Path.GetDirectoryName(goldbergUplaySavePath)!);
     Directory.CreateDirectory(Path.GetDirectoryName(goldbergNestedUplaySavePath)!);
     Directory.CreateDirectory(Path.GetDirectoryName(mozillaProfileDatabase)!);
@@ -2397,12 +2422,17 @@ try
     File.WriteAllBytes(genericPublisherGameSavePath, [121, 122, 123]);
     File.WriteAllBytes(genericVendorGameSavePath, [124, 125, 126]);
     File.WriteAllBytes(genericStudioGameSavePath, [127, 128, 129]);
+    File.WriteAllBytes(appUserDataMachinePartySavePath, [130, 131, 132]);
     File.WriteAllBytes(eldenRingCo2SavePath, [21, 22, 23]);
     File.WriteAllBytes(eldenRingCo2BackupPath, [24, 25, 26]);
     File.WriteAllBytes(eldenRingUnpairedBackupPath, [27, 28, 29]);
     File.WriteAllBytes(uninstalledNestedSavePath, [8, 9, 10]);
     File.WriteAllBytes(unknownNativeSavePath, [10, 11, 12]);
     File.WriteAllBytes(unknownAppSavePath, [13, 14, 15]);
+    File.WriteAllBytes(pratfallMetaSavePath, [31, 32, 33]);
+    File.WriteAllBytes(pratfallSavePath, [34, 35, 36]);
+    File.WriteAllText(pratfallSettingsPath, "{}");
+    File.WriteAllText(pratfallSteamAutoCloudPath, "\"AutoCloud\"");
     File.WriteAllBytes(goldbergUplaySavePath, [16, 17, 18]);
     File.WriteAllBytes(goldbergNestedUplaySavePath, [19, 20, 21]);
     File.WriteAllBytes(mozillaProfileDatabase, [1, 2, 3]);
@@ -2427,6 +2457,14 @@ try
     var installedSteamTitles = SteamInstalledExecutableDiscovery.DiscoverInstalledGameTitles(steamFixtureRoot);
     var independentNativeSaves = await SaveFileDiscoverer.DiscoverUnlinkedNativeSavesAsync(installedSteamTitles,
         roamingRootOverride: isolatedAppData, localAppDataRootOverride: Path.Combine(tempRoot, "empty-local-appdata"));
+    var pratfallSaves = independentNativeSaves.Where(save => save.SourcePath == pratfallMetaSavePath
+        || save.SourcePath == pratfallSavePath).ToArray();
+    Check(pratfallSaves.Length == 2
+        && pratfallSaves.All(save => save.GameTitle == "Pratfall" && save.AppId == "native-roaming-pratfall")
+        && pratfallSaves.Any(save => save.RepoPath == "AppID/native-roaming-pratfall/save/native-appdata-roaming/save_data/savegame..meta.sav")
+        && pratfallSaves.Any(save => save.RepoPath == "AppID/native-roaming-pratfall/save/native-appdata-roaming/save_data/savegame..sav")
+        && !independentNativeSaves.Any(save => save.SourcePath == pratfallSettingsPath || save.SourcePath == pratfallSteamAutoCloudPath),
+        "Pratfall save_data discovery keeps both double-dot .sav files and excludes settings.json and steam_autocloud.vdf");
     var eldenRingSave = independentNativeSaves.SingleOrDefault(save => save.SourcePath == eldenRingSavePath);
     var unmatchedNativeSave = independentNativeSaves.SingleOrDefault(save => save.SourcePath == unknownNativeSavePath);
     Check(installedSteamTitles.GetValueOrDefault("1245620") == "ELDEN RING"
@@ -2465,6 +2503,7 @@ try
             : title.Equals("Action Title Alpha", StringComparison.OrdinalIgnoreCase) ? "1900101"
             : title.Equals("Strategy Beta", StringComparison.OrdinalIgnoreCase) ? "1900102"
             : title.Equals("Another RPG Gamma", StringComparison.OrdinalIgnoreCase) ? "1900103"
+            : title.Equals("Machine Party", StringComparison.OrdinalIgnoreCase) ? "1900104"
             : null));
     var genericNestedCandidates = new[]
     {
@@ -2491,6 +2530,10 @@ try
         && generalizedNestedResolution.All(save => save.BackupFolder is null
             && save.RepoPath.StartsWith("AppID/19", StringComparison.Ordinal)),
         "each independently discovered nested game folder is resolved to its own Steam AppID instead of inheriting the publisher-folder identity");
+    var machinePartySave = resolvedNestedGameTitles.SingleOrDefault(save => save.SourcePath == appUserDataMachinePartySavePath);
+    Check(machinePartySave is { GameTitle: "Machine Party", AppId: "1900104", BackupFolder: null }
+        && machinePartySave.RepoPath == "AppID/1900104/save/native-appdata-local/profile.sav",
+        "app_userdata\save\Machine Party is discovered using the inner game-folder name and independently resolves to its Steam AppID");
     var mafiaOldCountrySave = resolvedNestedGameTitles.SingleOrDefault(save => save.SourcePath == mafiaOldCountrySavePath);
     var p1348Save = resolvedNestedGameTitles.SingleOrDefault(save => save.SourcePath == p1348SavePath);
     Check(mafiaOldCountrySave is { AppId: "1941540", BackupFolder: null }
@@ -2500,6 +2543,16 @@ try
         && p1348Save is { AppId: "1895900", BackupFolder: null }
         && p1348Save.RepoPath == "AppID/1895900/save/native-appdata-local/Saved/SaveGames/profile.sav",
         "P1348 project-folder code maps to the verified 1348 Ex Voto Steam title and AppID 1895900");
+    Check(SteamDbAppIdLookup.BuildSearchTerms("HouseOfAshes").Contains("House Of Ashes", StringComparer.OrdinalIgnoreCase)
+        && SteamDbAppIdLookup.IsExactTitleMatch("HouseOfAshes", "The Dark Pictures Anthology: House of Ashes"),
+        "combined HouseOfAshes folder names are searched as words and match the complete branded Steam title suffix");
+    Check(SteamDbAppIdLookup.BuildSearchTerms("TheMound").Contains("The Mound", StringComparer.OrdinalIgnoreCase)
+        && SteamDbAppIdLookup.IsExactTitleMatch("TheMound", "The Mound: Omen of Cthulhu"),
+        "combined TheMound folder names match a complete Steam title prefix followed by a subtitle");
+    Check(SteamDbAppIdLookup.BuildSearchTerms("Rivals2").Contains("Rivals 2", StringComparer.OrdinalIgnoreCase)
+        && SteamDbAppIdLookup.BuildSearchTerms("Rivals2").Contains("Rivals", StringComparer.OrdinalIgnoreCase)
+        && SteamDbAppIdLookup.IsExactTitleMatch("Rivals2", "Rivals of Aether II"),
+        "compact sequel folders such as Rivals2 match official franchise titles with intervening words and roman numerals");
     var highVolumeNativeCandidates = Enumerable.Range(1, 30).Select(index =>
     {
         var title = $"LookupGame{index}";

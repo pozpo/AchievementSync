@@ -305,6 +305,8 @@ public static class SteamDbAppIdLookup
         var spaced = Regex.Replace(compact, @"(?<=[a-z])(?=[A-Z])|(?<=[A-Za-z])(?=\d)|(?<=\d)(?=[A-Za-z])", " ");
         var terms = new List<string> { compact, spaced };
         var projectCode = Regex.Match(compact, @"^[A-Za-z]{1,5}[-_ ]*(?<digits>\d{3,})$", RegexOptions.CultureInvariant);
+        var numericSequel = Regex.Match(spaced, @"^(?<base>.+?)\s+(?<number>\d+)$", RegexOptions.CultureInvariant);
+        if (!projectCode.Success && numericSequel.Success) terms.Add(numericSequel.Groups["base"].Value);
         if (projectCode.Success) terms.Add(projectCode.Groups["digits"].Value);
         return terms.Where(term => !string.IsNullOrWhiteSpace(term))
             .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
@@ -320,18 +322,43 @@ public static class SteamDbAppIdLookup
         if (string.IsNullOrWhiteSpace(folderTitle) || string.IsNullOrWhiteSpace(storeTitle)) return false;
         if (string.Equals(NormalizeTitle(folderTitle), NormalizeTitle(storeTitle), StringComparison.Ordinal)) return true;
 
-        var folderWords = Regex.Matches(folderTitle, @"[\p{L}\p{N}]+")
-            .Cast<Match>().Select(match => NormalizeTitle(match.Value)).Where(word => word.Length > 0).ToArray();
-        var storeWords = Regex.Matches(storeTitle, @"[\p{L}\p{N}]+")
-            .Cast<Match>().Select(match => NormalizeTitle(match.Value)).Where(word => word.Length > 0).ToArray();
+        var folderWords = SplitNormalizedTitleWords(folderTitle);
+        var storeWords = SplitNormalizedTitleWords(storeTitle);
         if (folderWords.Length == 0 || storeWords.Length < folderWords.Length) return false;
         var projectCode = Regex.Match(folderTitle.Trim(), @"^[A-Za-z]{1,5}[-_ ]*(?<digits>\d{3,})$", RegexOptions.CultureInvariant);
         if (projectCode.Success && string.Equals(storeWords[0], projectCode.Groups["digits"].Value, StringComparison.Ordinal))
             return true;
-        // A short one-word suffix is too ambiguous (for example, "Ring").
+
+        // A short one-word title remains too ambiguous (for example, "Ring" or "Mound").
         if (folderWords.Length == 1 && folderWords[0].Length < 7) return false;
-        return storeWords.Skip(storeWords.Length - folderWords.Length)
+
+        // Some save-folder names are shortened to a distinctive title phrase. Accept that whole
+        // phrase at either end of the verified Steam title: HouseOfAshes -> "... House of Ashes",
+        // TheMound -> "The Mound: Omen of Cthulhu".
+        var matchesAtStart = storeWords.Take(folderWords.Length).SequenceEqual(folderWords, StringComparer.Ordinal);
+        var matchesAtEnd = storeWords.Skip(storeWords.Length - folderWords.Length)
             .SequenceEqual(folderWords, StringComparer.Ordinal);
+        if (matchesAtStart || matchesAtEnd) return true;
+
+        // Compact sequel folders can omit franchise words, e.g. Rivals2 -> Rivals of Aether II.
+        // Require a distinctive leading word and the same final numeric/roman-numeral sequel token.
+        return folderWords.Length == 2
+            && folderWords[0].Length >= 4
+            && folderWords[1].All(char.IsAsciiDigit)
+            && string.Equals(storeWords[0], folderWords[0], StringComparison.Ordinal)
+            && string.Equals(storeWords[^1], folderWords[1], StringComparison.Ordinal);
+    }
+
+    private static string[] SplitNormalizedTitleWords(string value)
+    {
+        // HouseOfAshes -> House Of Ashes; TheMound -> The Mound; Rivals2 -> Rivals 2.
+        var spaced = Regex.Replace(value,
+            @"(?<=[a-z])(?=[A-Z])|(?<=[A-Za-z])(?=\d)|(?<=\d)(?=[A-Za-z])", " ");
+        return Regex.Matches(spaced, @"[\p{L}\p{N}]+")
+            .Cast<Match>()
+            .Select(match => NormalizeRomanNumeralToken(match.Value))
+            .Where(word => word.Length > 0)
+            .ToArray();
     }
 
     private static string NormalizeTitle(string value)

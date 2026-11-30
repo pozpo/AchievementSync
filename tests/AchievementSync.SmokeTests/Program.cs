@@ -349,6 +349,8 @@ try
     var progressDirectory = Path.Combine(tempRoot, "progress", "730");
     Directory.CreateDirectory(catalogDirectory);
     Directory.CreateDirectory(progressDirectory);
+    File.WriteAllText(Path.Combine(catalogDirectory, "steam_appid.txt"), "730");
+    File.WriteAllText(Path.Combine(progressDirectory, "steam_appid.txt"), "730");
     File.WriteAllText(Path.Combine(catalogDirectory, "achievements.json"), "[{\"name\":\"ACH_A\",\"displayName\":{\"english\":\"Alpha\"}},{\"name\":\"ACH_B\",\"displayName\":{\"english\":\"Beta\"}}]");
     File.WriteAllText(Path.Combine(progressDirectory, "achievements.json"), "{\"ACH_A\":{\"earned\":true,\"earned_time\":1700000000}}");
     var catalogMerge = await new AchievementScanner().ScanAsync(
@@ -363,6 +365,7 @@ try
 
     var viewerDirectory = Path.Combine(tempRoot, "viewer", "730");
     Directory.CreateDirectory(viewerDirectory);
+    File.WriteAllText(Path.Combine(viewerDirectory, "steam_appid.txt"), "730");
     var viewerGameInfoJson = """
         {"appid":"730","name":"Fixture Game","icon":"fixture-icon","achievements":{"ACH_ALPHA":{"name":"Alpha","description":"Catalog description","icon":"https://steamcdn-a.akamaihd.net/steamcommunity/public/images/apps/730/alpha.jpg","icongray":"gray","hidden":0},"ACH_BETA":{"name":"Beta","description":"Hidden catalog entry","icongray":"gray","hidden":1}}}
         """;
@@ -398,6 +401,7 @@ try
     var partialJsonRoot = Path.Combine(tempRoot, "partial-json");
     var partialJsonDirectory = Path.Combine(partialJsonRoot, "730");
     Directory.CreateDirectory(partialJsonDirectory);
+    File.WriteAllText(Path.Combine(partialJsonDirectory, "steam_appid.txt"), "730");
     File.WriteAllText(Path.Combine(partialJsonDirectory, "achievements.json"),
         "{\"ACH_ALPHA\":{\"earned\":true,\"earned_time\":1700000030}}");
     var partialJsonScan = await new AchievementScanner().ScanAsync(
@@ -1476,6 +1480,8 @@ try
     var second = Path.Combine(tempRoot, "second", "730");
     Directory.CreateDirectory(first);
     Directory.CreateDirectory(second);
+    File.WriteAllText(Path.Combine(first, "steam_appid.txt"), "730");
+    File.WriteAllText(Path.Combine(second, "steam_appid.txt"), "730");
     var firstProfile = Path.Combine(first, "achievements.json");
     var secondProfile = Path.Combine(second, "achievements.json");
     File.WriteAllText(firstProfile, "{\"ACH_SHARED\":{\"earned\":true,\"earned_time\":100},\"ACH_OLD\":{\"earned\":false,\"earned_time\":0}}");
@@ -1504,6 +1510,7 @@ try
 
     var corrupt = Path.Combine(tempRoot, "bad", "999", "achievements.json");
     Directory.CreateDirectory(Path.GetDirectoryName(corrupt)!);
+    File.WriteAllText(Path.Combine(Path.GetDirectoryName(corrupt)!, "steam_appid.txt"), "999");
     File.WriteAllText(corrupt, "{ broken json");
     var corruptScan = await new AchievementScanner().ScanAsync(
     [new ScanLocation("bad", "Bad", Path.Combine(tempRoot, "bad"), true, true, true)]);
@@ -1520,6 +1527,12 @@ try
     var newerDuplicateDirectory = Path.Combine(formatsRoot, "duplicate-new", "735");
     foreach (var directory in new[] { gseDirectory, watcherDirectory, uplayDirectory, iniDirectory, malformedDirectory, unidentifiedDirectory, olderDuplicateDirectory, newerDuplicateDirectory })
         Directory.CreateDirectory(directory);
+    foreach (var (directory, appId) in new[]
+    {
+        (gseDirectory, "730"), (watcherDirectory, "731"), (iniDirectory, "733"),
+        (malformedDirectory, "734"), (olderDuplicateDirectory, "735"), (newerDuplicateDirectory, "735")
+    })
+        File.WriteAllText(Path.Combine(directory, "steam_appid.txt"), appId);
 
     var gsePath = Path.Combine(gseDirectory, "achievements.json");
     File.WriteAllText(gsePath, "{\"GSE_EARNED\":{\"earned\":true,\"earned_time\":1700000300},\"GSE_LOCKED\":{\"earned\":false,\"earned_time\":0}}");
@@ -1550,7 +1563,7 @@ try
     Check(supportedScan.CandidateFiles == 8 && supportedScan.Locations.Single().FilesFound == 8,
         "recursive scanner discovers supported profile files across synthetic nested folders");
     Check(supportedScan.Games.Select(game => game.AppId).OrderBy(id => id).SequenceEqual(["730", "731", "732", "733", "735"]),
-        "scanner identifies AppIDs from folders, database filenames, and steam_appid.txt");
+        "scanner accepts Steam identity from explicit markers and ignores the unrelated numeric path candidate");
     var gseGame = supportedScan.Games.Single(game => game.AppId == "730");
     var dbGame = supportedScan.Games.Single(game => game.AppId == "731");
     var uplayGame = supportedScan.Games.Single(game => game.AppId == "732");
@@ -1569,6 +1582,16 @@ try
         "malformed and unidentifiable profiles are diagnosed without aborting the scan");
     Check(gseHash.SequenceEqual(SHA256.HashData(File.ReadAllBytes(gsePath))),
         "synthetic format scan leaves source achievement files unchanged");
+
+    var numericCandidateRoot = Path.Combine(tempRoot, "numeric-id-is-not-steam");
+    var numericCandidateDirectory = Path.Combine(numericCandidateRoot, "123456");
+    Directory.CreateDirectory(numericCandidateDirectory);
+    File.WriteAllText(Path.Combine(numericCandidateDirectory, "achievements.json"), "{\"UNRELATED\":{\"earned\":true}}");
+    var numericCandidateScan = await new AchievementScanner().ScanAsync(
+        [new ScanLocation("custom-product", "Custom product data", numericCandidateRoot, true, true, true)]);
+    Check(numericCandidateScan.Games.Count == 0
+        && numericCandidateScan.Issues.Any(issue => issue.Contains("Could not identify an AppID", StringComparison.OrdinalIgnoreCase)),
+        "a numeric directory in a custom source is not assumed to be a Steam AppID");
 
     var metadataRoot = Path.Combine(formatsRoot, "metadata");
     var metadataCache = new LocalAchievementMetadataCache(metadataRoot);
@@ -1855,6 +1878,7 @@ try
 
     var watcherRoot = Path.Combine(tempRoot, "watcher", "7654323");
     Directory.CreateDirectory(watcherRoot);
+    File.WriteAllText(Path.Combine(watcherRoot, "steam_appid.txt"), "7654323");
     var watchedAchievementPath = Path.Combine(watcherRoot, "achievements.json");
     File.WriteAllText(watchedAchievementPath, "{\"WATCHED\":{\"earned\":false}}", new System.Text.UTF8Encoding(false));
     var watcherScan = await new AchievementScanner().ScanAsync(
@@ -3782,7 +3806,13 @@ try
             new PlatformAchievement("LOCKED_ONLY", Earned: false)
         ])
     };
-    var exportResolver = new SteamAppIdResolver((_, _) => Task.FromResult<string?>("730"));
+    var verifiedPlatformSchema = new[]
+    {
+        new AchievementRecord("ACH_1", null, null, null, null),
+        new AchievementRecord("ACH_2", null, null, null, null),
+        new AchievementRecord("ACH_3", null, null, null, null)
+    };
+    var exportResolver = new SteamAppIdResolver((_, _) => Task.FromResult<string?>("730"), _ => verifiedPlatformSchema);
     var builtPlatformExports = await PlatformAchievementExportBuilder.BuildAsync(
         [platformMetadata, new AchievementExportFile("AppID/731/achievements.json", "731", 1,
             """{"LOCKED":{"earned":false,"earned_time":0}}""")],
@@ -3882,11 +3912,29 @@ try
         && epicResult.Games[0].Achievements.Any(item => item.Id == "EPIC_FIRST" && item.Earned)
         && epicAdapter.ConfigurationHint!.Contains("documented public APIs", StringComparison.Ordinal),
         "Epic platform import reads local emulator progress and clearly describes its documented API limit");
+    var epicNativeDirectory = Path.Combine(epicFixtureRoot, "native-namespace");
+    Directory.CreateDirectory(epicNativeDirectory);
+    await File.WriteAllTextAsync(Path.Combine(epicNativeDirectory, "achievements_db.json"),
+        """{"EPIC_WIN":{"achievement_id":"EPIC_WIN","locked_display_name":"First Step","unlocked_display_name":"First Step","unlocked_description":"Finish the first stage","is_hidden":false,"unlocked_icon_url":"file:///EPIC_WIN_u"},"EPIC_UNKNOWN":{"achievement_id":"EPIC_UNKNOWN","locked_display_name":"Secret","is_hidden":true}}""");
+    await File.WriteAllTextAsync(Path.Combine(epicNativeDirectory, "achievements.json"),
+        """{"EPIC_WIN":{"achievement_id":"EPIC_WIN","unlock_time":1700000000},"EPIC_LOCKED":{"achievement_id":"EPIC_LOCKED","display_name":"Still Locked","unlock_time":-1}}""");
+    var epicNativeResult = await epicAdapter.CollectAsync(new PlatformSourceOptions { EpicRoot = epicFixtureRoot });
+    var epicNative = epicNativeResult.Games.Single(game => game.GameId == "native-namespace");
+    Check(epicNative.Achievements.Single(item => item.Id == "EPIC_WIN") is
+            { Earned: true, EarnedKnown: true, EarnedTimeUnix: 1700000000, Name: "First Step", Description: "Finish the first stage" }
+        && epicNative.Achievements.Single(item => item.Id == "EPIC_LOCKED") is { Earned: false, EarnedKnown: true }
+        && epicNative.Achievements.Single(item => item.Id == "EPIC_UNKNOWN") is { EarnedKnown: false, Hidden: true }
+        && epicNative.Achievements.Single(item => item.Id == "EPIC_WIN").IconPath is null,
+        "Nemirtingas Epic achievements_db.json definitions merge with explicit player unlock_time without inventing states or local image paths");
     var epicAdapterSource = File.ReadAllText(Path.Combine(repositoryRoot.FullName, "src", "AchievementSync.Core", "Platforms", "StorePlatformAdapters.cs"));
     var epicDesktopSource = File.ReadAllText(Path.Combine(repositoryRoot.FullName, "src", "AchievementSync.Desktop", "MainWindow.xaml"));
     Check(!epicAdapterSource.Contains("api.epicgames.dev/epic/achievements/v1", StringComparison.Ordinal)
         && !epicDesktopSource.Contains("Connect Epic", StringComparison.Ordinal),
         "Epic platform UI and adapter do not advertise or call an undocumented account-wide achievements endpoint");
+
+    // 11. Automatic sync/backup workflows and platform parser regression fixtures
+    await AutomaticWorkflowChecks.RunAsync(tempRoot, repositoryRoot.FullName, Check, work => RunOnStaThread(work));
+    await PlatformRegressionChecks.RunAsync(tempRoot, Check);
 
     if (args.Contains("--live-github-sync", StringComparer.OrdinalIgnoreCase))
     {

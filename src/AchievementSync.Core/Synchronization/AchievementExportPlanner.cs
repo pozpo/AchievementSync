@@ -63,7 +63,10 @@ public static class AchievementExportPlanner
         ArgumentNullException.ThrowIfNull(resolutions);
 
         var validResolutions = resolutions
-            .Where(r => AppIdValidator.IsValid(r.ResolvedSteamAppId))
+            // Only verified identity/schema mappings may feed a Steam AppID file. Title-only candidates
+            // and schema-incompatible matches remain available for review or platform-local export.
+            .Where(r => AppIdValidator.IsValid(r.ResolvedSteamAppId)
+                && r.Confidence is SteamMappingConfidence.Exact or SteamMappingConfidence.High or SteamMappingConfidence.Override)
             .GroupBy(r => r.ResolvedSteamAppId!, StringComparer.Ordinal)
             .OrderBy(g => g.Key, StringComparer.Ordinal);
 
@@ -85,8 +88,11 @@ public static class AchievementExportPlanner
                         foreach (var prop in doc.RootElement.EnumerateObject())
                         {
                             if (prop.Value.ValueKind != JsonValueKind.Object) continue;
-                            var earned = prop.Value.TryGetProperty("earned", out var e) && (e.ValueKind == JsonValueKind.True || (e.ValueKind == JsonValueKind.Number && e.GetInt64() != 0));
-                            var earnedTime = prop.Value.TryGetProperty("earned_time", out var t) && t.ValueKind == JsonValueKind.Number && t.TryGetInt64(out var ts) ? Math.Max(0, ts) : 0;
+                            if (!prop.Value.TryGetProperty("earned", out var e)
+                                || SteamAppIdResolver.NormalizeEarnedFlag(e) is not { } earned) continue;
+                            var earnedTime = prop.Value.TryGetProperty("earned_time", out var t)
+                                ? SteamAppIdResolver.NormalizeUnixSeconds(t)
+                                : 0;
                             mergedStates[prop.Name] = (earned, earned ? earnedTime : 0);
                         }
                     }

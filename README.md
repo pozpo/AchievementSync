@@ -27,13 +27,13 @@
 
 - **Unified Game Library** — Automatically discovers local achievement profiles at startup, shows unlock counts and completion percentages, and lets you search, filter, sort, and inspect every game's full achievement list (including descriptions, hidden states, and unlock timestamps).
 - **Live File Monitoring** — Watches discovered achievement files and configured platform folders in real time and refreshes automatically when progress or saves change.
-- **Multi-Platform Support** — Built-in adapters for **Steam**, **Xbox / Xbox PC**, **Games for Windows Live**, **Xbox 360**, **PlayStation**, **GOG**, **Epic Games**, **Ubisoft Connect**, and **RetroAchievements** (via API + manual platform scan).
+- **Multi-Platform Support** — Built-in adapters for **Steam**, **Xbox / Xbox PC**, **Games for Windows Live**, **Xbox 360**, **PlayStation**, **GOG**, **Epic Games**, **Ubisoft Connect**, **recomp formats**, and **RetroAchievements** (via API + manual platform scan).
 - **Built-in Achievement Enabler** — Guided setup powered by **[Roschach96/Achievement-Enabler](https://github.com/Roschach96/Achievement-Enabler)** concepts and payloads: press **Detect** to auto-find the game folder, executable, and AppID/Game ID, optionally generate fresh Steam schemas (with 2FA Steam login stored securely in Windows Credential Manager), preview the exact file plan, and apply with automatic `.bak`/`.BAK` backups.
 - **Customizable Unlock Toasts & Trophy Grades** — Shows sleek unlock popups with dynamic color matching, PlayStation-style **Bronze / Silver / Gold / Platinum** trophy headers, 7 screen-position presets + X/Y offsets, built-in chimes or your own `.wav` sound with volume slider, and **auto-detection of the monitor your game is running on**.
 - **Playtime Tracking & Session Banners** — Tracks game sessions automatically and displays start/end banners with locally cached **SteamDB screenshots** (falling back to **Steam Store** screenshots when SteamDB has none).
 - **GitHub Achievement Sync** — Sign in via GitHub Device-Flow OAuth or Personal Access Token (stored in Windows Credential Manager), inspect a full JSON diff preview, and push numeric Steam AppID `achievements.json` files to your hub. Includes optional **auto-sync after unlock**.
 - **Save Backup & Restore** — Preview, upload, and restore game save files via GitHub with automatic user-profile path sanitization (`%APPDATA%` / `%USERPROFILE%`, so your Windows username is never exposed), plus optional **auto-backup after playtime ends**.
-- **Offline Ready & Handheld Friendly** — Caches covers, achievement catalogs, icons, and screenshots under `%LOCALAPPDATA%\AchievementSync\metadata\<AppID>\` so everything works offline. Includes **Handheld PC Mode (Compact UI)** for 720p/800p devices like **Steam Deck** and **ROG Ally**, **Start with Windows (tray mode)**, and **built-in SHA-256 verified updates** via GitHub Releases.
+- **Offline Ready & Handheld Friendly** — Caches verified Steam progress, covers, achievement catalogs, icons, and screenshots under `%LOCALAPPDATA%\AchievementSync\metadata\<AppID>\`; unmapped platform progress and definitions are kept under `%LOCALAPPDATA%\AchievementSync\metadata_platforms\`. Includes **Handheld PC Mode (Compact UI)** for 720p/800p devices like **Steam Deck** and **ROG Ally**, **Start with Windows (tray mode)**, and **built-in SHA-256 verified updates** via GitHub Releases.
 
 ---
 
@@ -106,6 +106,33 @@ Always run **Detect** first. These options match different game engines, DRM wra
 | **Epic Games (Nemirtingas emulator)** | Pick this for Epic Games Store titles using `EOSSDK-Win64-Shipping.dll` / `EOSSDK-Win32-Shipping.dll` or `.egstore` manifests. | Detects the Epic namespace (locally or via `egdata.app`), sets up Nemirtingas EOS emulator files, and writes `nepice_settings\NemirtingasEpicEmu.json` + achievement data. |
 | **GOG (UniverseLAN)** | Pick this for GOG builds that ship `Galaxy.dll` / `Galaxy64.dll` or `goggame-*.info`. | Verifies Galaxy SDK compatibility, configures UniverseLAN (`Achievements.ini` + server/launcher script), and replaces the matching `Galaxy*.dll` only when a compatible build is confirmed. |
 | **EA / Origin emulator** | Pick this for EA App / Origin games with `__Installer\installerdata.xml` or `installerdata.xml`. | Places `anadius` DLLs and `anadius.cfg` beside the game `.exe`, resolves catalog metadata, and safely patches/unwraps compatible PE executables (backing up the original to `.BAK`). |
+
+---
+
+## Achievement Conversion and Platform Storage
+
+AchievementSync writes the canonical Goldberg/GBE Fork/GSE `achievements.json` format to
+`%LOCALAPPDATA%\AchievementSync\metadata\<verified Steam AppID>\achievements.json`. It combines known progress,
+keeps previous unlocks, normalizes timestamps, and leaves definitions separate from player state. A Steam title
+candidate is not enough to write to that AppID: platform mappings must be verified by native identity, a trusted
+mapping, a configured override, or a compatible Steam achievement schema. Unknown achievement states remain unknown.
+
+When a game has no verified Steam AppID, AchievementSync keeps its platform identity, native game ID, title,
+achievement states, and definitions under `%LOCALAPPDATA%\AchievementSync\metadata_platforms\`. Those files survive
+application restarts and are available to the conversion pipeline. Original source files are read without being
+modified.
+
+The local Nemirtingas Epic adapter reads its native `achievements_db.json` definitions and player `achievements.json`
+state. A definitions-only file keeps unlock state unknown until the player file provides an explicit flag or
+`unlock_time` value. This remains local emulator support; it does not import account-wide Epic progress.
+
+The current [Achievement Viewer loader](https://github.com/pozpo/achievement-viewer/blob/main/js/GameLoader.js)
+discovers numeric `AppID/<id>/achievements.json` files. Its `user` branch already contains native save backups under
+`AppID/_platforms/Native/...`, but the viewer does not currently load achievement JSON from `_platforms`. AchievementSync
+therefore does not send unmapped achievement JSON to a path the viewer cannot display. Viewer-side discovery of
+`AppID/_platforms/<Platform>/<GameIdentity>/achievements.json` is required before that data can be shown in the hub.
+Verified Steam achievements continue to sync to `AppID/<steamAppID>/achievements.json`; native save backups retain the
+fork's existing `_platforms/Native` folder convention when they have no Steam mapping.
 
 ---
 

@@ -42,14 +42,17 @@ public static class ViewerAchievementsWriter
             // Display-name identities are internal placeholders from public pages; the Viewer
             // requires real achievement API names to match its game catalog.
             if (string.IsNullOrWhiteSpace(key)
-                || key.StartsWith("name:", StringComparison.OrdinalIgnoreCase)) continue;
+                || key.StartsWith("name:", StringComparison.OrdinalIgnoreCase)
+                || achievement.IsUnlocked is null) continue;
 
-            var earned = achievement.IsUnlocked == true;
+            var earned = achievement.IsUnlocked.Value;
             var earnedTime = earned ? ValidTimestamp(achievement.UnlockTimeUnix) : 0L;
             if (viewerEntries.TryGetValue(key, out var existing))
             {
                 earned |= existing.Earned;
-                earnedTime = earned ? Math.Max(earnedTime, ValidTimestamp(existing.EarnedTime)) : 0L;
+                earnedTime = earned
+                    ? EarliestKnownTime(earnedTime, ValidTimestamp(existing.EarnedTime))
+                    : 0L;
             }
             viewerEntries[key] = new ViewerAchievementEntry(earned, earnedTime);
         }
@@ -150,4 +153,7 @@ public static class ViewerAchievementsWriter
         if (timestamp > 10_000_000_000) timestamp /= 1000;
         return timestamp is > 0 and <= 253402300799 ? timestamp : 0;
     }
+
+    private static long EarliestKnownTime(long left, long right) =>
+        left > 0 && right > 0 ? Math.Min(left, right) : Math.Max(left, right);
 }

@@ -303,7 +303,7 @@
                                                 <TextBlock Text="{Binding ProgressText}" Style="{StaticResource Modern.Text.Status}" Margin="2,7,2,0"/>
                                                 <ProgressBar Style="{StaticResource Modern.ProgressBar}" Minimum="0" Maximum="100" Value="{Binding Progress, Mode=OneWay}" Visibility="{Binding HasMeasurableProgress, Converter={StaticResource BoolToVisibility}}" Margin="2,10,2,0"/>
                                                 <TextBlock Text="{Binding AchievementCountText}" Style="{StaticResource Modern.Text.Caption}" FontSize="11" Margin="2,10,2,0"/>
-                                                <TextBlock Text="{Binding PlaytimeText}" Visibility="{Binding PlaytimeVisibility, Converter={StaticResource BoolToVisibility}}" Style="{StaticResource Modern.Text.Caption}" FontSize="11" Foreground="#B8AEFF" Margin="2,6,2,0"/>
+                                                <TextBlock Text="{Binding PlaytimeText}" Visibility="{Binding PlaytimeVisibility}" Style="{StaticResource Modern.Text.Caption}" FontSize="11" Foreground="#B8AEFF" Margin="2,6,2,0"/>
                                                 <TextBlock Text="{Binding RecentAchievementText}" Style="{StaticResource Modern.Text.Caption}" FontSize="11" Foreground="{StaticResource Modern.TextSecondaryBrush}" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" ToolTip="{Binding RecentAchievementText}" Margin="2,6,2,0"/>
                                                 <Rectangle Height="1" Fill="{StaticResource Modern.StrokeBrush}" Margin="2,12,2,9"/>
                                                 <TextBlock Text="{Binding SourceCountText}" Style="{StaticResource Modern.Text.Micro}" Margin="2,0,2,0"/>

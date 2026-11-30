@@ -1,5 +1,6 @@
 using AchievementSync.Core.Models;
 using AchievementSync.Core.Parsing;
+using AchievementSync.Core.Platforms;
 
 namespace AchievementSync.Core.Scanning;
 
@@ -73,7 +74,7 @@ public sealed class AchievementScanner
                 if (!visitedSourceFiles.Add(normalizedPath)) continue;
                 candidateFiles++;
 
-                var appId = FindAppId(location.Path, file);
+                var appId = FindAppId(location.Id, location.Path, file);
                 if (appId is null)
                 {
                     issues.Add($"Could not identify an AppID from the folder or steam_appid.txt near {Path.GetFileName(file)}.");
@@ -81,7 +82,12 @@ public sealed class AchievementScanner
                 }
 
                 var parser = _parsers.FirstOrDefault(item => item.SupportsFile(file));
-                if (parser is null) continue;
+                if (parser is null)
+                {
+                    if (SqliteReadOnly.IsSqliteFile(file))
+                        issues.Add($"Detected SQLite database {Path.GetFileName(file)}; it is not a JSON achievement profile.");
+                    continue;
+                }
                 var result = parser.Parse(file, appId);
                 DateTime lastWriteTimeUtc;
                 try
@@ -224,8 +230,9 @@ public sealed class AchievementScanner
         }
     }
 
-    private static string? FindAppId(string rootPath, string filePath)
+    private static string? FindAppId(string locationId, string rootPath, string filePath)
     {
+        var acceptsSteamFolderConvention = IsSteamAppIdFolderLocation(locationId);
         var root = Path.GetFullPath(rootPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         var current = new DirectoryInfo(Path.GetDirectoryName(filePath)!);
         for (var depth = 0; current is not null && depth <= 10; depth++, current = current.Parent)
@@ -246,12 +253,16 @@ public sealed class AchievementScanner
                 }
             }
 
-            if (IsAppId(current.Name)) return current.Name;
+            if (acceptsSteamFolderConvention && IsAppId(current.Name)) return current.Name;
         }
 
         var fileStem = Path.GetFileNameWithoutExtension(filePath);
-        return IsAppId(fileStem) ? fileStem : null;
+        return acceptsSteamFolderConvention && IsAppId(fileStem) ? fileStem : null;
     }
+
+    private static bool IsSteamAppIdFolderLocation(string locationId) => locationId.Trim().ToLowerInvariant() is
+        "steam-public-root" or "steam-codex-public" or "steam-rune-public" or "goldberg-steam" or "gse"
+        or "steam-codex-appdata" or "achievement-watcher-data" or "achievement-watcher-user" or "programdata-steam";
 
     private static bool IsWithinRoot(string root, string path)
     {

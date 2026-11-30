@@ -12,6 +12,21 @@ public sealed class SqliteReadOnly
     private readonly int _pageSize;
     private readonly int _usableSize;
 
+    public static bool IsSqliteFile(string path)
+    {
+        try
+        {
+            Span<byte> header = stackalloc byte[16];
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete, 16, FileOptions.SequentialScan);
+            return stream.Read(header) == header.Length && header.SequenceEqual("SQLite format 3\0"u8);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            return false;
+        }
+    }
+
     public SqliteReadOnly(string path) : this(File.ReadAllBytes(path)) { }
 
     public SqliteReadOnly(byte[] data)
@@ -58,19 +73,22 @@ public sealed class SqliteReadOnly
             var pageOffset = (pageNumber - 1) * _pageSize;
             if (pageOffset < 0 || pageOffset + _pageSize > _data.Length) continue;
             var page = _data.AsSpan(pageOffset, _pageSize);
-            var type = page[0];
-            var cellCount = BinaryPrimitives.ReadUInt16BigEndian(page[3..5]);
+            // Page 1 starts with the 100-byte database header; its b-tree page header follows it.
+            // Cell pointers are still relative to the start of the page.
+            var headerBase = pageNumber == 1 ? 100 : 0;
+            var type = page[headerBase];
+            var cellCount = BinaryPrimitives.ReadUInt16BigEndian(page[(headerBase + 3)..(headerBase + 5)]);
             if (cellCount > 20_000) continue;
 
             if (type == 0x05)
             {
                 for (var index = 0; index < cellCount; index++)
                 {
-                    var pointer = BinaryPrimitives.ReadUInt16BigEndian(page[(12 + index * 2)..]);
+                    var pointer = BinaryPrimitives.ReadUInt16BigEndian(page[(headerBase + 12 + index * 2)..]);
                     if (pointer + 4 > _pageSize) continue;
                     pending.Push((int)BinaryPrimitives.ReadUInt32BigEndian(page[pointer..]));
                 }
-                var right = BinaryPrimitives.ReadUInt32BigEndian(page[8..12]);
+                var right = BinaryPrimitives.ReadUInt32BigEndian(page[(headerBase + 8)..(headerBase + 12)]);
                 if (right > 0) pending.Push((int)right);
                 continue;
             }
@@ -78,7 +96,7 @@ public sealed class SqliteReadOnly
             if (type != 0x0D) continue;
             for (var index = 0; index < cellCount; index++)
             {
-                var pointer = BinaryPrimitives.ReadUInt16BigEndian(page[(8 + index * 2)..]);
+                var pointer = BinaryPrimitives.ReadUInt16BigEndian(page[(headerBase + 8 + index * 2)..]);
                 if (pointer <= 0 || pointer >= _pageSize) continue;
                 var record = ReadLeafCell(page, pointer);
                 if (record is not null) rows.Add(record);
@@ -165,14 +183,15 @@ public sealed class SqliteReadOnly
         if (serial == 0) return (null, 0);
         if (serial is >= 1 and <= 6)
         {
-            var size = (int)serial;
+            // Serial types 5 and 6 are 6- and 8-byte integers; 1-4 map directly to their byte width.
+            var size = serial switch { 5 => 6, 6 => 8, _ => (int)serial };
             if (offset + size > payload.Length) return (null, 0);
             long value = 0;
             for (var index = 0; index < size; index++) value = (value << 8) | payload[offset + index];
             var shift = 64 - size * 8;
             return (shift > 0 ? value << shift >> shift : value, size);
         }
-        if (serial == 7) return (offset + 8 <= payload.Length ? BitConverter.ToDouble(payload, offset) : null, 8);
+        if (serial == 7) return (offset + 8 <= payload.Length ? BinaryPrimitives.ReadDoubleBigEndian(payload.AsSpan(offset, 8)) : null, 8);
         if (serial == 8) return (0L, 0);
         if (serial == 9) return (1L, 0);
         if (serial < 12) return (null, 0);

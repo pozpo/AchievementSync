@@ -144,7 +144,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         ("rpcs3", "RPCS3", "RPCS3 dev_hdd0 home trophy folders."),
         ("ps4", "shadPS4", "Modern trophy/Xml and per-user progress, plus legacy game_data trophy files."),
         ("ps5", "Kyty PS5", "Kyty emulator folder with extracted-game or registered _Trophies data."),
-        ("epic", "Epic Games Store", "Local Nemirtingas Epic emulator achievements.json data; account-wide cloud library/progress import is not exposed by Epic's documented public APIs."),
+        ("epic", "Epic Games Store", "Local Nemirtingas Epic Emu achievements.json data only. This does not import or synchronize account-wide Epic Games achievements: Epic's documented public APIs do not provide a supported consumer account import, so there is no Epic sign-in."),
         ("gog", "GOG Galaxy", "Galaxy installed-game manifests and UniverseLAN achievement data."),
         ("uplay", "Ubisoft Connect spool", "Ubisoft spool database and local achievement state."),
         ("uplaycache", "Ubisoft Connect cache", "Cached Ubisoft achievement definitions used when the spool has no schema."),
@@ -1151,6 +1151,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             }
             if (steamStartupReport.GamesConverted > 0)
                 AppLog.Info($"Steam appcache startup import wrote {steamStartupReport.FilesWritten} metadata file(s) for {steamStartupReport.GamesConverted} game(s).");
+            if (steamStartupReport.Snapshots.Count > 0)
+                await MergePlatformSnapshotsToCanonicalMetadataAsync(steamStartupReport.Snapshots);
 
             var cacheUpdate = await Task.Run(() => _localMetadataCache.UpdateAsync(result.SourceFiles, _platformAdapters));
             if (cacheUpdate.UpdatedFiles > 0 || cacheUpdate.FailedFiles > 0)
@@ -1733,14 +1735,15 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 });
                 var profile = exportTask is null ? null : await exportTask;
                 if (profile is null) { AutoSyncStatus = $"Auto-sync skipped AppID {appId}: it is no longer in the library."; return; }
-                WriteMetadataAchievementFile(appId, profile);
-                var (exports, failures) = MetadataAchievementExportPlanner.Build(MetadataRoot,
-                    new HashSet<string>(StringComparer.Ordinal) { appId });
-                if (exports.Count == 0) { AutoSyncStatus = failures.Count == 0
-                    ? $"Auto-sync skipped AppID {appId}: no cached achievements.json to push."
-                    : $"Auto-sync skipped AppID {appId}: {string.Join("; ", failures.Take(3).Select(failure => failure.Reason))}"; return; }
-                var planned = exports.Select(file => new AchievementExportFile(
-                    file.RelativePath, file.AppId, file.KnownStates, file.Json)).ToList();
+                // Same multi-platform exporter as the manual preview and bulk sync, restricted to this AppID:
+                // registered platform adapters, <Platform>.platform markers, blacklist markers and
+                // union/never-downgrade merging all apply.
+                var exportPlan = await BuildGitHubAchievementExportsAsync(onlyAppId: appId);
+                var planned = exportPlan.Files.Where(file => string.Equals(file.AppId, appId, StringComparison.Ordinal)).ToList();
+                var failures = exportPlan.Failures;
+                if (planned.Count == 0) { AutoSyncStatus = failures.Count == 0
+                    ? $"Auto-sync skipped AppID {appId}: no unlocked achievements to push."
+                    : $"Auto-sync skipped AppID {appId}: {string.Join("; ", failures.Take(3))}"; return; }
                 if (!string.Equals(GitHubOwner, _settings.GitHubLogin, StringComparison.OrdinalIgnoreCase))
                     throw new GitHubApiException("Choose a repository owned by the connected GitHub account.");
 
@@ -1864,7 +1867,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
     private async Task<(IReadOnlyList<AchievementExportFile> Files, IReadOnlyList<string> Failures,
         IReadOnlyList<SteamAppIdResolution> Resolutions)> BuildGitHubAchievementExportsAsync(
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? onlyAppId = null)
     {
         await RefreshPlatformCredentialsAsync(cancellationToken);
 
@@ -1873,17 +1877,22 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         while (IsScanning)
             await Task.Delay(TimeSpan.FromMilliseconds(200), cancellationToken);
 
+        var onlyAppIds = onlyAppId is null
+            ? null
+            : new HashSet<string>(StringComparer.Ordinal) { onlyAppId };
         var libraryProfiles = await SnapshotLibraryProfilesAsync();
-        foreach (var profile in libraryProfiles.Where(profile => profile.UnlockedCount > 0))
+        foreach (var profile in libraryProfiles.Where(profile => profile.UnlockedCount > 0
+                     && (onlyAppId is null || string.Equals(profile.AppId, onlyAppId, StringComparison.Ordinal))))
         {
             cancellationToken.ThrowIfCancellationRequested();
             WriteMetadataAchievementFile(profile.AppId, profile);
         }
 
-        var (metadata, metadataFailures) = MetadataAchievementExportPlanner.Build(MetadataRoot);
-        var metadataFiles = metadata.Select(file => new AchievementExportFile(
+        var (mergeMetadata, mergeFailures) = MetadataAchievementExportPlanner.Build(
+            MetadataRoot, onlyAppIds, includeLockedOnly: true);
+        var metadataFiles = mergeMetadata.Select(file => new AchievementExportFile(
             file.RelativePath, file.AppId, file.KnownStates, file.Json)).ToArray();
-        var failures = metadataFailures
+        var failures = mergeFailures
             .Select(failure => $"AppID {failure.AppId}: {failure.Reason}")
             .ToList();
         var snapshots = new List<PlatformGameSnapshot>();
@@ -1911,6 +1920,19 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             }
         }
 
+        if (onlyAppIds is null)
+        {
+            try
+            {
+                snapshots.AddRange(await _platformScanService.LoadCachedSnapshotsAsync(cancellationToken)
+                    .ConfigureAwait(false));
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+            {
+                failures.Add($"Local platform cache: scan skipped ({exception.GetType().Name}).");
+            }
+        }
+
         var resolver = new SteamAppIdResolver(
             SteamDbAppIdLookup.LookupAppIdAsync,
             appId => _localCatalogCache.LoadCatalog(appId)?.Achievements);
@@ -1920,8 +1942,108 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             resolver,
             _settings.SteamAppIdOverrides,
             _settings.PlatformBlacklist,
+            cancellationToken,
+            onlyAppIds).ConfigureAwait(false);
+        failures.AddRange(await PersistCanonicalAchievementFilesAsync(plan.CanonicalFiles, cancellationToken)
+            .ConfigureAwait(false));
+
+        // GitHub always uploads the same canonical files that are discoverable from the local metadata root.
+        var (metadata, metadataFailures) = MetadataAchievementExportPlanner.Build(MetadataRoot, onlyAppIds);
+        failures.AddRange(metadataFailures
+            .Select(failure => $"AppID {failure.AppId}: {failure.Reason}")
+            .Where(message => !failures.Contains(message, StringComparer.Ordinal)));
+        var unlockedAppIds = metadata
+            .Where(file => MetadataAchievementExportPlanner.ContainsUnlockedAchievement(file.Json))
+            .Select(file => file.AppId)
+            .ToHashSet(StringComparer.Ordinal);
+        var finalFiles = metadata.Select(file => new AchievementExportFile(
+                file.RelativePath, file.AppId, file.KnownStates, file.Json))
+            .Concat(plan.Files.Where(file => !file.RelativePath.EndsWith("/achievements.json", StringComparison.OrdinalIgnoreCase)
+                && unlockedAppIds.Contains(file.AppId)))
+            .OrderBy(file => file.RelativePath, StringComparer.Ordinal)
+            .ToArray();
+        return (finalFiles, failures, plan.Resolutions);
+    }
+
+    private async Task MergePlatformSnapshotsToCanonicalMetadataAsync(
+        IReadOnlyList<PlatformGameSnapshot> snapshots,
+        CancellationToken cancellationToken = default)
+    {
+        if (snapshots.Count == 0) return;
+        var (existing, failures) = MetadataAchievementExportPlanner.Build(
+            MetadataRoot, includeLockedOnly: true);
+        var existingFiles = existing.Select(file => new AchievementExportFile(
+            file.RelativePath, file.AppId, file.KnownStates, file.Json)).ToArray();
+        var resolver = new SteamAppIdResolver(
+            SteamDbAppIdLookup.LookupAppIdAsync,
+            appId => _localCatalogCache.LoadCatalog(appId)?.Achievements);
+        var plan = await PlatformAchievementExportBuilder.BuildAsync(
+            existingFiles,
+            snapshots,
+            resolver,
+            _settings.SteamAppIdOverrides,
+            _settings.PlatformBlacklist,
             cancellationToken).ConfigureAwait(false);
-        return (plan.Files, failures, plan.Resolutions);
+        var writeFailures = await PersistCanonicalAchievementFilesAsync(plan.CanonicalFiles, cancellationToken)
+            .ConfigureAwait(false);
+        var issueCount = failures.Count + writeFailures.Count;
+        if (issueCount > 0)
+            AppLog.Warning($"Platform achievement conversion kept {issueCount} local item(s) out of the Steam metadata export.");
+    }
+
+    private static async Task<IReadOnlyList<string>> PersistCanonicalAchievementFilesAsync(
+        IReadOnlyList<AchievementExportFile> files,
+        CancellationToken cancellationToken)
+    {
+        var failures = new List<string>();
+        var metadataRoot = MetadataRoot;
+        foreach (var file in files)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!AppIdValidator.IsValid(file.AppId)
+                || !string.Equals(file.RelativePath, $"AppID/{file.AppId}/achievements.json", StringComparison.Ordinal)) continue;
+
+            var directory = Path.Combine(metadataRoot, file.AppId);
+            var destination = Path.Combine(directory, "achievements.json");
+            try
+            {
+                Directory.CreateDirectory(directory);
+                var json = file.Json;
+                if (File.Exists(destination))
+                {
+                    var existingJson = await File.ReadAllTextAsync(destination, cancellationToken).ConfigureAwait(false);
+                    // A malformed or non-state file is left intact for review instead of being replaced by a
+                    // smaller partial export. Valid files merge as a union and preserve every confirmed unlock.
+                    json = AchievementJsonMerge.Merge(json, existingJson);
+                    if (AchievementJsonMerge.SemanticallyEqual(existingJson, json)) continue;
+                }
+
+                var temporary = destination + ".tmp-" + Guid.NewGuid().ToString("N");
+                try
+                {
+                    await using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                                     16 * 1024, FileOptions.Asynchronous | FileOptions.WriteThrough))
+                    {
+                        var bytes = System.Text.Encoding.UTF8.GetBytes(json);
+                        await stream.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
+                        await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+                        stream.Flush(flushToDisk: true);
+                    }
+                    File.Move(temporary, destination, overwrite: true);
+                }
+                finally
+                {
+                    try { if (File.Exists(temporary)) File.Delete(temporary); }
+                    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
+                }
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException
+                                               or System.Text.Json.JsonException or NotSupportedException or System.Security.SecurityException)
+            {
+                failures.Add($"AppID {file.AppId}: local achievements.json was preserved because it could not be merged ({exception.GetType().Name}).");
+            }
+        }
+        return failures;
     }
 
     private async Task<GameProfile[]> SnapshotLibraryProfilesAsync()
@@ -1981,7 +2103,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
                 var game = Games.FirstOrDefault(item => string.Equals(item.AppId, appId, StringComparison.Ordinal));
                 if (game is null) return;
-                var stableSaves = await DiscoverStableSaveFilesAsync(appId, game.Title ?? string.Empty);
+                var stableSaves = await DiscoverStableSaveFilesAsync(appId);
                 if (stableSaves.Count == 0)
                 {
                     BackupStatus = $"No save files were found for {game.Title} after the session.";
@@ -2001,52 +2123,53 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         }
     }
 
-    private async Task<IReadOnlyList<DiscoveredSaveFile>> DiscoverStableSaveFilesAsync(string appId, string title)
+    /// <summary>
+    /// Automatic post-session discovery: the same pipeline as manual Backup Saves (native AppData, Steam AppID
+    /// resolution, uninstalled games, configured platform saves), narrowed to the finished game's resolved saves
+    /// and required to be unchanged across consecutive snapshots before anything is uploaded.
+    /// </summary>
+    private async Task<IReadOnlyList<DiscoveredSaveFile>> DiscoverStableSaveFilesAsync(
+        string appId, CancellationToken cancellationToken = default)
     {
-        IReadOnlyList<DiscoveredSaveFile> previous = [];
-        for (var attempt = 0; attempt < 4; attempt++)
-        {
-            var current = await SaveFileDiscoverer.DiscoverAsync(
-                new Dictionary<string, string>(StringComparer.Ordinal) { [appId] = title });
-            if (attempt > 0 && HasSameSaveSnapshot(previous, current)) return current;
-            previous = current;
-            await Task.Delay(TimeSpan.FromSeconds(1));
-        }
-        return previous;
-    }
+        var sourceOptions = BuildPlatformSourceOptions();
+        var titles = await BuildSaveDiscoveryTitlesAsync(sourceOptions);
+        var platformSnapshots = await CollectSaveBackupPlatformSnapshotsAsync(sourceOptions, cancellationToken);
+        // Memoize title lookups for this session so the repeated stability passes do not repeat network searches.
+        var titleLookups = new System.Collections.Concurrent.ConcurrentDictionary<string, Task<string?>>(StringComparer.Ordinal);
+        Task<string?> LookupTitle(string title, CancellationToken token) =>
+            titleLookups.GetOrAdd(title, key => SteamDbAppIdLookup.LookupAppIdWithSearchFallbackAsync(key, token));
 
-    private static bool HasSameSaveSnapshot(
-        IReadOnlyList<DiscoveredSaveFile> left,
-        IReadOnlyList<DiscoveredSaveFile> right)
-    {
-        if (left.Count != right.Count) return false;
-        var leftSnapshot = left.Select(item => $"{item.SourcePath}|{item.Sha256}")
-            .Order(StringComparer.OrdinalIgnoreCase);
-        var rightSnapshot = right.Select(item => $"{item.SourcePath}|{item.Sha256}")
-            .Order(StringComparer.OrdinalIgnoreCase);
-        return leftSnapshot.SequenceEqual(rightSnapshot, StringComparer.OrdinalIgnoreCase);
+        return await SaveDiscoveryPipeline.DiscoverStableAsync(
+            async token => SaveDiscoveryPipeline.SelectForGameSession(
+                await RunSaveDiscoveryPipelineAsync(titles, sourceOptions, platformSnapshots, LookupTitle, token), appId),
+            TimeSpan.FromSeconds(1),
+            maximumAttempts: 4,
+            cancellationToken);
     }
 
     private async Task<IReadOnlyList<DiscoveredSaveFile>> DiscoverAllSaveFilesAsync(
         CancellationToken cancellationToken = default)
     {
         var sourceOptions = BuildPlatformSourceOptions();
+        var titles = await BuildSaveDiscoveryTitlesAsync(sourceOptions);
+        var platformSnapshots = await CollectSaveBackupPlatformSnapshotsAsync(sourceOptions, cancellationToken);
+        return await RunSaveDiscoveryPipelineAsync(
+            titles, sourceOptions, platformSnapshots,
+            (title, token) => SteamDbAppIdLookup.LookupAppIdWithSearchFallbackAsync(title, token),
+            cancellationToken);
+    }
+
+    private async Task<Dictionary<string, string>> BuildSaveDiscoveryTitlesAsync(PlatformSourceOptions sourceOptions)
+    {
         var titles = await SnapshotGameTitlesAsync();
         foreach (var (appId, title) in SteamInstalledExecutableDiscovery.DiscoverInstalledGameTitles(sourceOptions.SteamRoot))
             titles.TryAdd(appId, title);
+        return titles;
+    }
 
-        var appIdSaves = await SaveFileDiscoverer.DiscoverAsync(titles, cancellationToken);
-        var unlinkedNativeSaves = await SaveFileDiscoverer.DiscoverUnlinkedNativeSavesAsync(
-            titles, cancellationToken);
-        unlinkedNativeSaves = await NativeSaveAppIdResolver.ResolveAsync(
-            unlinkedNativeSaves,
-            (title, token) => SteamDbAppIdLookup.LookupAppIdWithSearchFallbackAsync(title, token),
-            _settings.SteamAppIdOverrides,
-            cancellationToken);
-        var nativeMappedCount = unlinkedNativeSaves.Count(save => AppIdValidator.IsValid(save.AppId));
-        var nativeUnmappedCount = unlinkedNativeSaves.Count - nativeMappedCount;
-        AppLog.Info($"Native AppData save title resolution finished; saves={unlinkedNativeSaves.Count}; SteamMapped={nativeMappedCount}; noSteamMapping={nativeUnmappedCount}.");
-
+    private async Task<IReadOnlyList<PlatformGameSnapshot>> CollectSaveBackupPlatformSnapshotsAsync(
+        PlatformSourceOptions sourceOptions, CancellationToken cancellationToken)
+    {
         var platformSnapshots = new List<PlatformGameSnapshot>();
         foreach (var adapter in _platformScanService.Adapters.Where(adapter =>
                      SaveBackupAdapterPlatforms.Contains(adapter.Platform)))
@@ -2070,25 +2193,21 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 AppLog.Warning($"Save discovery skipped {adapter.DisplayName} ({exception.GetType().Name}).");
             }
         }
-
-        var platformSaves = await SaveFileDiscoverer.DiscoverPlatformSavesAsync(
-            platformSnapshots, sourceOptions, cancellationToken);
-        await _platformSaveAppIdResolverGate.WaitAsync(cancellationToken);
-        try
-        {
-            platformSaves = await PlatformSaveAppIdResolver.ResolveAsync(
-                platformSaves, platformSnapshots, _platformSaveAppIdResolver,
-                _settings.SteamAppIdOverrides, cancellationToken);
-        }
-        finally
-        {
-            _platformSaveAppIdResolverGate.Release();
-        }
-        return appIdSaves.Concat(unlinkedNativeSaves).Concat(platformSaves)
-            .GroupBy(save => save.SourcePath, StringComparer.OrdinalIgnoreCase)
-            .Select(group => group.First())
-            .ToArray();
+        return platformSnapshots;
     }
+
+    private Task<IReadOnlyList<DiscoveredSaveFile>> RunSaveDiscoveryPipelineAsync(
+        IReadOnlyDictionary<string, string> titles,
+        PlatformSourceOptions sourceOptions,
+        IReadOnlyList<PlatformGameSnapshot> platformSnapshots,
+        Func<string, CancellationToken, Task<string?>> nativeTitleLookupAsync,
+        CancellationToken cancellationToken) =>
+        SaveDiscoveryPipeline.DiscoverAsync(
+            titles, sourceOptions, platformSnapshots, nativeTitleLookupAsync,
+            _platformSaveAppIdResolver, _settings.SteamAppIdOverrides, cancellationToken,
+            _platformSaveAppIdResolverGate,
+            nativeResolutionReported: (total, mapped) =>
+                AppLog.Info($"Native AppData save title resolution finished; saves={total}; SteamMapped={mapped}; noSteamMapping={total - mapped}."));
 
     private async Task<Dictionary<string, string>> SnapshotGameTitlesAsync()
     {
@@ -2820,6 +2939,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             await RefreshPlatformCredentialsAsync();
             var options = BuildPlatformSourceOptions();
             var report = await _platformScanService.ScanAsync(options, [selected.Platform]);
+            if (report.Snapshots.Count > 0)
+                await MergePlatformSnapshotsToCanonicalMetadataAsync(report.Snapshots);
             if (report.Platforms.Count > 0)
             {
                 var updated = report.Platforms.ToDictionary(item => item.Platform, StringComparer.OrdinalIgnoreCase);

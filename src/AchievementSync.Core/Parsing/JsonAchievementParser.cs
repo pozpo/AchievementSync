@@ -20,7 +20,26 @@ public sealed class JsonAchievementParser : IAchievementParser
     public string FormatName => "JSON achievement profile";
 
     public bool SupportsFile(string path) => JsonNames.Contains(Path.GetFileName(path))
-        || string.Equals(Path.GetExtension(path), ".db", StringComparison.OrdinalIgnoreCase);
+        || (string.Equals(Path.GetExtension(path), ".db", StringComparison.OrdinalIgnoreCase) && LooksLikeJson(path));
+
+    private static bool LooksLikeJson(string path)
+    {
+        try
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete, 256, FileOptions.SequentialScan);
+            Span<byte> prefix = stackalloc byte[256];
+            var count = stream.Read(prefix);
+            var offset = 0;
+            if (count >= 3 && prefix[0] == 0xEF && prefix[1] == 0xBB && prefix[2] == 0xBF) offset = 3;
+            while (offset < count && prefix[offset] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n') offset++;
+            return offset < count && (prefix[offset] == (byte)'{' || prefix[offset] == (byte)'[');
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            return false;
+        }
+    }
 
     public ParseResult Parse(string path, string appId)
     {

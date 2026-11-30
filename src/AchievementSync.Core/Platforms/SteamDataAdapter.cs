@@ -27,10 +27,48 @@ public abstract class PlatformDataAdapter(string platform, string displayName) :
             .Where(item => item.EarnedKnown)
             .GroupBy(item => item.Id, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(group => group.Key,
-                group => new PlatformAchievementState(group.Any(item => item.Earned), group.Max(item => item.EarnedTimeUnix)),
+                group => new PlatformAchievementState(group.Any(item => item.Earned),
+                    EarliestKnownTime(group.Where(item => item.Earned).Select(item => item.EarnedTimeUnix))),
                 StringComparer.OrdinalIgnoreCase);
         return new PlatformResolveResult(appId, Platform, states.Count > 0, states);
     }
+
+    protected static void Upsert(IDictionary<string, PlatformAchievement> states, PlatformAchievement incoming)
+    {
+        if (!states.TryGetValue(incoming.Id, out var existing))
+        {
+            states[incoming.Id] = incoming;
+            return;
+        }
+
+        var earned = existing.EarnedKnown && existing.Earned || incoming.EarnedKnown && incoming.Earned;
+        var earnedKnown = existing.EarnedKnown || incoming.EarnedKnown;
+        var time = earned ? EarliestKnownTime(
+            existing.EarnedKnown && existing.Earned ? existing.EarnedTimeUnix : 0,
+            incoming.EarnedKnown && incoming.Earned ? incoming.EarnedTimeUnix : 0) : 0;
+        states[incoming.Id] = existing with
+        {
+            Name = existing.Name ?? incoming.Name,
+            Description = existing.Description ?? incoming.Description,
+            Earned = earned,
+            EarnedTimeUnix = time,
+            EarnedKnown = earnedKnown,
+            IconPath = existing.IconPath ?? incoming.IconPath,
+            IconGrayPath = existing.IconGrayPath ?? incoming.IconGrayPath,
+            TrophyType = existing.TrophyType ?? incoming.TrophyType,
+            RarityPercent = existing.RarityPercent ?? incoming.RarityPercent,
+            Hidden = existing.Hidden || incoming.Hidden
+        };
+    }
+
+    protected static long EarliestKnownTime(IEnumerable<long> times)
+    {
+        var known = times.Where(time => time > 0).ToArray();
+        return known.Length == 0 ? 0 : known.Min();
+    }
+
+    protected static long EarliestKnownTime(long left, long right) =>
+        left > 0 && right > 0 ? Math.Min(left, right) : Math.Max(left, right);
 }
 
 /// <summary>Deep Steam reader: appcache schema + UserGameStats binaries (KV1) and userdata
@@ -127,7 +165,8 @@ public sealed partial class SteamDataAdapter(PlatformSourceOptions? defaults = n
             .Where(item => item.EarnedKnown)
             .GroupBy(item => item.Id, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(group => group.Key,
-                group => new PlatformAchievementState(group.Any(item => item.Earned), group.Max(item => item.EarnedTimeUnix)),
+                group => new PlatformAchievementState(group.Any(item => item.Earned),
+                    EarliestKnownTime(group.Where(item => item.Earned).Select(item => item.EarnedTimeUnix))),
                 StringComparer.OrdinalIgnoreCase);
         return new PlatformResolveResult(appId, Platform, states.Count > 0, states, IsConfigured: IsConfigured);
     }
@@ -144,15 +183,18 @@ public sealed partial class SteamDataAdapter(PlatformSourceOptions? defaults = n
             {
                 var appId = Path.GetFileName(appDir);
                 if (!IsNumericId(appId)) continue;
-                if (games.Any(game => string.Equals(game.GameId, appId, StringComparison.Ordinal))) continue;
+                var existingIndex = games.FindIndex(game => string.Equals(game.GameId, appId, StringComparison.Ordinal));
+                var existing = existingIndex >= 0 ? games[existingIndex] : null;
                 var states = new SortedDictionary<string, PlatformAchievement>(StringComparer.OrdinalIgnoreCase);
+                if (existing is not null)
+                    foreach (var achievement in existing.Achievements) Upsert(states, achievement);
                 foreach (var candidate in EnumerateAchievementFiles(appDir))
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     try
                     {
                         var parsed = ParseAchievementMap(candidate);
-                        foreach (var (id, achievement) in parsed) states.TryAdd(id, achievement);
+                        foreach (var (id, achievement) in parsed) Upsert(states, achievement);
                     }
                     catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or KvFormatException)
                     {
@@ -161,7 +203,12 @@ public sealed partial class SteamDataAdapter(PlatformSourceOptions? defaults = n
                 }
 
                 if (states.Count > 0)
-                    games.Add(new PlatformGameSnapshot(Platform, appId, null, appDir, states.Values.ToArray()));
+                {
+                    var merged = new PlatformGameSnapshot(Platform, appId, existing?.Title,
+                        existing?.SourcePath ?? appDir, states.Values.ToArray());
+                    if (existingIndex >= 0) games[existingIndex] = merged;
+                    else games.Add(merged);
+                }
             }
         }
     }
@@ -185,17 +232,20 @@ public sealed partial class SteamDataAdapter(PlatformSourceOptions? defaults = n
             foreach (var property in document.RootElement.EnumerateObject())
             {
                 if (property.Value.ValueKind != System.Text.Json.JsonValueKind.Object) continue;
-                var earned = false;
+                bool? earned = null;
                 long earnedTime = 0;
                 foreach (var field in property.Value.EnumerateObject())
                 {
-                    if (field.NameEquals("earned") || field.NameEquals("achieved"))
-                        earned = field.Value.ValueKind == System.Text.Json.JsonValueKind.True;
+                    if (field.NameEquals("earned") || field.NameEquals("achieved") || field.NameEquals("unlocked"))
+                        earned = SteamAppIdResolver.NormalizeEarnedFlag(field.Value) ?? earned;
                     else if (field.NameEquals("earned_time") || field.NameEquals("unlocktime"))
-                        earned = earned || field.Value.TryGetInt64(out var time) && time > 0;
-                    if (field.NameEquals("earned_time") && field.Value.TryGetInt64(out var ts)) earnedTime = ts;
+                    {
+                        earnedTime = SteamAppIdResolver.NormalizeUnixSeconds(field.Value);
+                        if (earnedTime > 0) earned ??= true;
+                    }
                 }
-                result[property.Name] = new PlatformAchievement(property.Name, Earned: earned, EarnedTimeUnix: earnedTime);
+                Upsert(result, new PlatformAchievement(property.Name, Earned: earned == true,
+                    EarnedTimeUnix: earned == true ? earnedTime : 0, EarnedKnown: earned.HasValue));
             }
             return result;
         }
@@ -211,8 +261,11 @@ public sealed partial class SteamDataAdapter(PlatformSourceOptions? defaults = n
                 {
                     var name = item.Name;
                     var earned = ReadEarned(item);
-                    var time = item.Long("earned_time") ?? item.Long("unlocktime") ?? item.Long("time") ?? 0;
-                    result[name] = new PlatformAchievement(name, Earned: earned, EarnedTimeUnix: time);
+                    var time = SteamAppIdResolver.NormalizeUnixSeconds(
+                        item.Long("earned_time") ?? item.Long("unlocktime") ?? item.Long("time") ?? 0);
+                    if (time > 0) earned ??= true;
+                    Upsert(result, new PlatformAchievement(name, Earned: earned == true,
+                        EarnedTimeUnix: earned == true ? time : 0, EarnedKnown: earned.HasValue));
                 }
                 Walk(item);
             }
@@ -222,7 +275,7 @@ public sealed partial class SteamDataAdapter(PlatformSourceOptions? defaults = n
             node.TryGet("earned", out _) || node.TryGet("achieved", out _) ||
             node.TryGet("earned_time", out _) || node.TryGet("unlocktime", out _);
 
-        static bool ReadEarned(KvObject node)
+        static bool? ReadEarned(KvObject node)
         {
             foreach (var key in new[] { "earned", "achieved" })
             {
@@ -231,12 +284,11 @@ public sealed partial class SteamDataAdapter(PlatformSourceOptions? defaults = n
                 {
                     KvInt32 number => number.Value != 0,
                     KvUInt64 number => number.Value != 0,
-                    KvString text => text.Value is "1" or "true" or "True",
-                    _ => false
+                    KvString text => SteamAppIdResolver.NormalizeEarnedFlag(text.Value),
+                    _ => null
                 };
             }
-            var time = node.Long("earned_time") ?? node.Long("unlocktime") ?? 0;
-            return time > 0;
+            return null;
         }
 
         return result;
@@ -301,9 +353,12 @@ internal static class SteamSchemaReader
             var stat = userStats.GetValueOrDefault(entry.StatId);
             var mask = stat?.Data ?? 0;
             var earned = entry.Bit is >= 0 and < 32 && ((mask >> entry.Bit) & 1) == 1;
-            var earnedTime = earned && stat is not null && stat.AchievementTimes.TryGetValue(entry.Bit, out var time) ? time : 0;
+            var earnedTime = earned && stat is not null && stat.AchievementTimes.TryGetValue(entry.Bit, out var time)
+                ? SteamAppIdResolver.NormalizeUnixSeconds(time)
+                : 0;
             results.Add(new PlatformAchievement(entry.ApiName, entry.DisplayName, entry.Description,
-                earned, earnedTime, entry.Icon, entry.IconGray));
+                earned, earnedTime, entry.Icon, entry.IconGray,
+                EarnedKnown: stat is not null && entry.Bit is >= 0 and < 32));
         }
 
         return results;

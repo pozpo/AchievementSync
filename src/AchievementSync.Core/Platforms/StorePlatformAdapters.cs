@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Globalization;
+using System.Text.Json;
 
 namespace AchievementSync.Core.Platforms;
 
@@ -137,8 +138,9 @@ public sealed class GogDataAdapter(PlatformSourceOptions? defaults = null) : Pla
     };
 }
 
-/// <summary>Reads local Epic emulator achievement state. Epic's documented public services do not provide a
-/// general account-wide store library or achievement-progress API, so this adapter does not call undocumented endpoints.</summary>
+/// <summary>Reads local Nemirtingas Epic emulator definition and player-state JSON. Epic's documented public
+/// services do not provide a general account-wide store library or achievement-progress API, so this adapter
+/// does not call undocumented endpoints.</summary>
 public sealed class EpicDataAdapter(PlatformSourceOptions? defaults = null)
     : PlatformDataAdapter("epic", "Epic Games (local emulator data)")
 {
@@ -149,34 +151,48 @@ public sealed class EpicDataAdapter(PlatformSourceOptions? defaults = null)
     public override bool IsConfiguredFor(PlatformSourceOptions options) => LocalRoots(options).Any(Directory.Exists);
 
     public override string? ConfigurationHint =>
-        "Reads local NemirtingasEpicEmu achievements.json files and any custom Epic root. Account-wide cloud library/progress import is not available through Epic's documented public APIs.";
+        "Reads local NemirtingasEpicEmu achievements_db.json definitions and achievements.json player state. Account-wide cloud library/progress import is not available through Epic's documented public APIs.";
 
     public override Task<PlatformCollectResult> CollectAsync(PlatformSourceOptions options, CancellationToken cancellationToken = default)
     {
         var messages = new List<string>();
-        var games = new SortedDictionary<string, PlatformGameSnapshot>(StringComparer.OrdinalIgnoreCase);
+        var achievementsByGame = new SortedDictionary<string, Dictionary<string, PlatformAchievement>>(StringComparer.OrdinalIgnoreCase);
+        var sourcesByGame = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var root in LocalRoots(options).Where(Directory.Exists))
         {
-            foreach (var file in Enumerate(root, "achievements.json", 6))
+            foreach (var file in Enumerate(root, "achievements_db.json", 6)
+                         .Concat(Enumerate(root, "achievements.json", 6)))
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 try
                 {
-                    var achievements = XboxDataAdapter.ReadJsonStates(file);
+                    var isDefinitionFile = string.Equals(Path.GetFileName(file), "achievements_db.json", StringComparison.OrdinalIgnoreCase);
+                    var achievements = ReadEpicAchievements(file, isDefinitionFile);
                     if (achievements.Count == 0) continue;
                     var gameId = NearestDirectory(file) ?? "epic";
-                    if (!games.TryGetValue(gameId, out var existing) || achievements.Count > existing.Achievements.Count)
-                        games[gameId] = new PlatformGameSnapshot(Platform, gameId, null, file, achievements);
+                    if (!achievementsByGame.TryGetValue(gameId, out var bucket))
+                    {
+                        bucket = new Dictionary<string, PlatformAchievement>(StringComparer.OrdinalIgnoreCase);
+                        achievementsByGame[gameId] = bucket;
+                    }
+                    foreach (var achievement in achievements) Upsert(bucket, achievement);
+                    sourcesByGame.TryAdd(gameId, file);
                 }
-                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException
+                                                   or InvalidDataException or System.Security.SecurityException)
                 {
                     messages.Add($"Epic: skipped {Path.GetFileName(file)} ({exception.GetType().Name}).");
                 }
             }
         }
 
-        if (games.Count == 0) messages.Add("No local Epic emulator achievements.json file was found.");
-        return Task.FromResult(new PlatformCollectResult(Platform, games.Values.ToList(), messages));
+        var games = achievementsByGame
+            .Where(item => item.Value.Count > 0)
+            .Select(item => new PlatformGameSnapshot(Platform, item.Key, null, sourcesByGame[item.Key],
+                item.Value.Values.OrderBy(achievement => achievement.Id, StringComparer.OrdinalIgnoreCase).ToArray()))
+            .ToArray();
+        if (games.Length == 0) messages.Add("No local Nemirtingas Epic achievement definition or player-state JSON was found.");
+        return Task.FromResult(new PlatformCollectResult(Platform, games, messages));
     }
 
     private static IEnumerable<string> LocalRoots(PlatformSourceOptions options)
@@ -197,6 +213,97 @@ public sealed class EpicDataAdapter(PlatformSourceOptions? defaults = null)
             if (!string.IsNullOrWhiteSpace(name) && !name.Equals("NemirtingasEpicEmu", StringComparison.OrdinalIgnoreCase)) return name;
         }
         return null;
+    }
+
+    /// <summary>Reads Nemirtingas' documented native shape. achievements_db.json is a schema only;
+    /// only explicit player flags or unlock_time values create a known state.</summary>
+    public static IReadOnlyList<PlatformAchievement> ReadEpicAchievements(string path, bool definitionsOnly)
+    {
+        using var document = JsonDocument.Parse(File.ReadAllBytes(path), new JsonDocumentOptions { MaxDepth = 64 });
+        if (document.RootElement.ValueKind != JsonValueKind.Object) return [];
+        var results = new Dictionary<string, PlatformAchievement>(StringComparer.OrdinalIgnoreCase);
+        foreach (var property in document.RootElement.EnumerateObject())
+        {
+            if (property.Value.ValueKind != JsonValueKind.Object) continue;
+            var item = property.Value;
+            var id = GetString(item, "achievement_id") ?? property.Name;
+            if (string.IsNullOrWhiteSpace(id)) continue;
+
+            var name = GetString(item, "unlocked_display_name")
+                       ?? GetString(item, "locked_display_name")
+                       ?? GetString(item, "display_name");
+            var description = GetString(item, "unlocked_description")
+                              ?? GetString(item, "locked_description")
+                              ?? GetString(item, "description")
+                              ?? GetString(item, "completion_description");
+            var hidden = ReadBoolean(item, "is_hidden") ?? ReadBoolean(item, "hidden") ?? false;
+            var earned = definitionsOnly ? null : ReadBoolean(item, "earned") ?? ReadBoolean(item, "unlocked");
+            long earnedTime = 0;
+            JsonElement unlockElement = default;
+            var hasUnlockTime = !definitionsOnly && TryGetProperty(item, "unlock_time", out unlockElement);
+            if (hasUnlockTime)
+            {
+                if (TryReadNumber(unlockElement, out var rawTime))
+                {
+                    if (rawTime < 0) earned = false;
+                    else if (rawTime > 0)
+                    {
+                        earned = true;
+                        earnedTime = SteamAppIdResolver.NormalizeUnixSeconds(unlockElement);
+                    }
+                }
+            }
+
+            var knownState = !definitionsOnly && (earned.HasValue || hasUnlockTime && TryReadNumber(unlockElement, out var unlockTime) && unlockTime < 0);
+            var icon = GetString(item, definitionsOnly ? "unlocked_icon_url" : "icon_url")
+                       ?? GetString(item, "unlocked_icon_url")
+                       ?? GetString(item, "locked_icon_url");
+            Upsert(results, new PlatformAchievement(id, name, description, earned == true,
+                earned == true ? earnedTime : 0, IconPath: ResolveLocalIconReference(icon),
+                Hidden: hidden, EarnedKnown: knownState));
+        }
+        return results.Values.ToArray();
+    }
+
+    private static string? GetString(JsonElement element, string name) =>
+        TryGetProperty(element, name, out var value) && value.ValueKind == JsonValueKind.String
+            ? value.GetString()
+            : null;
+
+    private static bool? ReadBoolean(JsonElement element, string name) =>
+        TryGetProperty(element, name, out var value) ? SteamAppIdResolver.NormalizeEarnedFlag(value) : null;
+
+    private static bool TryGetProperty(JsonElement element, string name, out JsonElement value)
+    {
+        foreach (var property in element.EnumerateObject())
+        {
+            if (string.Equals(property.Name, name, StringComparison.OrdinalIgnoreCase))
+            {
+                value = property.Value;
+                return true;
+            }
+        }
+        value = default;
+        return false;
+    }
+
+    private static bool TryReadNumber(JsonElement element, out long value)
+    {
+        if (element.ValueKind == JsonValueKind.Number && element.TryGetInt64(out value)) return true;
+        if (element.ValueKind == JsonValueKind.String && long.TryParse(element.GetString(), NumberStyles.Integer,
+                CultureInfo.InvariantCulture, out value)) return true;
+        value = 0;
+        return false;
+    }
+
+    private static string? ResolveLocalIconReference(string? iconReference)
+    {
+        // Do not persist machine-specific absolute paths from an emulator's file:// image convention.
+        // Remote or relative references are retained for a later verified artwork resolver.
+        if (string.IsNullOrWhiteSpace(iconReference)) return null;
+        if (Uri.TryCreate(iconReference, UriKind.Absolute, out var uri))
+            return uri.IsFile ? null : uri.Scheme is "http" or "https" ? uri.ToString() : null;
+        return Path.IsPathRooted(iconReference) ? null : iconReference;
     }
 
     private static IEnumerable<string> Enumerate(string root, string name, int maxDepth)

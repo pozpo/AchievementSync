@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 
 using AchievementSync.Core.Metadata;
+using AchievementSync.Core.Platforms;
 
 namespace AchievementSync.Core.Synchronization;
 
@@ -27,7 +28,7 @@ public static class MetadataAchievementExportPlanner
 
     /// <summary>Returns one export file per cached AppID with at least one confirmed unlocked achievement.</summary>
     public static (IReadOnlyList<MetadataAchievementExport> Files, IReadOnlyList<MetadataAchievementFailure> Failures)
-        Build(string metadataRoot, IReadOnlySet<string>? appIds = null)
+        Build(string metadataRoot, IReadOnlySet<string>? appIds = null, bool includeLockedOnly = false)
     {
         var files = new List<MetadataAchievementExport>();
         var failures = new List<MetadataAchievementFailure>();
@@ -62,24 +63,30 @@ public static class MetadataAchievementExportPlanner
                     continue;
                 }
 
-                var count = 0;
+                var states = new SortedDictionary<string, ViewerAchievementState>(StringComparer.Ordinal);
                 var unlockedCount = 0;
                 foreach (var property in document.RootElement.EnumerateObject())
                 {
-                    if (property.Value.ValueKind != JsonValueKind.Object) continue;
-                    count++;
-                    if (IsEarned(property.Value)) unlockedCount++;
+                    if (property.Value.ValueKind != JsonValueKind.Object
+                        || !property.Value.TryGetProperty("earned", out var earnedElement)
+                        || SteamAppIdResolver.NormalizeEarnedFlag(earnedElement) is not { } earned) continue;
+                    var earnedTime = property.Value.TryGetProperty("earned_time", out var timestampElement)
+                        ? SteamAppIdResolver.NormalizeUnixSeconds(timestampElement)
+                        : 0;
+                    states[property.Name] = new ViewerAchievementState(earned, earned ? earnedTime : 0);
+                    if (earned) unlockedCount++;
                 }
 
-                if (count == 0)
+                if (states.Count == 0)
                 {
-                    failures.Add(new MetadataAchievementFailure(appId, "achievements.json contains no achievement states."));
+                    failures.Add(new MetadataAchievementFailure(appId, "achievements.json contains no recognized earned states."));
                     continue;
                 }
 
-                if (unlockedCount == 0) continue;
+                if (unlockedCount == 0 && !includeLockedOnly) continue;
 
-                files.Add(new MetadataAchievementExport(appId, $"AppID/{appId}/achievements.json", json, count));
+                var normalizedJson = JsonSerializer.Serialize(states, new JsonSerializerOptions { WriteIndented = true });
+                files.Add(new MetadataAchievementExport(appId, $"AppID/{appId}/achievements.json", normalizedJson, states.Count));
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or NotSupportedException or JsonException)
             {
@@ -90,7 +97,7 @@ public static class MetadataAchievementExportPlanner
         return (files, failures);
     }
 
-    internal static bool ContainsUnlockedAchievement(string json)
+    public static bool ContainsUnlockedAchievement(string json)
     {
         try
         {
@@ -108,6 +115,5 @@ public static class MetadataAchievementExportPlanner
 
     private static bool IsEarned(JsonElement state) =>
         state.TryGetProperty("earned", out var earned)
-        && (earned.ValueKind == JsonValueKind.True
-            || (earned.ValueKind == JsonValueKind.Number && earned.TryGetDouble(out var number) && number != 0));
+        && SteamAppIdResolver.NormalizeEarnedFlag(earned) == true;
 }

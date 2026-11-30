@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using AchievementSync.Core.Platforms;
 
 namespace AchievementSync.Core.Synchronization;
 
@@ -74,12 +75,10 @@ public static class AchievementJsonMerge
                     || !TryGetEarned(earnedElement, out var earned))
                     throw new InvalidDataException($"Achievement '{property.Name}' in the {source} JSON has no valid earned state.");
 
-                long timestamp = 0;
-                if (property.Value.TryGetProperty("earned_time", out var time))
-                {
-                    if (time.ValueKind != JsonValueKind.Number || !time.TryGetInt64(out timestamp) || timestamp < 0)
-                        throw new InvalidDataException($"Achievement '{property.Name}' in the {source} JSON has an invalid earned_time.");
-                }
+                var timestamp = property.Value.TryGetProperty("earned_time", out var time)
+                    ? SteamAppIdResolver.NormalizeUnixSeconds(time)
+                    : 0;
+                if (!earned) timestamp = 0;
 
                 if (!result.TryAdd(property.Name, new State(earned, timestamp)))
                     throw new InvalidDataException($"The {source} JSON contains duplicate achievement IDs ignoring case.");
@@ -101,12 +100,10 @@ public static class AchievementJsonMerge
             value = number != 0;
             return true;
         }
-        if (element.ValueKind == JsonValueKind.String)
+        if (SteamAppIdResolver.NormalizeEarnedFlag(element) is { } normalized)
         {
-            var text = element.GetString()?.Trim();
-            if (bool.TryParse(text, out var parsed)) { value = parsed; return true; }
-            if (string.Equals(text, "1", StringComparison.Ordinal)) { value = true; return true; }
-            if (string.Equals(text, "0", StringComparison.Ordinal)) { value = false; return true; }
+            value = normalized;
+            return true;
         }
         value = false;
         return false;

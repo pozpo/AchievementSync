@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using AchievementSync.Core.Enabler;
@@ -50,7 +51,9 @@ public sealed class SteamAppIdResolver
 
     private readonly Func<string, CancellationToken, Task<string?>> _titleLookupAsync;
     private readonly Func<string, IReadOnlyList<AchievementRecord>?>? _schemaLoader;
-    private readonly Dictionary<string, string?> _titleCache = new(StringComparer.OrdinalIgnoreCase);
+    // Cache only verified positive lookups. A failed network request must not poison this resolver for the
+    // remainder of a scan; later retries may succeed (notably for native save title resolution).
+    private readonly ConcurrentDictionary<string, string> _titleCache = new(StringComparer.OrdinalIgnoreCase);
 
     public SteamAppIdResolver(
         Func<string, CancellationToken, Task<string?>>? titleLookupAsync = null,
@@ -274,7 +277,7 @@ public sealed class SteamAppIdResolver
             {
                 var earned = existing.Earned || normalizedEntry.Earned;
                 var time = earned
-                    ? Math.Max(existing.EarnedTimeUnix, normalizedEntry.EarnedTimeUnix)
+                    ? EarliestKnownTime(existing.EarnedTimeUnix, normalizedEntry.EarnedTimeUnix)
                     : 0L;
                 merged[canonicalId] = existing with
                 {
@@ -427,7 +430,7 @@ public sealed class SteamAppIdResolver
     {
         if (_titleCache.TryGetValue(title, out var cached)) return cached;
         var result = await _titleLookupAsync(title, cancellationToken).ConfigureAwait(false);
-        _titleCache[title] = result;
+        if (AppIdValidator.IsValid(result)) _titleCache.TryAdd(title, result!);
         return result;
     }
 
@@ -458,6 +461,9 @@ public sealed class SteamAppIdResolver
         || platform.Equals("ubisoft", StringComparison.OrdinalIgnoreCase)
         || platform.Equals("uplay-lumaplay", StringComparison.OrdinalIgnoreCase)
         || platform.Equals("uplay-rune", StringComparison.OrdinalIgnoreCase);
+
+    private static long EarliestKnownTime(long left, long right) =>
+        left > 0 && right > 0 ? Math.Min(left, right) : Math.Max(left, right);
 
     private static string? InferLookupTitle(PlatformGameSnapshot snapshot)
     {

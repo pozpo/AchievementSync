@@ -6,7 +6,14 @@ namespace AchievementSync.Core.Synchronization;
 
 public sealed record PlatformAchievementExportPlan(
     IReadOnlyList<AchievementExportFile> Files,
-    IReadOnlyList<SteamAppIdResolution> Resolutions);
+    IReadOnlyList<SteamAppIdResolution> Resolutions)
+{
+    /// <summary>
+    /// Verified Steam-compatible canonical achievement files, including known locked states. These are persisted
+    /// locally even when there is not yet an earned achievement to upload to GitHub.
+    /// </summary>
+    public IReadOnlyList<AchievementExportFile> CanonicalFiles { get; init; } = [];
+}
 
 /// <summary>Combines the normal AppID metadata export with locally collected platform progress.</summary>
 public static class PlatformAchievementExportBuilder
@@ -17,7 +24,8 @@ public static class PlatformAchievementExportBuilder
         SteamAppIdResolver resolver,
         IReadOnlyDictionary<string, string>? userOverrides = null,
         IReadOnlySet<string>? blacklistedKeys = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        IReadOnlySet<string>? onlyAppIds = null)
     {
         ArgumentNullException.ThrowIfNull(metadataFiles);
         ArgumentNullException.ThrowIfNull(sourceSnapshots);
@@ -37,7 +45,17 @@ public static class PlatformAchievementExportBuilder
                 cancellationToken: cancellationToken).ConfigureAwait(false));
         }
 
-        foreach (var file in AchievementExportPlanner.BuildFromResolutions(resolutions, existingByAppId))
+        // Unlock-triggered auto-sync passes the affected AppID so only that AppID's files are produced, while
+        // every registered platform source is still resolved and merged exactly like the manual preview/bulk path.
+        var exportResolutions = onlyAppIds is null
+            ? resolutions
+            : resolutions.Where(item => item.ResolvedSteamAppId is not null
+                && onlyAppIds.Contains(item.ResolvedSteamAppId)).ToList();
+        var resolvedFiles = AchievementExportPlanner.BuildFromResolutions(exportResolutions, existingByAppId);
+        var canonicalFiles = resolvedFiles
+            .Where(file => file.RelativePath.EndsWith("/achievements.json", StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+        foreach (var file in resolvedFiles)
             filesByPath[file.RelativePath] = file;
 
         var appIdsWithUnlocks = filesByPath.Values
@@ -48,9 +66,13 @@ public static class PlatformAchievementExportBuilder
 
         return new PlatformAchievementExportPlan(
             filesByPath.Values
-                .Where(file => appIdsWithUnlocks.Contains(file.AppId))
+                .Where(file => appIdsWithUnlocks.Contains(file.AppId)
+                    && (onlyAppIds is null || onlyAppIds.Contains(file.AppId)))
                 .OrderBy(file => file.RelativePath, StringComparer.Ordinal)
                 .ToArray(),
-            resolutions);
+            resolutions)
+        {
+            CanonicalFiles = canonicalFiles
+        };
     }
 }

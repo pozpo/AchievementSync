@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using AchievementSync.Core.Metadata;
+using AchievementSync.Core.Models;
 using AchievementSync.Core.Platforms;
 
 namespace AchievementSync.Core.Synchronization;
@@ -92,9 +93,20 @@ public sealed class GitHubAchievementSyncClient
         {
             ValidateExportFilePath(file.RelativePath, file.AppId);
 
+            if (file.BinaryContent is { } binaryContent)
+            {
+                var remoteBytes = await ReadRemoteBinaryAsync(token, target, baseCommit, file.RelativePath, cancellationToken);
+                if (remoteBytes is not null && remoteBytes.AsSpan().SequenceEqual(binaryContent)) continue;
+                changes.Add(new GitHubSyncChange(file.RelativePath, file.AppId, null,
+                    $"<binary artwork: {binaryContent.Length:N0} bytes>", 0, 0, binaryContent));
+                continue;
+            }
+
             if (file.RelativePath.EndsWith("achievements.json", StringComparison.Ordinal))
             {
-                var remoteContent = await ReadAchievementFileAsync(token, target, baseCommit, file.AppId, cancellationToken);
+                var remoteContent = PlatformGameIdentity.IsValidKey(file.AppId)
+                    ? await ReadRemoteTextAsync(token, target, baseCommit, file.RelativePath, cancellationToken)
+                    : await ReadAchievementFileAsync(token, target, baseCommit, file.AppId, cancellationToken);
                 var merged = AchievementJsonMerge.Merge(file.Json, remoteContent);
                 var isChanged = remoteContent is null || !AchievementJsonMerge.SemanticallyEqual(remoteContent, merged);
                 if (!isChanged) continue;
@@ -145,10 +157,15 @@ public sealed class GitHubAchievementSyncClient
         foreach (var change in preview.Changes)
         {
             ValidateChange(change);
+            var blobContent = new Dictionary<string, string>
+            {
+                ["content"] = change.ProposedBytes is { } bytes ? Convert.ToBase64String(bytes) : change.ProposedJson,
+                ["encoding"] = change.ProposedBytes is null ? "utf-8" : "base64"
+            };
             using var blobResponse = await SendAsync(HttpMethod.Post,
                 $"repos/{Escape(preview.Target.Owner)}/{Escape(preview.Target.Repository)}/git/blobs",
                 token,
-                new { content = change.ProposedJson, encoding = "utf-8" },
+                blobContent,
                 cancellationToken);
             using var blob = await GitHubDeviceFlowClient.ReadJsonAsync(blobResponse, cancellationToken);
             treeEntries.Add(new
@@ -250,7 +267,7 @@ public sealed class GitHubAchievementSyncClient
             }
             else
             {
-                var content = Encoding.UTF8.GetBytes(change.ProposedJson);
+                var content = change.ProposedBytes ?? Encoding.UTF8.GetBytes(change.ProposedJson);
                 if (remote?.Content is { } remoteBytes && remoteBytes.AsSpan().SequenceEqual(content)) continue;
                 var result = await PutContentsApiFileAsync(token, target, change.RelativePath,
                     content, "AchievementSync: sync achievement data", remote, cancellationToken).ConfigureAwait(false);
@@ -384,6 +401,12 @@ public sealed class GitHubAchievementSyncClient
             throw new InvalidDataException("The GitHub Contents API path is invalid.");
 
         var segments = repositoryPath.Split('/');
+        var nativePlatformMetadataPath = IsNativePlatformGamePath(segments)
+            && (segments.Length == 5 && segments[4] is "game-info.json" or "achievement-definitions.json" or "achievements.json" or "platform-restoration.json" or "restoration-manifest.json"
+                || segments.Length >= 6 && segments[4] == "artwork" && segments.Skip(5).All(IsSafeRepositoryFileSegment));
+        var nativePlatformSavePath = IsNativePlatformGamePath(segments)
+            && segments.Length >= 6 && segments[4] == "save"
+            && segments.Skip(5).All(IsSafeRepositoryFileSegment);
         var validAppIdPath = segments.Length >= 3
             && segments[0] == "AppID"
             && AppIdValidator.IsValid(segments[1]);
@@ -405,7 +428,8 @@ public sealed class GitHubAchievementSyncClient
             && segments[0] == "PlatformSave"
             && segments[4] == "restoration-manifest.json"
             && segments.Skip(1).Take(3).All(IsSafeRepositorySegment);
-        if (!validAppIdPath && !validUnmappedPlatformSavePath && !validUnmappedPlatformManifestPath
+        if (!nativePlatformMetadataPath && !nativePlatformSavePath
+            && !validAppIdPath && !validUnmappedPlatformSavePath && !validUnmappedPlatformManifestPath
             && !validPlatformSavePath && !validPlatformManifestPath)
             throw new InvalidDataException("The GitHub Contents API path must remain inside an AppID or platform-save folder.");
     }
@@ -454,9 +478,27 @@ public sealed class GitHubAchievementSyncClient
             {
                 ValidateExportFilePath(file.RelativePath, file.AppId);
 
+                if (file.BinaryContent is { } binaryContent)
+                {
+                    var remoteBytes = await ReadRemoteBinaryAsync(token, target, baseCommit, file.RelativePath, cancellationToken).ConfigureAwait(false);
+                    if (remoteBytes is not null && remoteBytes.AsSpan().SequenceEqual(binaryContent))
+                    {
+                        achievementFilesUnchanged++;
+                        entries.Add(new BulkSyncEntry(file.AppId, "unchanged", $"{Path.GetFileName(file.RelativePath)} is up to date"));
+                        continue;
+                    }
+                    var sha = await CreateBlobAsync(token, target, Convert.ToBase64String(binaryContent), "base64", cancellationToken).ConfigureAwait(false);
+                    treeEntries.Add(new { path = file.RelativePath, mode = "100644", type = "blob", sha });
+                    achievementFilesPushed++;
+                    entries.Add(new BulkSyncEntry(file.AppId, "pushed", $"{Path.GetFileName(file.RelativePath)} committed"));
+                    continue;
+                }
+
                 if (file.RelativePath.EndsWith("achievements.json", StringComparison.Ordinal))
                 {
-                    var remoteContent = await ReadAchievementFileAsync(token, target, baseCommit, file.AppId, cancellationToken).ConfigureAwait(false);
+                    var remoteContent = PlatformGameIdentity.IsValidKey(file.AppId)
+                        ? await ReadRemoteTextAsync(token, target, baseCommit, file.RelativePath, cancellationToken).ConfigureAwait(false)
+                        : await ReadAchievementFileAsync(token, target, baseCommit, file.AppId, cancellationToken).ConfigureAwait(false);
                     var merged = AchievementJsonMerge.Merge(file.Json, remoteContent);
                     var isChanged = remoteContent is null || !AchievementJsonMerge.SemanticallyEqual(remoteContent, merged);
                     if (!isChanged)
@@ -582,6 +624,23 @@ public sealed class GitHubAchievementSyncClient
             {
                 ValidateExportFilePath(file.RelativePath, file.AppId);
                 var remote = await ReadContentsFileAsync(token, target, file.RelativePath, cancellationToken).ConfigureAwait(false);
+                if (file.BinaryContent is { } binaryContent)
+                {
+                    if (remote is { Content: null })
+                        throw new GitHubApiException("The remote artwork is too large to compare safely through OAuth.");
+                    if (remote?.Content is { } remoteBytes && remoteBytes.AsSpan().SequenceEqual(binaryContent))
+                    {
+                        unchanged++;
+                        entries.Add(new BulkSyncEntry(file.AppId, "unchanged", $"{Path.GetFileName(file.RelativePath)} is up to date"));
+                        continue;
+                    }
+                    var result = await PutContentsApiFileAsync(token, target, file.RelativePath,
+                        binaryContent, "AchievementSync: sync platform artwork", remote, cancellationToken).ConfigureAwait(false);
+                    commitUrl = result.CommitUrl;
+                    pushed++;
+                    entries.Add(new BulkSyncEntry(file.AppId, "pushed", $"{Path.GetFileName(file.RelativePath)} committed"));
+                    continue;
+                }
                 if (file.RelativePath.EndsWith("achievements.json", StringComparison.Ordinal))
                 {
                     if (remote is { Content: null })
@@ -1009,7 +1068,7 @@ public sealed class GitHubAchievementSyncClient
                         var remote = await ReadContentsFileAsync(token, target, item.RepoPath, cancellationToken).ConfigureAwait(false);
                         if (remote is { Content: null })
                             throw new GitHubApiException("The remote achievement file is too large to merge safely through OAuth.");
-                        var remoteJson = remote is null ? null : Encoding.UTF8.GetString(remote.Content!);
+                    var remoteJson = remote is null ? null : Encoding.UTF8.GetString(remote.Content!);
                         var localJson = item.Content is not null
                             ? Encoding.UTF8.GetString(item.Content)
                             : await File.ReadAllTextAsync(item.SourcePath, cancellationToken).ConfigureAwait(false);
@@ -1165,7 +1224,7 @@ public sealed class GitHubAchievementSyncClient
                 .ToHashSet(StringComparer.Ordinal)
             : new HashSet<string>(StringComparer.Ordinal);
 
-        var requestedIds = appIds?.Where(AppIdValidator.IsValid).ToHashSet(StringComparer.Ordinal);
+        var requestedIds = appIds?.Where(PlatformGameIdentity.IsTrackableIdentity).ToHashSet(StringComparer.Ordinal);
         var manifestPaths = paths.Where(path => path.EndsWith("/restoration-manifest.json", StringComparison.Ordinal)
                 && (path.StartsWith("AppID/", StringComparison.Ordinal)
                     || path.StartsWith("PlatformSave/", StringComparison.Ordinal)))
@@ -1181,6 +1240,7 @@ public sealed class GitHubAchievementSyncClient
             ValidateBackupFolder(repositoryFolder);
             var segments = repositoryFolder.Split('/');
             var isAppIdFolder = segments.Length == 2 && segments[0] == "AppID" && AppIdValidator.IsValid(segments[1]);
+            var isNativeGameFolder = IsNativePlatformGameFolder(segments, 4);
             var pathAppId = isAppIdFolder ? segments[1] : string.Empty;
             if (isAppIdFolder && requestedIds is { Count: > 0 } && !requestedIds.Contains(pathAppId)) continue;
 
@@ -1194,20 +1254,121 @@ public sealed class GitHubAchievementSyncClient
                 ? await ReadAchievementFileAsync(token, target, headSha, pathAppId, cancellationToken).ConfigureAwait(false)
                 : null;
             var saves = new List<RestoreItem>();
+            var issues = new List<string>();
             foreach (var entry in effectiveManifest.Saves)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 if (!entry.RepoPath.StartsWith(repositoryFolder + "/save/", StringComparison.Ordinal)
                     || !IsSafeRepositoryRelativePath(entry.RepoPath)
                     || !paths.Contains(entry.RepoPath)) continue;
-                var targetPath = SaveFileDiscoverer.ResolveLocalPath(entry.RootKey, planId, entry.RelativePath,
-                    entry.SourcePath, localOptions);
-                if (targetPath is null) continue;
+                var targetPath = isNativeGameFolder
+                    ? SaveFileDiscoverer.ResolveNativeLocalPath(entry.RootKey, entry.RelativePath, localOptions)
+                    : SaveFileDiscoverer.ResolveLocalPath(entry.RootKey, planId, entry.RelativePath,
+                        entry.SourcePath, localOptions);
+                if (targetPath is null)
+                {
+                    if (isNativeGameFolder)
+                        issues.Add($"{entry.RepoPath}: configure this game's platform save folder before restoring.");
+                    continue;
+                }
                 saves.Add(new RestoreItem(entry.RepoPath, targetPath, entry.Size, false));
             }
 
-            plans.Add(new RestorePlan(planId, headSha, effectiveManifest, achievementsJson, saves, repositoryFolder));
+            plans.Add(new RestorePlan(planId, headSha, effectiveManifest, achievementsJson, saves, repositoryFolder)
+            {
+                Issues = issues
+            });
             if (isAppIdFolder) restoredAppIds.Add(pathAppId);
+        }
+
+        // Native platform metadata is stored in its stable game folder independently of numeric AppIDs.
+        foreach (var restorationPath in paths.Where(path => path.StartsWith("AppID/_platforms/", StringComparison.Ordinal)
+                     && path.EndsWith("/platform-restoration.json", StringComparison.Ordinal)).Order(StringComparer.Ordinal))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var folder = restorationPath[..^"/platform-restoration.json".Length];
+            var folderSegments = folder.Split('/');
+            if (!IsNativePlatformGameFolder(folderSegments, 4)) continue;
+            var restorationJson = await ReadRemoteTextAsync(token, target, headSha, restorationPath, cancellationToken).ConfigureAwait(false);
+            if (restorationJson is null) continue;
+            string platform;
+            string nativeGameId;
+            string identity;
+            string? configuredSourceId;
+            try
+            {
+                using var restorationDocument = JsonDocument.Parse(restorationJson);
+                var root = restorationDocument.RootElement;
+                platform = root.GetProperty("platform").GetString() ?? string.Empty;
+                nativeGameId = root.GetProperty("nativeGameId").GetString() ?? string.Empty;
+                identity = root.GetProperty("identity").GetString() ?? string.Empty;
+                configuredSourceId = root.TryGetProperty("configuredSourceId", out var configuredId)
+                    ? configuredId.GetString()
+                    : null;
+                if (!PlatformGameIdentity.IsValidKey(identity)
+                    || !string.Equals(identity, PlatformGameIdentity.CreateKey(platform, nativeGameId), StringComparison.Ordinal)
+                    || !folderSegments[3].EndsWith("--" + identity.Split(':')[2][..16], StringComparison.Ordinal)) continue;
+            }
+            catch (Exception exception) when (exception is JsonException or InvalidOperationException or ArgumentException)
+            {
+                continue;
+            }
+            if (requestedIds is { Count: > 0 } && !requestedIds.Contains(identity)) continue;
+
+            var infoPath = folder + "/game-info.json";
+            var definitionsPath = folder + "/achievement-definitions.json";
+            var progressPath = folder + "/achievements.json";
+            var gameInfo = paths.Contains(infoPath)
+                ? await ReadRemoteTextAsync(token, target, headSha, infoPath, cancellationToken).ConfigureAwait(false)
+                : null;
+            var definitions = paths.Contains(definitionsPath)
+                ? await ReadRemoteTextAsync(token, target, headSha, definitionsPath, cancellationToken).ConfigureAwait(false)
+                : null;
+            var progress = paths.Contains(progressPath)
+                ? await ReadRemoteTextAsync(token, target, headSha, progressPath, cancellationToken).ConfigureAwait(false)
+                : "{}";
+            if (string.IsNullOrWhiteSpace(definitions)) continue;
+
+            var artwork = new List<RestoreItem>();
+            var cacheArtworkRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "AchievementSync", "metadata", "_platforms", folderSegments[2], folderSegments[3], "artwork");
+            foreach (var artworkPath in paths.Where(path => path.StartsWith(folder + "/artwork/", StringComparison.Ordinal))
+                         .Order(StringComparer.Ordinal))
+            {
+                if (!IsSafeRepositoryRelativePath(artworkPath)) continue;
+                var fileName = artworkPath[(folder + "/artwork/").Length..];
+                if (string.IsNullOrWhiteSpace(fileName) || fileName.Contains('/')) continue;
+                artwork.Add(new RestoreItem(artworkPath, Path.Combine(cacheArtworkRoot, fileName), 0, false));
+            }
+
+            var nativeIssues = new List<string>();
+            var sourceAvailable = localOptions?.ConfiguredGameSources.Any(source =>
+                string.Equals(source.Id, configuredSourceId, StringComparison.Ordinal)
+                || (!string.IsNullOrWhiteSpace(source.NativeGameId)
+                    && string.Equals(source.Platform, platform, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(source.NativeGameId, nativeGameId, StringComparison.OrdinalIgnoreCase))) == true;
+            var portableSourcePath = TryReadOptionalString(restorationJson, "sourcePath");
+            var expandedSourcePath = PathSanitizer.Expand(portableSourcePath);
+            if (!sourceAvailable || expandedSourcePath is null
+                || (!File.Exists(expandedSourcePath) && !Directory.Exists(expandedSourcePath)))
+                nativeIssues.Add("The achievement source folder is not configured or is unavailable; the native game was restored to the library cache and will need a source folder to refresh.");
+
+            var planIndex = plans.FindIndex(plan => string.Equals(plan.RepositoryFolder, folder, StringComparison.Ordinal));
+            var plan = planIndex >= 0
+                ? plans[planIndex]
+                : new RestorePlan(identity, headSha,
+                    RestorationManifest.Create(identity, "json", null, null, [], folder), null, [], folder);
+            plans.RemoveAll(existing => string.Equals(existing.RepositoryFolder, folder, StringComparison.Ordinal));
+            plans.Add(plan with
+            {
+                AppId = identity,
+                AchievementsJson = progress,
+                NativePlatformRestorationJson = restorationJson,
+                NativeGameInfoJson = gameInfo,
+                NativeAchievementDefinitionsJson = definitions,
+                NativeArtwork = artwork,
+                Issues = plan.Issues.Concat(nativeIssues).Distinct(StringComparer.Ordinal).ToArray()
+            });
         }
 
         // Achievement exports do not need a save-backup manifest. Restore them into the local metadata cache
@@ -1250,6 +1411,27 @@ public sealed class GitHubAchievementSyncClient
         var encoded = GitHubDeviceFlowClient.RequiredString(root, "content").Replace("\n", "").Replace("\r", "");
         try { return Convert.FromBase64String(encoded); }
         catch (FormatException exception) { throw new GitHubApiException("A remote backup file is not valid Base64.", exception); }
+    }
+
+    private async Task<byte[]?> ReadRemoteBinaryAsync(
+        string token,
+        GitHubSyncTarget target,
+        string commitSha,
+        string relativePath,
+        CancellationToken cancellationToken)
+    {
+        var path = $"repos/{Escape(target.Owner)}/{Escape(target.Repository)}/contents/{EscapePath(relativePath)}?ref={Uri.EscapeDataString(commitSha)}";
+        using var response = await SendAsync(HttpMethod.Get, path, token, null, cancellationToken, allowNotFound: true).ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.NotFound) return null;
+        using var json = await GitHubDeviceFlowClient.ReadJsonAsync(response, cancellationToken).ConfigureAwait(false);
+        var root = json.RootElement;
+        if (GitHubDeviceFlowClient.OptionalString(root, "type") != "file")
+            throw new GitHubApiException("A repository artwork path is not a regular file.");
+        if (GitHubDeviceFlowClient.OptionalString(root, "encoding") != "base64")
+            throw new GitHubApiException("GitHub returned unsupported artwork encoding or a file too large to compare safely.");
+        var encoded = GitHubDeviceFlowClient.RequiredString(root, "content").Replace("\n", "").Replace("\r", "");
+        try { return Convert.FromBase64String(encoded); }
+        catch (FormatException exception) { throw new GitHubApiException("GitHub returned invalid Base64 artwork.", exception); }
     }
 
     private async Task<string?> ReadRemoteTextAsync(
@@ -1301,6 +1483,19 @@ public sealed class GitHubAchievementSyncClient
             Saves = existing.Saves ?? [],
             RepositoryFolder = repositoryFolder
         };
+    }
+
+    private static string? TryReadOptionalString(string json, string propertyName)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            return document.RootElement.TryGetProperty(propertyName, out var value)
+                && value.ValueKind == JsonValueKind.String
+                    ? value.GetString()
+                    : null;
+        }
+        catch (JsonException) { return null; }
     }
 
     private static readonly HttpMethod GetMethod = HttpMethod.Get;
@@ -1477,6 +1672,28 @@ public sealed class GitHubAchievementSyncClient
 
     public static void ValidateExportFilePath(string relativePath, string appId)
     {
+        if (PlatformGameIdentity.IsValidKey(appId))
+        {
+            if (!IsSafeRepositoryRelativePath(relativePath))
+                throw new InvalidDataException("A native platform export contained an invalid repository path.");
+            var identityParts = appId.Split(':');
+            var segments = relativePath.Split('/');
+            var expectedHashPrefix = "--" + identityParts[2][..16];
+            var validIdentity = segments.Length >= 5
+                && segments[0] == "AppID" && segments[1] == "_platforms"
+                && string.Equals(segments[2], identityParts[1], StringComparison.Ordinal)
+                && segments[3].EndsWith(expectedHashPrefix, StringComparison.Ordinal)
+                && IsSafeRepositorySegment(segments[2]) && IsSafeRepositorySegment(segments[3]);
+            var validMetadataFile = segments.Length == 5
+                && segments[4] is "game-info.json" or "achievement-definitions.json" or "achievements.json" or "platform-restoration.json" or "restoration-manifest.json";
+            var validArtworkFile = segments.Length >= 6 && segments[4] == "artwork"
+                && segments.Skip(5).All(IsSafeRepositoryFileSegment);
+            var validNativeSaveFile = segments.Length >= 6 && segments[4] == "save"
+                && segments.Skip(5).All(IsSafeRepositoryFileSegment);
+            if (validIdentity && (validMetadataFile || validArtworkFile || validNativeSaveFile)) return;
+            throw new InvalidDataException("A native platform export must remain inside its platform-and-game-specific folder.");
+        }
+
         if (string.IsNullOrEmpty(appId) || !appId.All(char.IsAsciiDigit))
             throw new InvalidDataException("A sync preview contained a path outside AppID/<numeric id>/achievements.json.");
 
@@ -1500,7 +1717,7 @@ public sealed class GitHubAchievementSyncClient
     private static void ValidateChange(GitHubSyncChange change)
     {
         ValidateExportFilePath(change.RelativePath, change.AppId);
-        if (change.RelativePath.EndsWith("achievements.json", StringComparison.Ordinal))
+        if (change.ProposedBytes is null && change.RelativePath.EndsWith("achievements.json", StringComparison.Ordinal))
         {
             _ = AchievementJsonMerge.Merge(change.ProposedJson, change.ExistingJson);
         }
@@ -1527,12 +1744,21 @@ public sealed class GitHubAchievementSyncClient
             && segments[0] == "AppID"
             && segments[1] == "_platforms"
             && segments.Skip(2).All(IsSafeRepositorySegment);
+        var validNativePlatformGame = IsNativePlatformGameFolder(segments, 4);
         var validPlatformSave = segments.Length == 4
             && segments[0] == "PlatformSave"
             && segments.Skip(1).All(IsSafeRepositorySegment);
-        if (!validAppId && !validUnmappedPlatformSave && !validPlatformSave)
-            throw new InvalidDataException("A backup folder must be AppID/<id>, AppID/_platforms/<platform>/<root>/<game>, or a legacy PlatformSave/<platform>/<root>/<game> path.");
+        if (!validAppId && !validNativePlatformGame && !validUnmappedPlatformSave && !validPlatformSave)
+            throw new InvalidDataException("A backup folder must be AppID/<id>, AppID/_platforms/<platform>/<game>, an older platform-save path, or a legacy PlatformSave folder.");
     }
+
+    private static bool IsNativePlatformGameFolder(string[] segments, int expectedLength) =>
+        segments.Length == expectedLength && segments[0] == "AppID" && segments[1] == "_platforms"
+        && segments.Skip(2).All(IsSafeRepositorySegment);
+
+    private static bool IsNativePlatformGamePath(string[] segments) =>
+        segments.Length >= 5 && segments[0] == "AppID" && segments[1] == "_platforms"
+        && segments.Skip(2).Take(2).All(IsSafeRepositorySegment);
 
     private static bool IsSafeRepositoryRelativePath(string path) =>
         !string.IsNullOrWhiteSpace(path)
@@ -1578,7 +1804,14 @@ public sealed record GitHubAccount(string Login, string? DisplayName, string? Av
 }
 public sealed record GitHubRepository(string FullName, string DefaultBranch, bool CanPush, bool IsPrivate);
 public sealed record GitHubSyncTarget(string Owner, string Repository, string Branch);
-public sealed record GitHubSyncChange(string RelativePath, string AppId, string? ExistingJson, string ProposedJson, int AchievementCount, int NewUnlockCount);
+public sealed record GitHubSyncChange(
+    string RelativePath,
+    string AppId,
+    string? ExistingJson,
+    string ProposedJson,
+    int AchievementCount,
+    int NewUnlockCount,
+    byte[]? ProposedBytes = null);
 public sealed record GitHubSyncPreview(GitHubSyncTarget Target, string BaseCommitSha, string BaseTreeSha, IReadOnlyList<GitHubSyncChange> Changes);
 public sealed record GitHubPushResult(bool Pushed, string? CommitUrl, int UpdatedFiles, int NewUnlocks);
 public class GitHubApiException(string message, Exception? innerException = null) : Exception(message, innerException);

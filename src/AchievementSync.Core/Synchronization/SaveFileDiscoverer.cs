@@ -3,6 +3,7 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using AchievementSync.Core.Metadata;
+using AchievementSync.Core.Models;
 using AchievementSync.Core.Platforms;
 
 namespace AchievementSync.Core.Synchronization;
@@ -414,6 +415,21 @@ public static class SaveFileDiscoverer
         }
 
         var recordedPath = PathSanitizer.Expand(recordedSourcePath);
+        if (rootKey.StartsWith("native-source:", StringComparison.OrdinalIgnoreCase) && options is not null)
+        {
+            var sourceId = rootKey["native-source:".Length..];
+            var source = options.ConfiguredGameSources.FirstOrDefault(item =>
+                string.Equals(item.Id, sourceId, StringComparison.Ordinal));
+            if (source is null || string.IsNullOrWhiteSpace(source.SavePath)) return null;
+            var saveRoot = Environment.ExpandEnvironmentVariables(source.SavePath);
+            return Directory.Exists(saveRoot) ? CombineSafe(saveRoot, relativePath) : null;
+        }
+        if (rootKey.StartsWith("native-game:", StringComparison.OrdinalIgnoreCase))
+        {
+            // A native source without an explicit configured save folder is intentionally not restored
+            // to the achievement source or the old machine's recorded absolute path.
+            return null;
+        }
         if (rootKey.StartsWith("platform:", StringComparison.OrdinalIgnoreCase) && options is not null)
         {
             var platformRoot = GetConfiguredPlatformRoot(rootKey["platform:".Length..], options);
@@ -438,6 +454,55 @@ public static class SaveFileDiscoverer
         return recordedPath;
     }
 
+    /// <summary>Resolves a native restore only beneath a currently configured platform or game save root.</summary>
+    public static string? ResolveNativeLocalPath(string rootKey, string relativePath, PlatformSourceOptions? options)
+    {
+        if (options is null || string.IsNullOrWhiteSpace(relativePath) || Path.IsPathRooted(relativePath)) return null;
+        string? root = null;
+        if (rootKey.StartsWith("native-game:", StringComparison.OrdinalIgnoreCase))
+        {
+            var identity = rootKey["native-game:".Length..];
+            var source = options.ConfiguredGameSources.FirstOrDefault(item =>
+                !string.IsNullOrWhiteSpace(item.NativeGameId)
+                && string.Equals(PlatformGameIdentity.CreateKey(item.Platform, item.NativeGameId), identity, StringComparison.Ordinal));
+            if (!string.IsNullOrWhiteSpace(source?.SavePath)) root = Environment.ExpandEnvironmentVariables(source.SavePath);
+        }
+        else if (rootKey.StartsWith("native-source:", StringComparison.OrdinalIgnoreCase))
+        {
+            var id = rootKey["native-source:".Length..];
+            var source = options.ConfiguredGameSources.FirstOrDefault(item => string.Equals(item.Id, id, StringComparison.Ordinal));
+            if (!string.IsNullOrWhiteSpace(source?.SavePath)) root = Environment.ExpandEnvironmentVariables(source.SavePath);
+        }
+        else if (rootKey.StartsWith("platform:", StringComparison.OrdinalIgnoreCase))
+        {
+            root = GetConfiguredPlatformRoot(rootKey["platform:".Length..], options);
+        }
+        if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root)) return null;
+        return CombineSafe(root, relativePath);
+    }
+
+    /// <summary>Writes a restored file only when its destination does not already exist.</summary>
+    public static async Task<bool> WriteRestoreFileIfMissingAsync(
+        string targetPath, ReadOnlyMemory<byte> content, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(targetPath);
+        var fullPath = Path.GetFullPath(targetPath);
+        var parent = Path.GetDirectoryName(fullPath);
+        if (string.IsNullOrWhiteSpace(parent)) throw new InvalidDataException("The restored file path has no parent folder.");
+        Directory.CreateDirectory(parent);
+        try
+        {
+            await using var output = new FileStream(fullPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            await output.WriteAsync(content, cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        catch (IOException) when (File.Exists(fullPath))
+        {
+            return false;
+        }
+    }
+
     /// <summary>Discovers save data beside configured platform achievement sources. Each source game is
     /// stored under its own GitHub backup folder so it does not require a Steam AppID.</summary>
     public static Task<IReadOnlyList<DiscoveredSaveFile>> DiscoverPlatformSavesAsync(
@@ -454,12 +519,29 @@ public static class SaveFileDiscoverer
             foreach (var snapshot in snapshots)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                if (!string.IsNullOrWhiteSpace(snapshot.SavePath))
+                {
+                    var configuredSavePath = Environment.ExpandEnvironmentVariables(snapshot.SavePath);
+                    if (Directory.Exists(configuredSavePath))
+                    {
+                        var nativeIdentity = PlatformGameIdentity.CreateKey(snapshot.Platform, snapshot.GameId);
+                        var repositoryFolder = BuildNativePlatformRepositoryFolder(snapshot.Platform, snapshot.GameId);
+                        var sourceRootKey = "native-game:" + nativeIdentity;
+                        var firstNew = results.Count;
+                        CollectPlatformFiles(configuredSavePath, configuredSavePath, sourceRootKey,
+                            nativeIdentity, repositoryFolder, results, seen, cancellationToken);
+                        TagNativeSaves(results, firstNew, snapshot, nativeIdentity);
+                    }
+                    continue;
+                }
+
                 foreach (var (rootKey, configuredRoot) in PlatformRoots(snapshot.Platform, options))
                 {
                     if (string.IsNullOrWhiteSpace(configuredRoot) || !Directory.Exists(configuredRoot)) continue;
                     var root = Path.GetFullPath(configuredRoot);
                     var sourceRoot = "platform:" + rootKey;
-                    var repoFolder = BuildPlatformRepositoryFolder(snapshot.Platform, rootKey, snapshot.GameId);
+                    var nativeIdentity = PlatformGameIdentity.CreateKey(snapshot.Platform, snapshot.GameId);
+                    var repoFolder = BuildNativePlatformRepositoryFolder(snapshot.Platform, snapshot.GameId);
                     var directories = FindMatchingGameDirectories(root, snapshot, cancellationToken).ToArray();
                     foreach (var gameDirectory in directories)
                     {
@@ -471,15 +553,22 @@ public static class SaveFileDiscoverer
                                 && snapshot.GameId.Equals("LADXHD", StringComparison.OrdinalIgnoreCase)
                                 && rootKey.Equals("ladxhd", StringComparison.OrdinalIgnoreCase)))
                         {
-                            CollectPlatformFiles(root, gameDirectory, sourceRoot, snapshot.GameId, repoFolder,
+                            var firstNew = results.Count;
+                            CollectPlatformFiles(root, gameDirectory, sourceRoot, nativeIdentity, repoFolder,
                                 results, seen, cancellationToken);
+                            TagNativeSaves(results, firstNew, snapshot, nativeIdentity);
                         }
 
                         foreach (var saveDirectory in FindSaveLeafDirectories(gameDirectory, cancellationToken))
-                            CollectPlatformFiles(root, saveDirectory, sourceRoot, snapshot.GameId, repoFolder,
+                        {
+                            var firstNew = results.Count;
+                            CollectPlatformFiles(root, saveDirectory, sourceRoot, nativeIdentity, repoFolder,
                                 results, seen, cancellationToken);
+                            TagNativeSaves(results, firstNew, snapshot, nativeIdentity);
+                        }
                     }
                 }
+
             }
 
             // Some emulator roots contain saves even when there is no achievement snapshot yet. Scan only
@@ -508,6 +597,24 @@ public static class SaveFileDiscoverer
     /// <summary>Creates the independent repository folder for a platform save source that has no Steam AppID mapping.</summary>
     public static string BuildPlatformRepositoryFolder(string platform, string rootKey, string gameId) =>
         $"AppID/_platforms/{SanitizeRepoSegment(platform)}/{SanitizeRepoSegment(rootKey)}/{SanitizeRepoSegment(gameId)}";
+
+    public static string BuildNativePlatformRepositoryFolder(string platform, string gameId) =>
+        $"AppID/_platforms/{PlatformGameIdentity.NormalizePlatform(platform)}/{PlatformGameIdentity.CreateRepositorySegment(platform, gameId)}";
+
+    private static void TagNativeSaves(List<DiscoveredSaveFile> saves, int startIndex,
+        PlatformGameSnapshot snapshot, string identity)
+    {
+        for (var index = startIndex; index < saves.Count; index++)
+        {
+            saves[index] = saves[index] with
+            {
+                NativeIdentity = identity,
+                NativePlatform = snapshot.Platform,
+                NativeGameId = snapshot.GameId,
+                NativeConfiguredSourceId = snapshot.ConfiguredSourceId
+            };
+        }
+    }
 
     public static string SanitizeRepositorySegment(string value) => SanitizeRepoSegment(value);
 

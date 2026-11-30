@@ -1,4 +1,5 @@
 using AchievementSync.Core.Metadata;
+using AchievementSync.Core.Models;
 using AchievementSync.Core.Platforms;
 
 namespace AchievementSync.Core.Synchronization;
@@ -62,17 +63,19 @@ public static class SaveDiscoveryPipeline
     }
 
     /// <summary>
-    /// Restricts discovered saves to the tracked game session: only files already resolved to a verified AppID
-    /// equal to <paramref name="appId"/> are returned. Unresolved native/platform saves and other games' saves
-    /// are never part of an automatic session backup.
+    /// Restricts discovered saves to the exact tracked identity. Native source saves retain their platform identity
+    /// through Steam mapping, while other games and unresolved unassociated saves remain excluded.
     /// </summary>
     public static IReadOnlyList<DiscoveredSaveFile> SelectForGameSession(
-        IEnumerable<DiscoveredSaveFile> discovered, string appId)
+        IEnumerable<DiscoveredSaveFile> discovered, string identity)
     {
         ArgumentNullException.ThrowIfNull(discovered);
-        if (!AppIdValidator.IsValid(appId)) return [];
+        if (!PlatformGameIdentity.IsTrackableIdentity(identity)) return [];
+        if (PlatformGameIdentity.IsValidKey(identity))
+            return discovered.Where(save => string.Equals(save.NativeIdentity, identity, StringComparison.Ordinal)
+                || (string.Equals(save.AppId, identity, StringComparison.Ordinal) && save.BackupFolder is not null)).ToArray();
         return discovered
-            .Where(save => string.Equals(save.AppId, appId, StringComparison.Ordinal)
+            .Where(save => string.Equals(save.AppId, identity, StringComparison.Ordinal)
                 && save.BackupFolder is null)
             .ToArray();
     }

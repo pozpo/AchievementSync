@@ -104,7 +104,12 @@ public sealed class RetroAchievementsDataAdapter(HttpClient? httpClient = null)
 
         return entries.Count == 0
             ? null
-            : new PlatformGameSnapshot(Platform, gameId.ToString(CultureInfo.InvariantCulture), effectiveTitle, url, entries);
+            : new PlatformGameSnapshot(Platform, gameId.ToString(CultureInfo.InvariantCulture), effectiveTitle, url, entries)
+            {
+                HasCompleteCatalog = true,
+                DefinitionSourcePath = url,
+                ProgressSourcePath = url
+            };
     }
 
     private async Task<string> GetStringAsync(string url, CancellationToken cancellationToken)

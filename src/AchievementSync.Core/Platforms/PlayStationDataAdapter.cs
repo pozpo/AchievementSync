@@ -67,7 +67,12 @@ public sealed class PlayStationDataAdapter() : PlatformDataAdapter("playstation"
                     var achievements = ReadRpcs3TrophySet(conf, Path.Combine(directory, "TROPUSR.DAT"));
                     if (achievements.Count == 0) continue;
                     games[gameId] = new PlatformGameSnapshot(Platform, gameId,
-                        TrophyTitle(conf), conf, achievements, "rpcs3");
+                        TrophyTitle(conf), conf, achievements, "rpcs3")
+                    {
+                        HasCompleteCatalog = true,
+                        DefinitionSourcePath = conf,
+                        ProgressSourcePath = Path.Combine(directory, "TROPUSR.DAT")
+                    };
                 }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Xml.XmlException)
                 {
@@ -136,7 +141,11 @@ public sealed class PlayStationDataAdapter() : PlatformDataAdapter("playstation"
 
                     if (userFiles.Count == 0)
                     {
-                        games[canonicalGameId] = new PlatformGameSnapshot(Platform, canonicalGameId, null, xmlDir, schema, "shadps4-modern");
+                        games[canonicalGameId] = new PlatformGameSnapshot(Platform, canonicalGameId, null, xmlDir, schema, "shadps4-modern")
+                        {
+                            HasCompleteCatalog = true,
+                            DefinitionSourcePath = xmlDir
+                        };
                         continue;
                     }
 
@@ -152,11 +161,13 @@ public sealed class PlayStationDataAdapter() : PlatformDataAdapter("playstation"
                             {
                                 if (mergedById.TryGetValue(a.Id, out var cur))
                                 {
-                                    var earned = cur.Earned || a.Earned;
+                                    var earned = cur.EarnedKnown && cur.Earned || a.EarnedKnown && a.Earned;
+                                    var known = cur.EarnedKnown || a.EarnedKnown;
                                     mergedById[a.Id] = cur with
                                     {
                                         Earned = earned,
-                                        EarnedTimeUnix = earned ? Math.Max(cur.EarnedTimeUnix, a.EarnedTimeUnix) : 0
+                                        EarnedTimeUnix = earned ? Math.Max(cur.EarnedTimeUnix, a.EarnedTimeUnix) : 0,
+                                        EarnedKnown = known
                                     };
                                 }
                             }
@@ -164,7 +175,12 @@ public sealed class PlayStationDataAdapter() : PlatformDataAdapter("playstation"
                             if (userFiles.Count > 1)
                             {
                                 var scopedKey = $"{canonicalGameId}_user_{userId}";
-                                games[scopedKey] = new PlatformGameSnapshot(Platform, scopedKey, null, userXml, perUserAchievements, $"shadps4-user-{userId}");
+                                games[scopedKey] = new PlatformGameSnapshot(Platform, scopedKey, null, userXml, perUserAchievements, $"shadps4-user-{userId}")
+                                {
+                                    HasCompleteCatalog = true,
+                                    DefinitionSourcePath = xmlDir,
+                                    ProgressSourcePath = userXml
+                                };
                             }
                         }
                         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Xml.XmlException)
@@ -179,7 +195,12 @@ public sealed class PlayStationDataAdapter() : PlatformDataAdapter("playstation"
                         null,
                         userFiles[0].Path,
                         mergedById.Values.OrderBy(a => int.TryParse(a.Id, out var n) ? n : int.MaxValue).ThenBy(a => a.Id, StringComparer.OrdinalIgnoreCase).ToArray(),
-                        "shadps4-modern");
+                        "shadps4-modern")
+                    {
+                        HasCompleteCatalog = true,
+                        DefinitionSourcePath = xmlDir,
+                        ProgressSourcePath = userFiles[0].Path
+                    };
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Xml.XmlException)
                 {
@@ -216,7 +237,12 @@ public sealed class PlayStationDataAdapter() : PlatformDataAdapter("playstation"
                 if (achievements.Count == 0) continue;
                 var iconsDir = Path.Combine(trophyDir, "Icons");
                 if (Directory.Exists(iconsDir)) achievements = AttachShadPs4Icons(achievements, iconsDir);
-                games[gameId] = new PlatformGameSnapshot(Platform, gameId, null, xmlDir, achievements, "shadps4-legacy");
+                games[gameId] = new PlatformGameSnapshot(Platform, gameId, null, xmlDir, achievements, "shadps4-legacy")
+                {
+                    HasCompleteCatalog = true,
+                    DefinitionSourcePath = xmlDir,
+                    ProgressSourcePath = xmlDir
+                };
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Xml.XmlException)
             {
@@ -247,6 +273,7 @@ public sealed class PlayStationDataAdapter() : PlatformDataAdapter("playstation"
                     if (string.IsNullOrWhiteSpace(gameId)) continue;
                     var achievements = ReadPs5TrophyState(stateFile);
                     if (achievements.Count == 0) continue;
+                    var completeCatalog = IsModernPs5TrophyFile(stateFile);
 
                     var fileName = Path.GetFileNameWithoutExtension(stateFile);
                     var key = gameId;
@@ -256,12 +283,20 @@ public sealed class PlayStationDataAdapter() : PlatformDataAdapter("playstation"
                         {
                             SourcePath = stateFile,
                             Achievements = UnionAchievements(existing.Achievements, achievements),
-                            Version = "kyty-ps5"
+                            Version = "kyty-ps5",
+                            HasCompleteCatalog = existing.HasCompleteCatalog || completeCatalog,
+                            DefinitionSourcePath = existing.DefinitionSourcePath ?? (completeCatalog ? stateFile : null),
+                            ProgressSourcePath = stateFile
                         };
                     }
                     else
                     {
-                        games[key] = new PlatformGameSnapshot(Platform, key, null, stateFile, achievements, "kyty-ps5");
+                        games[key] = new PlatformGameSnapshot(Platform, key, null, stateFile, achievements, "kyty-ps5")
+                        {
+                            HasCompleteCatalog = completeCatalog,
+                            DefinitionSourcePath = completeCatalog ? stateFile : null,
+                            ProgressSourcePath = stateFile
+                        };
                     }
 
                     // Keep per-user scoped copy when filename has userId (trophies_<userId>_<idx>.json)
@@ -270,7 +305,12 @@ public sealed class PlayStationDataAdapter() : PlatformDataAdapter("playstation"
                     {
                         var userKey = $"{gameId}_user_{parts[1]}";
                         if (!games.ContainsKey(userKey) && Enumerate(directory, "trophies_*.json", 1).Count() > 1)
-                            games[userKey] = new PlatformGameSnapshot(Platform, userKey, null, stateFile, achievements, $"kyty-user-{parts[1]}");
+                            games[userKey] = new PlatformGameSnapshot(Platform, userKey, null, stateFile, achievements, $"kyty-user-{parts[1]}")
+                            {
+                                HasCompleteCatalog = completeCatalog,
+                                DefinitionSourcePath = completeCatalog ? stateFile : null,
+                                ProgressSourcePath = stateFile
+                            };
                     }
                 }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
@@ -389,9 +429,9 @@ public sealed class PlayStationDataAdapter() : PlatformDataAdapter("playstation"
         return results;
     }
 
-    public static Dictionary<int, (bool Earned, long Timestamp)> ReadShadPs4UserProgressXml(string xmlPath)
+    public static Dictionary<int, (bool? Earned, long Timestamp)> ReadShadPs4UserProgressXml(string xmlPath)
     {
-        var states = new Dictionary<int, (bool Earned, long Timestamp)>();
+        var states = new Dictionary<int, (bool? Earned, long Timestamp)>();
         var doc = XDocument.Load(xmlPath);
         foreach (var trophy in doc.Descendants().Where(e => e.Name.LocalName == "trophy"))
         {
@@ -399,7 +439,7 @@ public sealed class PlayStationDataAdapter() : PlatformDataAdapter("playstation"
             var stateAttr = trophy.Attribute("unlockstate")?.Value
                 ?? trophy.Attribute("unlocked")?.Value
                 ?? trophy.Attribute("state")?.Value;
-            var unlocked = SteamAppIdResolver.NormalizeEarnedFlag(stateAttr) ?? false;
+            var unlocked = SteamAppIdResolver.NormalizeEarnedFlag(stateAttr);
             var tsAttr = trophy.Attribute("unlocked_timestamp")?.Value
                 ?? trophy.Attribute("unlock_timestamp")?.Value
                 ?? trophy.Attribute("unlocked_time")?.Value
@@ -407,7 +447,7 @@ public sealed class PlayStationDataAdapter() : PlatformDataAdapter("playstation"
                 ?? trophy.Attribute("unlocktime")?.Value
                 ?? trophy.Attribute("unlock_time")?.Value
                 ?? trophy.Attribute("time")?.Value;
-            var ts = unlocked ? SteamAppIdResolver.NormalizeUnixSeconds(tsAttr) : 0L;
+            var ts = unlocked == true ? SteamAppIdResolver.NormalizeUnixSeconds(tsAttr) : 0L;
             states[id] = (unlocked, ts);
         }
         return states;
@@ -415,15 +455,16 @@ public sealed class PlayStationDataAdapter() : PlatformDataAdapter("playstation"
 
     private static IReadOnlyList<PlatformAchievement> MergeUserStates(
         IReadOnlyList<PlatformAchievement> schema,
-        Dictionary<int, (bool Earned, long Timestamp)> userStates)
+        Dictionary<int, (bool? Earned, long Timestamp)> userStates)
     {
         return schema.Select(item =>
         {
-            if (!int.TryParse(item.Id, out var id) || !userStates.TryGetValue(id, out var st))
+            if (!int.TryParse(item.Id, out var id) || !userStates.TryGetValue(id, out var st)
+                || !st.Earned.HasValue)
                 return item;
-            var earned = item.Earned || st.Earned;
+            var earned = item.EarnedKnown && item.Earned || st.Earned == true;
             var ts = earned ? Math.Max(item.EarnedTimeUnix, st.Timestamp) : 0L;
-            return item with { Earned = earned, EarnedTimeUnix = ts };
+            return item with { Earned = earned, EarnedTimeUnix = ts, EarnedKnown = true };
         }).ToArray();
     }
 
@@ -592,13 +633,18 @@ public sealed class PlayStationDataAdapter() : PlatformDataAdapter("playstation"
             }
         }
 
-        return entries.Select(entry => new PlatformAchievement(
-            entry.Id.ToString(CultureInfo.InvariantCulture),
-            entry.Name,
-            entry.Description,
-            unlocked.GetValueOrDefault(entry.Id),
-            TrophyType: entry.Type,
-            Hidden: entry.Hidden)).ToArray();
+        return entries.Select(entry =>
+        {
+            var hasState = unlocked.TryGetValue(entry.Id, out var earned);
+            return new PlatformAchievement(
+                entry.Id.ToString(CultureInfo.InvariantCulture),
+                entry.Name,
+                entry.Description,
+                hasState && earned,
+                TrophyType: entry.Type,
+                Hidden: entry.Hidden,
+                EarnedKnown: hasState);
+        }).ToArray();
     }
 
     /// <summary>Heuristic TROPUSR.DAT unlock-map reader ported from the documented trophy layout.</summary>
@@ -697,7 +743,8 @@ public sealed class PlayStationDataAdapter() : PlatformDataAdapter("playstation"
                 var unlockedValue = trophy.Attribute("unlockstate")?.Value
                     ?? trophy.Attribute("unlocked")?.Value
                     ?? trophy.Attribute("state")?.Value;
-                var unlocked = SteamAppIdResolver.NormalizeEarnedFlag(unlockedValue) ?? false;
+                var state = SteamAppIdResolver.NormalizeEarnedFlag(unlockedValue);
+                var unlocked = state == true;
                 var timestamp = unlocked
                     ? SteamAppIdResolver.NormalizeUnixSeconds(trophy.Attribute("unlocked_timestamp")?.Value
                         ?? trophy.Attribute("unlock_timestamp")?.Value
@@ -708,22 +755,45 @@ public sealed class PlayStationDataAdapter() : PlatformDataAdapter("playstation"
                 var type = TrophyType(trophy.Attribute("ttype")?.Value);
                 if (entries.TryGetValue(id, out var existing) && !isPreferred)
                 {
-                    var earned = existing.Earned || unlocked;
+                    var earned = existing.EarnedKnown && existing.Earned || state == true;
+                    var known = existing.EarnedKnown || state.HasValue;
                     entries[id] = existing with
                     {
                         Earned = earned,
-                        EarnedTimeUnix = earned ? Math.Max(existing.EarnedTimeUnix, timestamp) : 0
+                        EarnedTimeUnix = earned ? Math.Max(existing.EarnedTimeUnix, timestamp) : 0,
+                        EarnedKnown = known
                     };
                     continue;
                 }
 
                 entries[id] = new PlatformAchievement(id.ToString(CultureInfo.InvariantCulture), name, detail,
                     unlocked, unlocked ? timestamp : 0, TrophyType: type,
-                    Hidden: string.Equals(trophy.Attribute("hidden")?.Value, "yes", StringComparison.OrdinalIgnoreCase));
+                    Hidden: string.Equals(trophy.Attribute("hidden")?.Value, "yes", StringComparison.OrdinalIgnoreCase),
+                    EarnedKnown: state.HasValue);
             }
         }
 
         return entries.Values.ToArray();
+    }
+
+    private static bool IsModernPs5TrophyFile(string path)
+    {
+        try
+        {
+            using var document = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(path));
+            var root = document.RootElement;
+            if (root.ValueKind != System.Text.Json.JsonValueKind.Object
+                || !root.TryGetProperty("trophies", out var trophies)
+                || trophies.ValueKind != System.Text.Json.JsonValueKind.Array
+                || trophies.GetArrayLength() == 0) return false;
+            return trophies.EnumerateArray().All(entry => entry.ValueKind == System.Text.Json.JsonValueKind.Object
+                && ((entry.TryGetProperty("trophy_id", out var id) && !string.IsNullOrWhiteSpace(id.ToString()))
+                    || (entry.TryGetProperty("id", out id) && !string.IsNullOrWhiteSpace(id.ToString()))));
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        {
+            return false;
+        }
     }
 
     public static IReadOnlyList<PlatformAchievement> ReadPs5TrophyState(string path)
@@ -744,8 +814,10 @@ public sealed class PlayStationDataAdapter() : PlatformDataAdapter("playstation"
                 else if (entry.TryGetProperty("id", out var altIdEl)) id = altIdEl.ToString();
                 if (string.IsNullOrWhiteSpace(id)) continue;
 
-                var earned = entry.TryGetProperty("unlocked", out var unlEl)
-                             && (SteamAppIdResolver.NormalizeEarnedFlag(unlEl) ?? false);
+                bool? earnedState = entry.TryGetProperty("unlocked", out var unlEl)
+                    ? SteamAppIdResolver.NormalizeEarnedFlag(unlEl)
+                    : null;
+                var earned = earnedState == true;
                 long ts = 0;
                 if (earned)
                 {
@@ -759,7 +831,8 @@ public sealed class PlayStationDataAdapter() : PlatformDataAdapter("playstation"
                 var detail = entry.TryGetProperty("detail", out var detEl) ? detEl.GetString()?.Trim()
                     : entry.TryGetProperty("description", out var descEl) ? descEl.GetString()?.Trim() : null;
                 var hidden = entry.TryGetProperty("hidden", out var hidEl) && hidEl.ValueKind == System.Text.Json.JsonValueKind.True;
-                modern.Add(new PlatformAchievement(id, name, detail, earned, earned ? ts : 0, TrophyType: type, Hidden: hidden));
+                modern.Add(new PlatformAchievement(id, name, detail, earned, earned ? ts : 0,
+                    TrophyType: type, Hidden: hidden, EarnedKnown: earnedState.HasValue));
             }
             return modern;
         }

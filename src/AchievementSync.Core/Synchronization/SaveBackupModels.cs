@@ -13,7 +13,13 @@ public sealed record DiscoveredSaveFile(
     string Sha256,
     string RepoPath,
     string? BackupFolder = null,
-    string? GameTitle = null);
+    string? GameTitle = null)
+{
+    public string? NativeIdentity { get; init; }
+    public string? NativePlatform { get; init; }
+    public string? NativeGameId { get; init; }
+    public string? NativeConfiguredSourceId { get; init; }
+}
 
 /// <summary>Progress snapshot for the save-backup upload pipeline. FilesProcessed/FilesTotal span the whole batch; BytesProcessed/BytesTotal likewise. Stage is a short human-readable hint.</summary>
 public readonly record struct SaveBackupProgress(
@@ -123,4 +129,11 @@ public sealed record RestorePlan(
     RestorationManifest Manifest,
     string? AchievementsJson,
     IReadOnlyList<RestoreItem> Saves,
-    string? RepositoryFolder = null);
+    string? RepositoryFolder = null)
+{
+    public string? NativePlatformRestorationJson { get; init; }
+    public string? NativeGameInfoJson { get; init; }
+    public string? NativeAchievementDefinitionsJson { get; init; }
+    public IReadOnlyList<RestoreItem> NativeArtwork { get; init; } = [];
+    public IReadOnlyList<string> Issues { get; init; } = [];
+}

@@ -18,12 +18,18 @@ public sealed class GameCardViewModel(GameProfile profile) : INotifyPropertyChan
     private string? _manualTitle;
     private BitmapImage? _artwork;
     private bool _includesViewerProgress;
-    private GamePlaytimeSnapshot _playtime = new(profile.AppId, TimeSpan.Zero, null, null, [], 0);
+    private GamePlaytimeSnapshot _playtime = new(profile.Identity, TimeSpan.Zero, null, null, [], 0);
 
     public GameProfile Profile => _profile;
     public string AppId => Profile.AppId;
-    public string Title => _manualTitle ?? _metadataTitle ?? Profile.Title ?? $"AppID {Profile.AppId}";
-    public string CoverMark => Profile.AppId.Length >= 3 ? Profile.AppId[^3..] : Profile.AppId;
+    public string Identity => Profile.Identity;
+    public string IdentityLabel => Profile.IsNativePlatformGame
+        ? $"{Profile.Platform?.ToUpperInvariant()} · {Profile.NativeGameId}"
+        : $"APPID {Profile.AppId}";
+    public string Title => _manualTitle ?? _metadataTitle ?? Profile.Title ?? (Profile.IsNativePlatformGame ? Profile.NativeGameId! : $"AppID {Profile.AppId}");
+    public string CoverMark => Profile.IsNativePlatformGame
+        ? (Profile.Platform?.Length >= 3 ? Profile.Platform[..3].ToUpperInvariant() : Profile.Platform?.ToUpperInvariant() ?? "NAT")
+        : Profile.AppId.Length >= 3 ? Profile.AppId[^3..] : Profile.AppId;
     public BitmapImage? Artwork => _artwork;
     public Visibility FallbackVisibility => _artwork is null ? Visibility.Visible : Visibility.Collapsed;
     public int UnlockedCount => Profile.UnlockedCount;
@@ -188,7 +194,7 @@ public sealed class GameCardViewModel(GameProfile profile) : INotifyPropertyChan
 
     public void ApplyPlaytime(GamePlaytimeSnapshot playtime)
     {
-        if (!string.Equals(playtime.AppId, AppId, StringComparison.Ordinal)) return;
+        if (!string.Equals(playtime.AppId, Identity, StringComparison.Ordinal)) return;
         var previous = _playtime;
         var nowUtc = DateTimeOffset.UtcNow;
         var sameExecutablePaths = previous.ExecutablePaths.SequenceEqual(
@@ -210,6 +216,24 @@ public sealed class GameCardViewModel(GameProfile profile) : INotifyPropertyChan
             OnPropertyChanged(nameof(ExecutableAssociationText));
             OnPropertyChanged(nameof(ExecutablePaths));
         }
+    }
+
+    public void ApplyPlatformProfileUpdate(GameProfile profile)
+    {
+        if (!Profile.IsNativePlatformGame || !string.Equals(profile.Identity, Identity, StringComparison.Ordinal)) return;
+        _profile = profile;
+        OnPropertyChanged(nameof(Profile));
+        OnPropertyChanged(nameof(Title));
+        OnPropertyChanged(nameof(IdentityLabel));
+        OnPropertyChanged(nameof(CoverMark));
+        OnPropertyChanged(nameof(UnlockedCount));
+        OnPropertyChanged(nameof(TotalCount));
+        OnPropertyChanged(nameof(Progress));
+        OnPropertyChanged(nameof(HasMeasurableProgress));
+        OnPropertyChanged(nameof(ProgressText));
+        OnPropertyChanged(nameof(AchievementCountText));
+        OnPropertyChanged(nameof(RecentAchievementText));
+        OnPropertyChanged(nameof(SourceCountText));
     }
 
     private static long DisplayMinutes(TimeSpan duration) => Math.Max(0, (long)Math.Floor(duration.TotalMinutes));

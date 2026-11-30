@@ -433,7 +433,12 @@ public sealed class RecompDataAdapter(PlatformSourceOptions? defaults = null)
                     "recomp", gameId, titlesByGame.GetValueOrDefault(gameId) ?? portName,
                     logsByGame.GetValueOrDefault(gameId) ?? marker,
                     schema.Values.OrderBy(a => a.Id, StringComparer.OrdinalIgnoreCase).ToArray(),
-                    "ps4recomp");
+                    "ps4recomp")
+                {
+                    HasCompleteCatalog = true,
+                    DefinitionSourcePath = sourceRoots.FirstOrDefault(),
+                    ProgressSourcePath = logsByGame.GetValueOrDefault(gameId)
+                };
                 if (games.TryGetValue(gameId, out var existing))
                     snapshot = snapshot with { Achievements = UnionAchievements(existing.Achievements, snapshot.Achievements) };
                 games[gameId] = snapshot;

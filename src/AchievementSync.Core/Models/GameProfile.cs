@@ -9,6 +9,26 @@ public sealed record GameProfile(
     bool UnlistedAchievementsAreLocked = false,
     int? DeclaredAchievementTotal = null)
 {
+    /// <summary>The native source platform, when this is not a Steam AppID profile.</summary>
+    public string? Platform { get; init; }
+
+    /// <summary>The original platform-native game identifier.</summary>
+    public string? NativeGameId { get; init; }
+
+    /// <summary>The configured achievement source folder, kept separate from Steam metadata identity.</summary>
+    public string? ConfiguredSourcePath { get; init; }
+
+    /// <summary>The configured game installation folder, when it differs from the achievement source.</summary>
+    public string? InstallPath { get; init; }
+
+    public bool IsNativePlatformGame => !string.IsNullOrWhiteSpace(Platform)
+        && !string.IsNullOrWhiteSpace(NativeGameId);
+
+    /// <summary>Stable library/tracking key. Steam profiles retain their numeric AppID key.</summary>
+    public string Identity => IsNativePlatformGame
+        ? PlatformGameIdentity.CreateKey(Platform!, NativeGameId!)
+        : AppId;
+
     public int UnlockedCount => Achievements.Count(item => item.IsUnlocked == true);
 
     public int KnownStateCount => Achievements.Count(item => item.IsUnlocked.HasValue);

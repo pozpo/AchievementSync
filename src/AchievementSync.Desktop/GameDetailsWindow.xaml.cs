@@ -77,7 +77,7 @@ public partial class GameDetailsWindow : Window
     private async Task CacheAchievementIconsAsync()
     {
         var profile = _game.Profile;
-        if (profile.Achievements.Count == 0) return;
+        if (profile.IsNativePlatformGame || !AppIdValidator.IsValid(profile.AppId) || profile.Achievements.Count == 0) return;
         try
         {
             var missingCachedArtwork = HasMissingCachedArtwork(profile);
@@ -198,11 +198,15 @@ public partial class GameDetailsWindow : Window
         var profile = _game.Profile;
         var viewerProgressIncluded = profile.SourceFiles.Any(source => source.StartsWith("viewer://", StringComparison.OrdinalIgnoreCase));
         var localSourceCount = profile.SourceFiles.Count(source => !source.StartsWith("viewer://", StringComparison.OrdinalIgnoreCase));
-        AppIdText.Text = viewerProgressIncluded
-            ? $"Steam AppID {profile.AppId}  ·  {localSourceCount} local profile file(s) + public viewer data"
-            : $"Steam AppID {profile.AppId}  ·  {localSourceCount} local profile file(s)";
+        AppIdText.Text = profile.IsNativePlatformGame
+            ? $"{profile.Platform} game ID {profile.NativeGameId}  ·  {localSourceCount} local source(s)"
+            : viewerProgressIncluded
+                ? $"Steam AppID {profile.AppId}  ·  {localSourceCount} local profile file(s) + public viewer data"
+                : $"Steam AppID {profile.AppId}  ·  {localSourceCount} local profile file(s)";
         var unlocked = profile.Achievements.Count(item => item.IsUnlocked == true);
-        var locked = Math.Max(0, (profile.TotalCount ?? profile.Achievements.Count) - unlocked);
+        var locked = profile.UnlistedAchievementsAreLocked && profile.TotalCount is { } total
+            ? Math.Max(0, total - unlocked)
+            : profile.Achievements.Count(item => item.IsUnlocked == false);
         UnlockedText.Text = unlocked.ToString("N0");
         LockedText.Text = locked.ToString("N0");
         CompletionText.Text = profile.CompletionPercent is { } percentage ? $"{percentage:0.#}%" : "—";
@@ -211,6 +215,8 @@ public partial class GameDetailsWindow : Window
             : profile.TotalCount is { } declaredTotal
                 ? $"{declaredTotal:N0} achievements listed online · {profile.Achievements.Count:N0} definitions available locally"
                 : $"{unlocked:N0} unlocked · {profile.KnownStateCount:N0} saved states · full achievement catalog unavailable";
+        var unknownCount = profile.Achievements.Count(item => !item.IsUnlocked.HasValue);
+        if (unknownCount > 0) CatalogNote.Text += $" · {unknownCount:N0} unlock state(s) unknown";
         if (viewerProgressIncluded)
             CatalogNote.Text += " · includes saved progress from the configured public Achievement Viewer";
 

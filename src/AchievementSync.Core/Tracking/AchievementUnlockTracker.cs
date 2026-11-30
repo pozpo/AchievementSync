@@ -49,11 +49,12 @@ public sealed class AchievementUnlockTracker
             foreach (var (profile, gameTitle) in profiles)
             {
                 ArgumentNullException.ThrowIfNull(profile);
-                if (!IsAppId(profile.AppId)) continue;
+                var identity = profile.Identity;
+                if (!PlatformGameIdentity.IsTrackableIdentity(identity)) continue;
 
-                var hadBaseline = _baselinedAppIds.Contains(profile.AppId);
-                if (!_states.TryGetValue(profile.AppId, out var prior))
-                    _states[profile.AppId] = prior = new Dictionary<string, bool?>(StringComparer.OrdinalIgnoreCase);
+                var hadBaseline = _baselinedAppIds.Contains(identity);
+                if (!_states.TryGetValue(identity, out var prior))
+                    _states[identity] = prior = new Dictionary<string, bool?>(StringComparer.OrdinalIgnoreCase);
 
                 foreach (var achievement in profile.Achievements)
                 {
@@ -61,9 +62,12 @@ public sealed class AchievementUnlockTracker
                     var hadPrior = prior.TryGetValue(achievement.ApiName, out var oldState);
                     if (hadBaseline && hadPrior && oldState == false && achievement.IsUnlocked == true)
                     {
+                        var displayTitle = string.IsNullOrWhiteSpace(gameTitle)
+                            ? profile.Title ?? (profile.IsNativePlatformGame ? profile.NativeGameId : $"AppID {profile.AppId}") ?? identity
+                            : gameTitle;
                         notifications.Add(new AchievementUnlockNotification(
-                            profile.AppId,
-                            string.IsNullOrWhiteSpace(gameTitle) ? profile.Title ?? $"AppID {profile.AppId}" : gameTitle,
+                            identity,
+                            displayTitle,
                             achievement.ApiName,
                             achievement.DisplayName ?? achievement.ApiName,
                             achievement.IconUri,
@@ -77,7 +81,7 @@ public sealed class AchievementUnlockTracker
                     prior[achievement.ApiName] = achievement.IsUnlocked;
                 }
 
-                if (_baselinedAppIds.Add(profile.AppId)) changed = true;
+                if (_baselinedAppIds.Add(identity)) changed = true;
             }
 
             if (changed) Save();
@@ -98,10 +102,10 @@ public sealed class AchievementUnlockTracker
 
             foreach (var (appId, entries) in state.States)
             {
-                if (!IsAppId(appId) || entries is null) continue;
+                if (!PlatformGameIdentity.IsTrackableIdentity(appId) || entries is null) continue;
                 _states[appId] = new Dictionary<string, bool?>(entries, StringComparer.OrdinalIgnoreCase);
             }
-            foreach (var appId in state.BaselinedAppIds.Where(IsAppId)) _baselinedAppIds.Add(appId);
+            foreach (var appId in state.BaselinedAppIds.Where(PlatformGameIdentity.IsTrackableIdentity)) _baselinedAppIds.Add(appId);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException)
         {
@@ -129,8 +133,6 @@ public sealed class AchievementUnlockTracker
             catch (IOException) { }
         }
     }
-
-    private static bool IsAppId(string appId) => appId.Length is >= 1 and <= 10 && appId.All(char.IsAsciiDigit);
 
     private sealed record TrackerState(int Version, Dictionary<string, Dictionary<string, bool?>> States, string[] BaselinedAppIds);
 }

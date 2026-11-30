@@ -132,6 +132,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     private bool _isPlatformScanRunning;
     private string _platformScanStatus = "Platform scan not started.";
     private IReadOnlyList<PlatformRunStatus> _platformStatuses = [];
+    private IReadOnlyList<PlatformGameSnapshot> _platformSnapshots = [];
     private string _platformCredentialStatus = "No platform API credentials saved.";
     private static readonly (string Key, string Label, string Description)[] PlatformRootDefinitions =
     [
@@ -172,6 +173,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     {
         _enableDiagnostics = enableDiagnostics;
         _settings = settings ?? _settingsStore.Load();
+        _settings.ConfiguredGameSources ??= [];
         if (_settings.AutoBackupSavesAfterPlaytime)
             _backupStatus = "Automatic save backup is enabled. Saves are uploaded only when a tracked play session ends.";
         MigrateLegacyPlatformCredentials();
@@ -225,6 +227,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             PlatformRootDefinitions.Select(definition => new PlatformSourceRootViewModel(
                 definition.Key, definition.Label, definition.Description,
                 GetPlatformRoot(_platformSourceOptions, definition.Key), UpdatePlatformSourceRoot)));
+        ConfiguredGamePlatformNames = _platformScanService.Adapters.Select(adapter => adapter.Platform)
+            .Where(platform => !string.Equals(platform, "steam", StringComparison.OrdinalIgnoreCase))
+            .Order(StringComparer.OrdinalIgnoreCase).ToArray();
+        ConfiguredGameSources = new ObservableCollection<ConfiguredPlatformGameSourceViewModel>(
+            _settings.ConfiguredGameSources.Select(source => new ConfiguredPlatformGameSourceViewModel(
+                source, ConfiguredGamePlatformNames, OnConfiguredGameSourceChanged)));
         UpdatePlatformCredentialStatus();
 
         _viewerGameInfoClient = new ViewerGameInfoClient(_viewerCatalogHttp, cacheDirectory: Path.Combine(MetadataRoot, "ViewerCatalog"));
@@ -237,6 +245,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         GamesView = CollectionViewSource.GetDefaultView(Games);
         GamesView.Filter = FilterGame;
         NavigationCommand = new RelayCommand(parameter => CurrentPage = parameter?.ToString() ?? "Games");
+        AddConfiguredGameSourceCommand = new RelayCommand(_ => AddConfiguredGameSource());
+        RemoveConfiguredGameSourceCommand = new RelayCommand(parameter => RemoveConfiguredGameSource(parameter as ConfiguredPlatformGameSourceViewModel));
         RemoveLocationCommand = new RelayCommand(parameter => RemoveLocation(parameter as LocationOptionViewModel));
         SignInToGitHubCommand = new AsyncCommand(SignInToGitHubAsync, () => CanStartGitHubSignIn);
         DisconnectGitHubCommand = new RelayCommand(_ => DisconnectGitHub());
@@ -429,6 +439,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     public IReadOnlyList<(string Key, string Path)> WatchablePlatformRoots => PlatformSourceEntries
         .Where(item => !string.IsNullOrWhiteSpace(item.Path))
         .Select(item => (item.Key, Path: Environment.ExpandEnvironmentVariables(item.Path)))
+        .Concat(ConfiguredGameSources.Where(item => !string.IsNullOrWhiteSpace(item.SourcePath))
+            .Select(item => ($"game:{item.Id}:{item.Platform}", Environment.ExpandEnvironmentVariables(item.SourcePath))))
         .ToArray();
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -691,6 +703,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     }
 
     public ObservableCollection<PlatformSourceRootViewModel> PlatformSourceEntries { get; }
+    public ObservableCollection<ConfiguredPlatformGameSourceViewModel> ConfiguredGameSources { get; }
+    public IReadOnlyList<string> ConfiguredGamePlatformNames { get; }
+    public ICommand AddConfiguredGameSourceCommand { get; }
+    public ICommand RemoveConfiguredGameSourceCommand { get; }
     public string PlatformCredentialStatus { get => _platformCredentialStatus; private set => Set(ref _platformCredentialStatus, value); }
     public string RetroAchievementsUser
     {
@@ -979,7 +995,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     }
 
     public IReadOnlyList<GameExecutableAssociation> GetGameExecutables(GameCardViewModel game) =>
-        Games.Contains(game) ? _gameplayTracker.GetAssociations(game.AppId) : [];
+        Games.Contains(game) ? _gameplayTracker.GetAssociations(game.Identity) : [];
 
     public bool AddGameExecutable(GameCardViewModel game, string executablePath, out string? error)
     {
@@ -992,7 +1008,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
         try
         {
-            if (!_gameplayTracker.AddExecutable(game.AppId, executablePath))
+            if (!_gameplayTracker.AddExecutable(game.Identity, executablePath))
             {
                 error = "That executable is already linked, is invalid, or is linked to another library game.";
                 return false;
@@ -1034,7 +1050,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 IReadOnlyList<AchievementRecord>? viewerAchievements = null;
                 await dispatcher.InvokeAsync(() =>
                 {
-                    var game = Games.FirstOrDefault(item => string.Equals(item.AppId, appId, StringComparison.Ordinal));
+                    var game = Games.FirstOrDefault(item => string.Equals(item.Identity, appId, StringComparison.Ordinal));
                     var title = game?.Title ?? localProfile.Title ?? $"AppID {appId}";
                     var notificationProfile = EnrichProfileWithCatalog(localProfile, game);
                     foreach (var notification in _unlockTracker.Observe(notificationProfile, title))
@@ -1129,30 +1145,33 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 Directory.Exists(item.Path))).ToArray();
             var result = await _scanner.ScanAsync(scanLocations);
 
-            // Steam appcache is the local source for many achievements.json files. Rebuild this
-            // cache at startup so deleting AppData does not permanently remove those games from
-            // the library. Generated metadata is excluded from the recursive scanner to prevent
-            // duplicate source detection, so it is loaded explicitly below.
-            PlatformScanReport steamStartupReport;
+            // Refresh the registered local readers, including configured game folders, and load
+            // the cache explicitly because generated metadata is excluded from recursive scans.
+            await RefreshPlatformCredentialsAsync();
+            PlatformScanReport startupPlatformReport;
             await _platformScanGate.WaitAsync();
             try
             {
-                steamStartupReport = await _platformScanService.ScanAsync(BuildPlatformSourceOptions(), ["steam"]);
+                startupPlatformReport = await _platformScanService.ScanAsync(BuildPlatformSourceOptions());
             }
             finally
             {
                 _platformScanGate.Release();
             }
-            if (steamStartupReport.Platforms.Count > 0)
+            if (startupPlatformReport.Platforms.Count > 0)
             {
-                var updatedStatuses = steamStartupReport.Platforms.ToDictionary(item => item.Platform, StringComparer.OrdinalIgnoreCase);
+                var updatedStatuses = startupPlatformReport.Platforms.ToDictionary(item => item.Platform, StringComparer.OrdinalIgnoreCase);
                 PlatformStatuses = PlatformStatuses.Select(item =>
                     updatedStatuses.TryGetValue(item.Platform, out var updated) ? updated : item).ToArray();
             }
-            if (steamStartupReport.GamesConverted > 0)
-                AppLog.Info($"Steam appcache startup import wrote {steamStartupReport.FilesWritten} metadata file(s) for {steamStartupReport.GamesConverted} game(s).");
-            if (steamStartupReport.Snapshots.Count > 0)
-                await MergePlatformSnapshotsToCanonicalMetadataAsync(steamStartupReport.Snapshots);
+            if (startupPlatformReport.GamesConverted > 0)
+                AppLog.Info($"Platform startup import wrote {startupPlatformReport.FilesWritten} metadata file(s) for {startupPlatformReport.GamesConverted} game(s).");
+            if (startupPlatformReport.Snapshots.Count > 0)
+            {
+                PersistDiscoveredConfiguredGameIds(startupPlatformReport.Snapshots);
+                await MergePlatformSnapshotsToCanonicalMetadataAsync(startupPlatformReport.Snapshots);
+            }
+            _platformSnapshots = await _platformScanService.LoadCachedSnapshotsAsync();
 
             var cacheUpdate = await Task.Run(() => _localMetadataCache.UpdateAsync(result.SourceFiles, _platformAdapters));
             if (cacheUpdate.UpdatedFiles > 0 || cacheUpdate.FailedFiles > 0)
@@ -1164,8 +1183,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             if (catalogUpdate.GamesUpdated > 0 || catalogUpdate.Failed > 0)
                 AppLog.Info($"Local achievement catalog cache update finished. Games={catalogUpdate.GamesUpdated}; images={catalogUpdate.ImagesStored}; failed={catalogUpdate.Failed}.");
 
-            var libraryGames = await Task.Run(() => _metadataGameLibrary.MergeProfiles(result.Games).Select(game =>
+            var libraryGames = await Task.Run(() => _metadataGameLibrary.MergeProfiles(result.Games, _platformSnapshots).Select(game =>
             {
+                if (game.IsNativePlatformGame || !AppIdValidator.IsValid(game.AppId)) return game;
                 var catalog = _localCatalogCache.LoadCatalog(game.AppId);
                 return catalog is null ? game : ProfileMerger.EnrichWithCatalog(game, catalog);
             }).ToArray());
@@ -1178,15 +1198,19 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             foreach (var game in libraryGames)
             {
                 var card = new GameCardViewModel(game);
-                if (_settings.ManualGameNames.TryGetValue(game.AppId, out var manualName))
+                if (_settings.ManualGameNames.TryGetValue(game.Identity, out var manualName))
                 {
                     card.ApplyManualTitle(manualName);
                 }
                 Games.Add(card);
-                gamesToLoadMetadata.Add(card);
-                if (!game.CompletionPercent.HasValue || NeedsCatalogMetadata(game)) gamesToLoadViewerData.Add(card);
+                if (!game.IsNativePlatformGame && AppIdValidator.IsValid(game.AppId))
+                {
+                    gamesToLoadMetadata.Add(card);
+                    if (!game.CompletionPercent.HasValue || NeedsCatalogMetadata(game)) gamesToLoadViewerData.Add(card);
+                }
             }
-            _ = CacheScreenshotsForGamesAsync(Games.Select(game => game.AppId)
+            _ = CacheScreenshotsForGamesAsync(Games.Where(game => !game.Profile.IsNativePlatformGame)
+                .Select(game => game.AppId).Where(AppIdValidator.IsValid)
                 .Distinct(StringComparer.Ordinal).ToArray());
             // Load public metadata/viewer data per game, but only refresh the UI once
             // after each batch settles instead of per-game.
@@ -1196,7 +1220,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 await Task.WhenAll(gamesToLoadViewerData.Select(card => LoadViewerDataAsync(card)));
                 var viewerExports = await Application.Current!.Dispatcher.InvokeAsync(() =>
                     gamesToLoadMetadata
-                        .Where(card => card.Profile.Achievements.Count > 0)
+                        .Where(card => !card.Profile.IsNativePlatformGame && card.Profile.Achievements.Count > 0)
                         .Select(card => (card.AppId, card.Profile.Achievements))
                         .ToArray());
                 foreach (var export in viewerExports)
@@ -1227,10 +1251,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             var removedHelperAssociations = 0;
             foreach (var game in libraryGames)
             {
-                foreach (var association in _gameplayTracker.GetAssociations(game.AppId))
+                foreach (var association in _gameplayTracker.GetAssociations(game.Identity))
                 {
                     if (!SteamInstalledExecutableDiscovery.IsExcludedExecutablePath(association.ExecutablePath)) continue;
-                    if (_gameplayTracker.RemoveExecutable(game.AppId, association.ExecutablePath))
+                    if (_gameplayTracker.RemoveExecutable(game.Identity, association.ExecutablePath))
                         removedHelperAssociations++;
                 }
             }
@@ -1238,7 +1262,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 AppLog.Warning($"Removed {removedHelperAssociations} helper executable association(s) that could not represent a game process.");
 
             var steamAppIdsNeedingAssociations = libraryGames
-                .Where(game => _gameplayTracker.GetAssociations(game.AppId).Count == 0)
+                .Where(game => !game.IsNativePlatformGame && AppIdValidator.IsValid(game.AppId)
+                    && _gameplayTracker.GetAssociations(game.Identity).Count == 0)
                 .Select(game => game.AppId)
                 .Distinct(StringComparer.Ordinal)
                 .ToArray();
@@ -1248,16 +1273,16 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             var autoLinkedExecutables = 0;
             foreach (var game in libraryGames)
             {
-                if (!discoveredExecutables.TryGetValue(game.AppId, out var executables)) continue;
+                if (game.IsNativePlatformGame || !discoveredExecutables.TryGetValue(game.AppId, out var executables)) continue;
                 foreach (var executable in executables)
                 {
-                    if (_gameplayTracker.AddExecutable(game.AppId, executable)) autoLinkedExecutables++;
+                    if (_gameplayTracker.AddExecutable(game.Identity, executable)) autoLinkedExecutables++;
                 }
             }
             if (autoLinkedExecutables > 0)
                 AppLog.Info($"Steam install discovery linked {autoLinkedExecutables} game executable(s) for playtime tracking.");
 
-            _gameplayTracker.SetLibraryGames(libraryGames.Select(game => game.AppId), DateTimeOffset.UtcNow);
+            _gameplayTracker.SetLibraryGames(libraryGames.Select(game => game.Identity), DateTimeOffset.UtcNow);
             RefreshPlaytimeSnapshots(DateTimeOffset.UtcNow);
             ProcessTrackingConfigurationChanged?.Invoke(this, EventArgs.Empty);
             IsLibraryEmpty = libraryGames.Length == 0;
@@ -1681,7 +1706,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     public void RequestAutoSyncAfterUnlock(string appId)
     {
         if (!_settings.AutoSyncAfterUnlock) return;
-        if (string.IsNullOrWhiteSpace(appId) || !AppIdValidator.IsValid(appId)) return;
+        if (!PlatformGameIdentity.IsTrackableIdentity(appId)) return;
         lock (_autoSyncGate)
         {
             if (!_autoSyncPending.Add(appId)) return; // already queued; coalesce duplicates
@@ -1730,31 +1755,32 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             {
                 var exportTask = Application.Current?.Dispatcher.InvokeAsync(() =>
                 {
-                    var game = Games.FirstOrDefault(item => string.Equals(item.AppId, appId, StringComparison.Ordinal));
+                    var game = Games.FirstOrDefault(item => string.Equals(item.Identity, appId, StringComparison.Ordinal));
                     return game is null ? null : game.Profile;
                 });
                 var profile = exportTask is null ? null : await exportTask;
-                if (profile is null) { AutoSyncStatus = $"Auto-sync skipped AppID {appId}: it is no longer in the library."; return; }
-                // Same multi-platform exporter as the manual preview and bulk sync, restricted to this AppID:
+                if (profile is null) { AutoSyncStatus = $"Auto-sync skipped game {appId}: it is no longer in the library."; return; }
+                // Same multi-platform exporter as the manual preview and bulk sync, restricted to this stable game identity:
                 // registered platform adapters, <Platform>.platform markers, blacklist markers and
                 // union/never-downgrade merging all apply.
                 var exportPlan = await BuildGitHubAchievementExportsAsync(onlyAppId: appId);
-                var planned = exportPlan.Files.Where(file => string.Equals(file.AppId, appId, StringComparison.Ordinal)).ToList();
+                var planned = exportPlan.Files.Where(file => string.Equals(file.AppId, appId, StringComparison.Ordinal)
+                    || (AppIdValidator.IsValid(profile.AppId) && string.Equals(file.AppId, profile.AppId, StringComparison.Ordinal))).ToList();
                 var failures = exportPlan.Failures;
                 if (planned.Count == 0) { AutoSyncStatus = failures.Count == 0
-                    ? $"Auto-sync skipped AppID {appId}: no unlocked achievements to push."
-                    : $"Auto-sync skipped AppID {appId}: {string.Join("; ", failures.Take(3))}"; return; }
+                    ? $"Auto-sync skipped {profile.Title ?? appId}: no achievement changes to push."
+                    : $"Auto-sync skipped {profile.Title ?? appId}: {string.Join("; ", failures.Take(3))}"; return; }
                 if (!string.Equals(GitHubOwner, _settings.GitHubLogin, StringComparison.OrdinalIgnoreCase))
                     throw new GitHubApiException("Choose a repository owned by the connected GitHub account.");
 
                 var target = new GitHubSyncTarget(GitHubOwner, GitHubRepository, GitHubBranch);
                 var preview = await _githubSyncClient.BuildPreviewAsync(token, target, planned);
-                if (preview.Changes.Count == 0) { AutoSyncStatus = $"Auto-sync: AppID {appId} is already up to date."; return; }
+                if (preview.Changes.Count == 0) { AutoSyncStatus = $"Auto-sync: {profile.Title ?? appId} is already up to date."; return; }
                 var result = await _githubSyncClient.PushAsync(token, preview);
-                AutoSyncStatus = $"Auto-sync: pushed AppID {appId} ({result.NewUnlocks:N0} new unlock(s)).";
+                AutoSyncStatus = $"Auto-sync: pushed {profile.Title ?? appId} ({result.NewUnlocks:N0} new unlock(s)).";
                 AppLog.Info($"Unlock-triggered achievement push succeeded; appId={appId}; files={result.UpdatedFiles}; newUnlocks={result.NewUnlocks}.");
                 AppLog.Info(AutoSyncStatus);
-                InvalidateGitHubPreview($"AppID {appId} was just auto-synced, so the repository changed. Build a new preview before reviewing files.");
+                InvalidateGitHubPreview($"{profile.Title ?? appId} was just auto-synced, so the repository changed. Build a new preview before reviewing files.");
                 return;
             }
             catch (Exception exception)
@@ -1763,8 +1789,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 if (!retryable || attempt == maxAttempts)
                 {
                     AutoSyncStatus = exception is GitHubApiException or GitHubAuthorizationException
-                        ? $"Auto-sync failed for AppID {appId}: {exception.Message}"
-                        : $"Auto-sync failed for AppID {appId}. Check the local log.";
+                        ? $"Auto-sync failed for {appId}: {exception.Message}"
+                        : $"Auto-sync failed for {appId}. Check the local log.";
                     AppLog.Failure($"Unlock-triggered achievement push for AppID {appId}", exception);
                     return;
                 }
@@ -1877,12 +1903,15 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         while (IsScanning)
             await Task.Delay(TimeSpan.FromMilliseconds(200), cancellationToken);
 
-        var onlyAppIds = onlyAppId is null
-            ? null
-            : new HashSet<string>(StringComparer.Ordinal) { onlyAppId };
         var libraryProfiles = await SnapshotLibraryProfilesAsync();
-        foreach (var profile in libraryProfiles.Where(profile => profile.UnlockedCount > 0
-                     && (onlyAppId is null || string.Equals(profile.AppId, onlyAppId, StringComparison.Ordinal))))
+        var selectedProfile = onlyAppId is null
+            ? null
+            : libraryProfiles.FirstOrDefault(profile => string.Equals(profile.Identity, onlyAppId, StringComparison.Ordinal));
+        var onlyAppIds = onlyAppId is null ? null : new HashSet<string>(StringComparer.Ordinal) { onlyAppId };
+        if (selectedProfile is { IsNativePlatformGame: true } && AppIdValidator.IsValid(selectedProfile.AppId))
+            onlyAppIds!.Add(selectedProfile.AppId);
+        foreach (var profile in libraryProfiles.Where(profile => !profile.IsNativePlatformGame && profile.UnlockedCount > 0
+                     && (onlyAppIds is null || onlyAppIds.Contains(profile.AppId))))
         {
             cancellationToken.ThrowIfCancellationRequested();
             WriteMetadataAchievementFile(profile.AppId, profile);
@@ -1898,39 +1927,21 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         var snapshots = new List<PlatformGameSnapshot>();
         var options = BuildPlatformSourceOptions();
 
-        foreach (var adapter in _platformScanService.Adapters)
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            try
-            {
-                if (!adapter.IsConfiguredFor(options)) continue;
-                var result = await Task.Run(
-                    () => adapter.CollectAsync(options, cancellationToken), cancellationToken).ConfigureAwait(false);
-                snapshots.AddRange(result.Games);
-                if (result.Messages.Count > 0)
-                    failures.Add($"{adapter.DisplayName}: {result.Messages.Count:N0} source item(s) skipped.");
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception exception)
-            {
-                failures.Add($"{adapter.DisplayName}: scan skipped ({exception.GetType().Name}).");
-            }
+            var platformReport = await _platformScanService.ScanAsync(options, cancellationToken: cancellationToken).ConfigureAwait(false);
+            snapshots.AddRange(platformReport.Snapshots);
+            if (platformReport.Messages.Count > 0)
+                failures.AddRange(platformReport.Messages.Take(12));
+            snapshots.AddRange(await _platformScanService.LoadCachedSnapshotsAsync(cancellationToken).ConfigureAwait(false));
         }
-
-        if (onlyAppIds is null)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            try
-            {
-                snapshots.AddRange(await _platformScanService.LoadCachedSnapshotsAsync(cancellationToken)
-                    .ConfigureAwait(false));
-            }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Security.SecurityException)
-            {
-                failures.Add($"Local platform cache: scan skipped ({exception.GetType().Name}).");
-            }
+            throw;
+        }
+        catch (Exception exception)
+        {
+            failures.Add($"Platform source scan: skipped ({exception.GetType().Name}).");
         }
 
         var resolver = new SteamAppIdResolver(
@@ -1956,13 +1967,147 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             .Where(file => MetadataAchievementExportPlanner.ContainsUnlockedAchievement(file.Json))
             .Select(file => file.AppId)
             .ToHashSet(StringComparer.Ordinal);
+        var nativeSnapshots = snapshots.Where(snapshot => !snapshot.Platform.Equals("steam", StringComparison.OrdinalIgnoreCase)
+                && (onlyAppId is null || string.Equals(
+                    PlatformGameIdentity.CreateKey(snapshot.Platform, snapshot.GameId), onlyAppId, StringComparison.Ordinal)))
+            .GroupBy(snapshot => PlatformGameIdentity.CreateKey(snapshot.Platform, snapshot.GameId), StringComparer.Ordinal)
+            .Select(group => group.Last()).ToArray();
+        var nativeFiles = nativeSnapshots.SelectMany(BuildNativePlatformExportFiles).ToArray();
         var finalFiles = metadata.Select(file => new AchievementExportFile(
                 file.RelativePath, file.AppId, file.KnownStates, file.Json))
             .Concat(plan.Files.Where(file => !file.RelativePath.EndsWith("/achievements.json", StringComparison.OrdinalIgnoreCase)
                 && unlockedAppIds.Contains(file.AppId)))
+            .Concat(nativeFiles)
             .OrderBy(file => file.RelativePath, StringComparer.Ordinal)
             .ToArray();
         return (finalFiles, failures, plan.Resolutions);
+    }
+
+    private static IReadOnlyList<AchievementExportFile> BuildNativePlatformExportFiles(PlatformGameSnapshot snapshot)
+    {
+        if (string.IsNullOrWhiteSpace(snapshot.Platform) || string.IsNullOrWhiteSpace(snapshot.GameId)
+            || snapshot.Achievements.Count == 0) return [];
+
+        var platform = PlatformGameIdentity.NormalizePlatform(snapshot.Platform);
+        var identity = PlatformGameIdentity.CreateKey(platform, snapshot.GameId);
+        var gameSegment = PlatformGameIdentity.CreateRepositorySegment(platform, snapshot.GameId);
+        var folder = $"AppID/_platforms/{platform}/{gameSegment}";
+        var files = new List<AchievementExportFile>();
+        var artworkFiles = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+
+        string? CopyArtwork(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return null;
+            string localPath = path;
+            if (Uri.TryCreate(path, UriKind.Absolute, out var uri))
+            {
+                if (!uri.IsFile) return uri.Scheme is "http" or "https" ? uri.AbsoluteUri : null;
+                localPath = uri.LocalPath;
+            }
+            if (!Path.IsPathRooted(localPath) || !File.Exists(localPath)) return null;
+            try
+            {
+                var info = new FileInfo(localPath);
+                if (info.Length is <= 0 or > 16L * 1024 * 1024 || artworkFiles.Count >= 512) return null;
+                var bytes = File.ReadAllBytes(localPath);
+                var extension = GetArtworkExtension(bytes);
+                if (extension is null) return null;
+                var name = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes))[..24].ToLowerInvariant() + extension;
+                artworkFiles.TryAdd(name, bytes);
+                return $"artwork/{name}";
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+            {
+                return null;
+            }
+        }
+
+        var definitions = snapshot.Achievements
+            .Where(item => !string.IsNullOrWhiteSpace(item.Id))
+            .OrderBy(item => item.Id, StringComparer.OrdinalIgnoreCase)
+            .Select(item => new
+            {
+                id = item.Id,
+                name = item.Name,
+                description = item.Description,
+                iconPath = CopyArtwork(item.IconPath),
+                iconGrayPath = CopyArtwork(item.IconGrayPath),
+                trophyType = item.TrophyType,
+                rarityPercent = item.RarityPercent,
+                hidden = item.Hidden
+            }).ToArray();
+        if (definitions.Length == 0) return [];
+
+        var progress = new SortedDictionary<string, object>(StringComparer.Ordinal);
+        foreach (var achievement in snapshot.Achievements.Where(item => item.EarnedKnown && !string.IsNullOrWhiteSpace(item.Id)))
+        {
+            progress[achievement.Id] = new
+            {
+                earned = achievement.Earned,
+                earned_time = achievement.Earned && achievement.EarnedTimeUnix > 0 ? achievement.EarnedTimeUnix : 0
+            };
+        }
+
+        var gameInfo = new
+        {
+            schemaVersion = 1,
+            platform,
+            nativeGameId = snapshot.GameId,
+            title = snapshot.Title,
+            installPath = Portable(snapshot.InstallPath),
+            savePath = Portable(snapshot.SavePath),
+            resolvedSteamAppId = AppIdValidator.IsValid(snapshot.ResolvedSteamAppId) ? snapshot.ResolvedSteamAppId : null,
+            sourcePath = Portable(snapshot.SourcePath),
+            definitionSourcePath = Portable(snapshot.DefinitionSourcePath ?? snapshot.SourcePath),
+            progressSourcePath = Portable(snapshot.ProgressSourcePath ?? snapshot.SourcePath),
+            configuredSourceId = snapshot.ConfiguredSourceId,
+            hasCompleteCatalog = snapshot.HasCompleteCatalog,
+            achievementCount = definitions.Length
+        };
+        var restoration = new
+        {
+            schemaVersion = 1,
+            identity,
+            platform,
+            nativeGameId = snapshot.GameId,
+            title = snapshot.Title,
+            installPath = Portable(snapshot.InstallPath),
+            savePath = Portable(snapshot.SavePath),
+            sourcePath = Portable(snapshot.SourcePath),
+            definitionSourcePath = Portable(snapshot.DefinitionSourcePath ?? snapshot.SourcePath),
+            progressSourcePath = Portable(snapshot.ProgressSourcePath ?? snapshot.SourcePath),
+            configuredSourceId = snapshot.ConfiguredSourceId,
+            resolvedSteamAppId = AppIdValidator.IsValid(snapshot.ResolvedSteamAppId) ? snapshot.ResolvedSteamAppId : null,
+            hasCompleteCatalog = snapshot.HasCompleteCatalog,
+            definitionsPath = $"{folder}/achievement-definitions.json",
+            progressPath = $"{folder}/achievements.json"
+        };
+        var jsonOptions = new JsonSerializerOptions { WriteIndented = true };
+        files.Add(new AchievementExportFile($"{folder}/game-info.json", identity, definitions.Length,
+            JsonSerializer.Serialize(gameInfo, jsonOptions)));
+        files.Add(new AchievementExportFile($"{folder}/achievement-definitions.json", identity, definitions.Length,
+            JsonSerializer.Serialize(definitions, jsonOptions)));
+        files.Add(new AchievementExportFile($"{folder}/achievements.json", identity, progress.Count,
+            JsonSerializer.Serialize(progress, jsonOptions)));
+        files.Add(new AchievementExportFile($"{folder}/platform-restoration.json", identity, definitions.Length,
+            JsonSerializer.Serialize(restoration, jsonOptions)));
+        foreach (var (name, bytes) in artworkFiles.OrderBy(pair => pair.Key, StringComparer.Ordinal))
+            files.Add(new AchievementExportFile($"{folder}/artwork/{name}", identity, 0, string.Empty, bytes));
+        return files;
+
+        static string? Portable(string? path) => string.IsNullOrWhiteSpace(path)
+            ? null
+            : PathSanitizer.Sanitize(path);
+
+        static string? GetArtworkExtension(byte[] bytes)
+        {
+            if (bytes.Length >= 8 && bytes.AsSpan(0, 8).SequenceEqual(new byte[] { 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a })) return ".png";
+            if (bytes.Length >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff) return ".jpg";
+            if (bytes.AsSpan().StartsWith("GIF8"u8)) return ".gif";
+            if (bytes.Length >= 12 && bytes.AsSpan(0, 4).SequenceEqual("RIFF"u8)
+                && bytes.AsSpan(8, 4).SequenceEqual("WEBP"u8)) return ".webp";
+            return null;
+        }
     }
 
     private async Task MergePlatformSnapshotsToCanonicalMetadataAsync(
@@ -2081,13 +2226,14 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         OnPropertyChanged(nameof(HasBulkSyncReport));
     }
 
-    public async Task AutoBackupSavesAfterGameSessionAsync(string appId)
+    public async Task AutoBackupSavesAfterGameSessionAsync(string gameIdentity)
     {
-        if (!AutoBackupSavesAfterPlaytime || !AppIdValidator.IsValid(appId)) return;
+        if (!AutoBackupSavesAfterPlaytime || !PlatformGameIdentity.IsTrackableIdentity(gameIdentity)) return;
 
         try
         {
-            BackupStatus = $"Waiting for {Games.FirstOrDefault(game => game.AppId == appId)?.Title ?? $"AppID {appId}"} save files to settle…";
+            var trackedGame = Games.FirstOrDefault(game => game.Identity == gameIdentity);
+            BackupStatus = $"Waiting for {trackedGame?.Title ?? gameIdentity} save files to settle…";
             await Task.Delay(TimeSpan.FromSeconds(2));
             await _saveBackupGate.WaitAsync();
             try
@@ -2101,15 +2247,15 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 while (_isRestoreRunning || _isSyncAllRunning || _isPushRunning || _isPushPreviewRunning)
                     await Task.Delay(TimeSpan.FromMilliseconds(500));
 
-                var game = Games.FirstOrDefault(item => string.Equals(item.AppId, appId, StringComparison.Ordinal));
+                var game = Games.FirstOrDefault(item => string.Equals(item.Identity, gameIdentity, StringComparison.Ordinal));
                 if (game is null) return;
-                var stableSaves = await DiscoverStableSaveFilesAsync(appId);
+                var stableSaves = await DiscoverStableSaveFilesAsync(gameIdentity);
                 if (stableSaves.Count == 0)
                 {
                     BackupStatus = $"No save files were found for {game.Title} after the session.";
                     return;
                 }
-                await BackupSavesCoreAsync(appId, requireConfirmation: false, discoveredSaves: stableSaves);
+                await BackupSavesCoreAsync(gameIdentity, requireConfirmation: false, discoveredSaves: stableSaves);
             }
             finally
             {
@@ -2119,7 +2265,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         catch (Exception exception)
         {
             BackupStatus = "Automatic save backup failed. Check the local log.";
-            AppLog.Warning($"Automatic save backup failed for AppID {appId}: {exception.GetType().Name}.");
+            AppLog.Warning($"Automatic save backup failed for {gameIdentity}: {exception.GetType().Name}.");
         }
     }
 
@@ -2129,7 +2275,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     /// and required to be unchanged across consecutive snapshots before anything is uploaded.
     /// </summary>
     private async Task<IReadOnlyList<DiscoveredSaveFile>> DiscoverStableSaveFilesAsync(
-        string appId, CancellationToken cancellationToken = default)
+        string gameIdentity, CancellationToken cancellationToken = default)
     {
         var sourceOptions = BuildPlatformSourceOptions();
         var titles = await BuildSaveDiscoveryTitlesAsync(sourceOptions);
@@ -2141,7 +2287,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
         return await SaveDiscoveryPipeline.DiscoverStableAsync(
             async token => SaveDiscoveryPipeline.SelectForGameSession(
-                await RunSaveDiscoveryPipelineAsync(titles, sourceOptions, platformSnapshots, LookupTitle, token), appId),
+                 await RunSaveDiscoveryPipelineAsync(titles, sourceOptions, platformSnapshots, LookupTitle, token), gameIdentity),
             TimeSpan.FromSeconds(1),
             maximumAttempts: 4,
             cancellationToken);
@@ -2170,30 +2316,13 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     private async Task<IReadOnlyList<PlatformGameSnapshot>> CollectSaveBackupPlatformSnapshotsAsync(
         PlatformSourceOptions sourceOptions, CancellationToken cancellationToken)
     {
-        var platformSnapshots = new List<PlatformGameSnapshot>();
-        foreach (var adapter in _platformScanService.Adapters.Where(adapter =>
-                     SaveBackupAdapterPlatforms.Contains(adapter.Platform)))
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (!adapter.IsConfiguredFor(sourceOptions)) continue;
-            try
-            {
-                var collected = await Task.Run(
-                    () => adapter.CollectAsync(sourceOptions, cancellationToken), cancellationToken);
-                platformSnapshots.AddRange(collected.Games);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
-                                               or InvalidDataException or HttpRequestException or TaskCanceledException
-                                               or System.Text.Json.JsonException)
-            {
-                AppLog.Warning($"Save discovery skipped {adapter.DisplayName} ({exception.GetType().Name}).");
-            }
-        }
-        return platformSnapshots;
+        var report = await _platformScanService.ScanAsync(sourceOptions, SaveBackupAdapterPlatforms, cancellationToken);
+        var cached = await _platformScanService.LoadCachedSnapshotsAsync(cancellationToken);
+        return report.Snapshots.Concat(cached)
+            .Where(snapshot => SaveBackupAdapterPlatforms.Contains(snapshot.Platform))
+            .GroupBy(snapshot => PlatformGameIdentity.CreateKey(snapshot.Platform, snapshot.GameId), StringComparer.Ordinal)
+            .Select(group => group.First())
+            .ToArray();
     }
 
     private Task<IReadOnlyList<DiscoveredSaveFile>> RunSaveDiscoveryPipelineAsync(
@@ -2256,7 +2385,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             BackupStatus = "Scanning known save locations…";
             IReadOnlyList<DiscoveredSaveFile> saves = discoveredSaves ?? await DiscoverAllSaveFilesAsync();
             if (onlyAppId is not null)
-                saves = saves.Where(save => string.Equals(save.AppId, onlyAppId, StringComparison.Ordinal)).ToArray();
+                saves = saves.Where(save => string.Equals(save.NativeIdentity, onlyAppId, StringComparison.Ordinal)
+                    || string.Equals(save.AppId, onlyAppId, StringComparison.Ordinal)).ToArray();
             var savesByApp = saves.GroupBy(save => save.AppId, StringComparer.Ordinal)
                 .ToDictionary(group => group.Key, group => (IReadOnlyList<DiscoveredSaveFile>)group.ToArray(), StringComparer.Ordinal);
             if (saves.Count == 0)
@@ -2416,10 +2546,17 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             }
 
             var totalFiles = plans.Sum(plan => plan.Saves.Count)
-                + plans.Count(plan => !string.IsNullOrWhiteSpace(plan.AchievementsJson));
+                + plans.Sum(plan => plan.NativeArtwork.Count)
+                + plans.Count(plan => !string.IsNullOrWhiteSpace(plan.AchievementsJson))
+                + plans.Sum(plan => new[]
+                {
+                    plan.NativePlatformRestorationJson,
+                    plan.NativeGameInfoJson,
+                    plan.NativeAchievementDefinitionsJson
+                }.Count(value => !string.IsNullOrWhiteSpace(value)));
             var confirmation = MessageBox.Show(
                 $"Restore {totalFiles:N0} file(s) for {plans.Count:N0} game(s) from {GitHubOwner}/{GitHubRepository} (branch {GitHubBranch})?\n\n" +
-                "Missing save files will be restored to their recorded locations. Missing achievements will be restored to the local metadata cache and, when recorded, their original source location. Existing files will be kept.",
+                "Native platform metadata, achievement definitions, progress and artwork will be restored to the local platform cache. Missing save files will be restored to configured locations. Missing Steam achievements will be restored to the local metadata cache and, when recorded, their original source location. Existing files will be kept.",
                 "Confirm restore",
                 MessageBoxButton.YesNo,
                 MessageBoxImage.Warning);
@@ -2429,10 +2566,16 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             RestoreStatus = "Restoring…";
             var restored = 0;
             var failedRestore = 0;
+            var restoreIssues = 0;
             var restoredAchievementIds = new HashSet<string>(StringComparer.Ordinal);
             foreach (var plan in plans)
             {
-                foreach (var save in plan.Saves)
+                foreach (var issue in plan.Issues)
+                {
+                    restoreIssues++;
+                    RestoreResults.Add($"{plan.AppId} — {issue}");
+                }
+                foreach (var save in plan.Saves.Concat(plan.NativeArtwork))
                 {
                     try
                     {
@@ -2451,14 +2594,15 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                         }
                         else
                         {
-                            var parent = Path.GetDirectoryName(save.TargetPath);
-                            if (string.IsNullOrWhiteSpace(parent)) throw new InvalidDataException("The restored save path has no parent folder.");
-                            Directory.CreateDirectory(parent);
-                            await using (var output = new FileStream(save.TargetPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
-                                             64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
-                                await output.WriteAsync(bytes);
-                            restored++;
-                            RestoreResults.Add($"{plan.AppId} — restored {save.RepoPath}");
+                            if (await SaveFileDiscoverer.WriteRestoreFileIfMissingAsync(save.TargetPath, bytes))
+                            {
+                                restored++;
+                                RestoreResults.Add($"{plan.AppId} — restored {save.RepoPath}");
+                            }
+                            else
+                            {
+                                RestoreResults.Add($"{plan.AppId} — kept existing {save.RepoPath}");
+                            }
                         }
                     }
                     catch (IOException) when (File.Exists(save.TargetPath))
@@ -2477,6 +2621,29 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             // Also recreate the recorded original file when this repository has a source mapping.
             foreach (var plan in plans)
             {
+                if (PlatformGameIdentity.IsValidKey(plan.AppId)
+                    && !string.IsNullOrWhiteSpace(plan.NativePlatformRestorationJson)
+                    && !string.IsNullOrWhiteSpace(plan.NativeAchievementDefinitionsJson))
+                {
+                    try
+                    {
+                        var snapshot = BuildRestoredNativeSnapshot(plan);
+                        var write = await _platformScanService.SaveRestoredSnapshotAsync(snapshot);
+                        if (write.Failed > 0)
+                            throw new IOException("The restored native platform snapshot could not be written to the local cache.");
+                        restored++;
+                        RestoreResults.Add($"{plan.AppId} — restored native game metadata and achievement definitions to the local library cache");
+                        continue;
+                    }
+                    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException
+                                                       or JsonException or InvalidDataException)
+                    {
+                        failedRestore++;
+                        RestoreResults.Add($"{plan.AppId} — native metadata restore failed: {exception.Message}");
+                        continue;
+                    }
+                }
+
                 try
                 {
                     var achievementsJson = plan.AchievementsJson;
@@ -2530,7 +2697,13 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 }
             }
 
-            RestoreStatus = $"Restore complete: {restored:N0} file(s) restored, {failedRestore:N0} failed.";
+            RestoreStatus = $"Restore complete: {restored:N0} file(s) restored, {failedRestore:N0} failed"
+                + (restoreIssues == 0 ? "." : $", {restoreIssues:N0} issue(s) need attention.");
+            if (plans.Any(plan => PlatformGameIdentity.IsValidKey(plan.AppId)))
+            {
+                _platformSnapshots = await _platformScanService.LoadCachedSnapshotsAsync();
+                await RefreshLibraryProgressFromMetadataAsync();
+            }
             if (restoredAchievementIds.Count > 0)
                 await RefreshLibraryProgressFromMetadataAsync();
             OnPropertyChanged(nameof(HasRestoreReport));
@@ -2566,27 +2739,127 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         await stream.WriteAsync(content);
     }
 
+    private PlatformGameSnapshot BuildRestoredNativeSnapshot(RestorePlan plan)
+    {
+        using var restorationDocument = JsonDocument.Parse(plan.NativePlatformRestorationJson!);
+        var restoration = restorationDocument.RootElement;
+        var platform = restoration.GetProperty("platform").GetString() ?? string.Empty;
+        var nativeGameId = restoration.GetProperty("nativeGameId").GetString() ?? string.Empty;
+        var identity = restoration.GetProperty("identity").GetString() ?? string.Empty;
+        if (!string.Equals(identity, plan.AppId, StringComparison.Ordinal)
+            || !string.Equals(identity, PlatformGameIdentity.CreateKey(platform, nativeGameId), StringComparison.Ordinal))
+            throw new InvalidDataException("The native game identity in this backup is inconsistent.");
+
+        var gameSegment = PlatformGameIdentity.CreateRepositorySegment(platform, nativeGameId);
+        var artworkDirectory = Path.Combine(MetadataRoot, "_platforms", platform, gameSegment, "artwork");
+        var definitions = JsonSerializer.Deserialize<PlatformAchievementDefinition[]>(
+            plan.NativeAchievementDefinitionsJson!, new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? [];
+        Dictionary<string, PlatformAchievementState> states;
+        try
+        {
+            states = JsonSerializer.Deserialize<Dictionary<string, PlatformAchievementState>>(
+                plan.AchievementsJson ?? "{}", new JsonSerializerOptions { PropertyNameCaseInsensitive = true })
+                ?? new Dictionary<string, PlatformAchievementState>(StringComparer.OrdinalIgnoreCase);
+        }
+        catch (JsonException)
+        {
+            states = new Dictionary<string, PlatformAchievementState>(StringComparer.OrdinalIgnoreCase);
+        }
+
+        string? LocalArtwork(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return null;
+            if (Uri.TryCreate(path, UriKind.Absolute, out var uri))
+                return uri.Scheme is "http" or "https" ? uri.AbsoluteUri : null;
+            if (!path.StartsWith("artwork/", StringComparison.Ordinal)) return null;
+            var fileName = path["artwork/".Length..];
+            if (string.IsNullOrWhiteSpace(fileName) || fileName.Contains('/') || fileName.Contains('\\')
+                || fileName is "." or "..") return null;
+            var local = Path.Combine(artworkDirectory, fileName);
+            return File.Exists(local) ? local : null;
+        }
+
+        var achievements = definitions.Where(item => !string.IsNullOrWhiteSpace(item.Id))
+            .Select(item =>
+            {
+                var hasState = states.TryGetValue(item.Id, out var state);
+                return new PlatformAchievement(
+                    item.Id,
+                    item.Name,
+                    item.Description,
+                    hasState && state!.Earned,
+                    hasState && state!.Earned ? state.EarnedTime : 0,
+                    LocalArtwork(item.IconPath),
+                    LocalArtwork(item.IconGrayPath),
+                    item.TrophyType,
+                    item.RarityPercent,
+                    item.Hidden,
+                    hasState);
+            }).ToArray();
+
+        var options = BuildPlatformSourceOptions();
+        var configuredSourceId = restoration.TryGetProperty("configuredSourceId", out var sourceIdElement)
+            && sourceIdElement.ValueKind == JsonValueKind.String ? sourceIdElement.GetString() : null;
+        var configuredSource = options.ConfiguredGameSources.FirstOrDefault(source =>
+            string.Equals(source.Id, configuredSourceId, StringComparison.Ordinal)
+            || (!string.IsNullOrWhiteSpace(source.NativeGameId)
+                && string.Equals(source.Platform, platform, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(source.NativeGameId, nativeGameId, StringComparison.OrdinalIgnoreCase)));
+        var recordedSourcePath = ReadRestorePath(restoration, "sourcePath");
+        var sourcePath = !string.IsNullOrWhiteSpace(recordedSourcePath)
+            && (File.Exists(recordedSourcePath) || Directory.Exists(recordedSourcePath))
+                ? recordedSourcePath
+                : $"local-cache://github-restored/{platform}/{gameSegment}";
+        var installPath = configuredSource?.InstallPath;
+        if (string.IsNullOrWhiteSpace(installPath)) installPath = ReadRestorePath(restoration, "installPath");
+        var savePath = configuredSource?.SavePath;
+        if (string.IsNullOrWhiteSpace(savePath)) savePath = ReadRestorePath(restoration, "savePath");
+        var steamAppId = restoration.TryGetProperty("resolvedSteamAppId", out var appIdElement)
+            && appIdElement.ValueKind == JsonValueKind.String ? appIdElement.GetString() : null;
+        var hasCompleteCatalog = restoration.TryGetProperty("hasCompleteCatalog", out var completeElement)
+            && completeElement.ValueKind == JsonValueKind.True;
+        var title = restoration.TryGetProperty("title", out var titleElement)
+            && titleElement.ValueKind == JsonValueKind.String ? titleElement.GetString() : null;
+        return new PlatformGameSnapshot(platform, nativeGameId, title, sourcePath, achievements, "github-restore")
+        {
+            InstallPath = installPath,
+            SavePath = savePath,
+            ResolvedSteamAppId = AppIdValidator.IsValid(steamAppId) ? steamAppId : null,
+            HasCompleteCatalog = hasCompleteCatalog,
+            DefinitionSourcePath = ReadRestorePath(restoration, "definitionSourcePath"),
+            ProgressSourcePath = ReadRestorePath(restoration, "progressSourcePath"),
+            ConfiguredSourceId = configuredSource?.Id
+        };
+
+        static string? ReadRestorePath(JsonElement root, string propertyName)
+        {
+            if (!root.TryGetProperty(propertyName, out var value) || value.ValueKind != JsonValueKind.String) return null;
+            return PathSanitizer.Expand(value.GetString());
+        }
+    }
+
     public void SetManualGameName(GameCardViewModel game, string? title)
     {
         if (string.IsNullOrWhiteSpace(title))
         {
-            _settings.ManualGameNames.Remove(game.AppId);
+            _settings.ManualGameNames.Remove(game.Identity);
             game.ApplyManualTitle(null);
         }
         else
         {
             var cleaned = title.Trim();
-            _settings.ManualGameNames[game.AppId] = cleaned;
+            _settings.ManualGameNames[game.Identity] = cleaned;
             game.ApplyManualTitle(cleaned);
         }
 
         SaveSettings();
-        AppLog.Action($"Changed the library name for AppID {game.AppId}.");
+        AppLog.Action($"Changed the library name for {game.Identity}.");
         RefreshGamesView();
     }
 
     private async Task LoadMetadataAsync(GameCardViewModel game)
     {
+        if (game.Profile.IsNativePlatformGame || !AppIdValidator.IsValid(game.AppId)) return;
         await _metadataSlots.WaitAsync();
         try
         {
@@ -2613,6 +2886,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
     private async Task LoadViewerDataAsync(GameCardViewModel game)
     {
+        if (game.Profile.IsNativePlatformGame || !AppIdValidator.IsValid(game.AppId)) return;
         await _viewerDataSlots.WaitAsync();
         try
         {
@@ -2776,9 +3050,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         var snapshots = _gameplayTracker.GetSnapshots(nowUtc).ToDictionary(snapshot => snapshot.AppId, StringComparer.Ordinal);
         foreach (var game in Games)
         {
-            if (snapshots.TryGetValue(game.AppId, out var snapshot))
+            if (snapshots.TryGetValue(game.Identity, out var snapshot))
             {
-                var wasRunning = _gameRunningStates.TryGetValue(game.AppId, out var r) && r;
+                var wasRunning = _gameRunningStates.TryGetValue(game.Identity, out var r) && r;
                 var isRunning = snapshot.IsRunning;
 
                 game.ApplyPlaytime(snapshot);
@@ -2787,25 +3061,25 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 {
                     if (!wasRunning && isRunning)
                     {
-                        _gameRunningStates[game.AppId] = true;
-                        _gameSessionStartedAt[game.AppId] = snapshot.CurrentSessionStartedAtUtc ?? nowUtc;
+                        _gameRunningStates[game.Identity] = true;
+                        _gameSessionStartedAt[game.Identity] = snapshot.CurrentSessionStartedAtUtc ?? nowUtc;
                         GameSessionStateChanged?.Invoke(this, new GameSessionEventArgs(game, true, TimeSpan.Zero, snapshot.TotalPlaytime));
                     }
                     else if (wasRunning && !isRunning)
                     {
-                        _gameRunningStates[game.AppId] = false;
-                        var started = _gameSessionStartedAt.TryGetValue(game.AppId, out var s) ? s : nowUtc;
+                        _gameRunningStates[game.Identity] = false;
+                        var started = _gameSessionStartedAt.TryGetValue(game.Identity, out var s) ? s : nowUtc;
                         var duration = nowUtc > started ? nowUtc - started : TimeSpan.Zero;
-                        _gameSessionStartedAt.Remove(game.AppId);
+                        _gameSessionStartedAt.Remove(game.Identity);
                         GameSessionStateChanged?.Invoke(this, new GameSessionEventArgs(game, false, duration, snapshot.TotalPlaytime));
                     }
                 }
                 else
                 {
-                    _gameRunningStates[game.AppId] = isRunning;
+                    _gameRunningStates[game.Identity] = isRunning;
                     if (isRunning && snapshot.CurrentSessionStartedAtUtc.HasValue)
                     {
-                        _gameSessionStartedAt[game.AppId] = snapshot.CurrentSessionStartedAtUtc.Value;
+                        _gameSessionStartedAt[game.Identity] = snapshot.CurrentSessionStartedAtUtc.Value;
                     }
                 }
             }
@@ -2921,6 +3195,20 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         return $"{bytes / (1024.0 * 1024 * 1024):0.0} GB";
     }
 
+    private void ObserveNativePlatformUnlocks()
+    {
+        var nativeProfiles = _metadataGameLibrary.MergeProfiles([], _platformSnapshots)
+            .Where(profile => profile.IsNativePlatformGame)
+            .Select(profile => (profile, (string?)profile.Title));
+        foreach (var notification in _unlockTracker.ObserveMany(nativeProfiles))
+        {
+            if (_settings.AchievementNotificationsEnabled)
+                AchievementUnlocked?.Invoke(this, notification);
+            if (_settings.AutoSyncAfterUnlock)
+                RequestAutoSyncAfterUnlock(notification.AppId);
+        }
+    }
+
     public async Task ScanPlatformAsync(string platform)
     {
         var selected = PlatformStatuses.FirstOrDefault(item =>
@@ -2940,7 +3228,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             var options = BuildPlatformSourceOptions();
             var report = await _platformScanService.ScanAsync(options, [selected.Platform]);
             if (report.Snapshots.Count > 0)
+            {
+                PersistDiscoveredConfiguredGameIds(report.Snapshots);
                 await MergePlatformSnapshotsToCanonicalMetadataAsync(report.Snapshots);
+            }
+            _platformSnapshots = await _platformScanService.LoadCachedSnapshotsAsync();
             if (report.Platforms.Count > 0)
             {
                 var updated = report.Platforms.ToDictionary(item => item.Platform, StringComparer.OrdinalIgnoreCase);
@@ -2953,6 +3245,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             if (report.Messages.Count > 0)
                 PlatformScanStatus += " Details: " + string.Join("; ", report.Messages.Take(5));
             await RefreshLibraryProgressFromMetadataAsync();
+            ObserveNativePlatformUnlocks();
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or HttpRequestException or TaskCanceledException)
         {
@@ -2971,11 +3264,18 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         var games = Games.ToArray();
         var refresh = await Task.Run(() =>
         {
-            var metadataProfiles = _metadataGameLibrary.MergeProfiles(games.Select(game => game.Profile));
-            var existingGames = games.ToDictionary(game => game.AppId, StringComparer.Ordinal);
+            var metadataProfiles = _metadataGameLibrary.MergeProfiles(games.Select(game => game.Profile), _platformSnapshots);
+            var profilesByIdentity = metadataProfiles.ToDictionary(profile => profile.Identity, StringComparer.Ordinal);
+            var existingGames = games.ToDictionary(game => game.Identity, StringComparer.Ordinal);
             var updates = new List<(GameCardViewModel Game, GameProfile? Profile, ParsedProfile? Catalog)>();
             foreach (var game in games)
             {
+                if (game.Profile.IsNativePlatformGame)
+                {
+                    if (profilesByIdentity.TryGetValue(game.Identity, out var platformProfile))
+                        updates.Add((game, platformProfile, null));
+                    continue;
+                }
                 var path = Path.Combine(MetadataRoot, game.AppId, "achievements.json");
                 var parsed = File.Exists(path) ? _metadataProgressParser.Parse(path, game.AppId).Profile : null;
                 var catalog = _localCatalogCache.LoadCatalog(game.AppId);
@@ -2983,9 +3283,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                     updates.Add((game, parsed is null ? null : ProfileMerger.Merge([parsed]).Single(), catalog));
             }
             var additions = metadataProfiles
-                .Where(profile => !existingGames.ContainsKey(profile.AppId))
+                .Where(profile => !existingGames.ContainsKey(profile.Identity))
                 .Select(profile =>
                 {
+                    if (profile.IsNativePlatformGame || !AppIdValidator.IsValid(profile.AppId)) return profile;
                     var catalog = _localCatalogCache.LoadCatalog(profile.AppId);
                     return catalog is null ? profile : ProfileMerger.EnrichWithCatalog(profile, catalog);
                 })
@@ -3000,20 +3301,24 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         {
             foreach (var update in refresh.Updates)
             {
-                if (update.Profile is not null) update.Game.ApplyLocalProfileUpdate(update.Profile);
+                if (update.Profile is not null)
+                {
+                    if (update.Profile.IsNativePlatformGame) update.Game.ApplyPlatformProfileUpdate(update.Profile);
+                    else update.Game.ApplyLocalProfileUpdate(update.Profile);
+                }
                 if (update.Catalog is not null) update.Game.ApplyCatalog(update.Catalog);
             }
             foreach (var profile in refresh.Additions)
             {
                 var card = new GameCardViewModel(profile);
-                if (_settings.ManualGameNames.TryGetValue(profile.AppId, out var manualName))
+                if (_settings.ManualGameNames.TryGetValue(profile.Identity, out var manualName))
                     card.ApplyManualTitle(manualName);
                 Games.Add(card);
                 addedCards.Add(card);
             }
             if (addedCards.Count > 0)
             {
-                _gameplayTracker.SetLibraryGames(Games.Select(game => game.AppId), DateTimeOffset.UtcNow);
+                _gameplayTracker.SetLibraryGames(Games.Select(game => game.Identity), DateTimeOffset.UtcNow);
                 RefreshPlaytimeSnapshots(DateTimeOffset.UtcNow);
                 ProcessTrackingConfigurationChanged?.Invoke(this, EventArgs.Empty);
             }
@@ -3023,6 +3328,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
         foreach (var game in refresh.Updates.Select(update => update.Game).Concat(addedCards))
         {
+            if (game.Profile.IsNativePlatformGame || !AppIdValidator.IsValid(game.AppId)) continue;
             try
             {
                 await Task.Run(() => ViewerAchievementsWriter.WriteAchievementsJson(
@@ -3036,11 +3342,13 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
         if (addedCards.Count > 0)
         {
-            _ = CacheScreenshotsForGamesAsync(addedCards.Select(game => game.AppId).ToArray());
+            _ = CacheScreenshotsForGamesAsync(addedCards.Where(game => !game.Profile.IsNativePlatformGame)
+                .Select(game => game.AppId).Where(AppIdValidator.IsValid).ToArray());
             _ = Task.Run(async () =>
             {
-                await Task.WhenAll(addedCards.Select(LoadMetadataAsync));
-                await Task.WhenAll(addedCards.Select(LoadViewerDataAsync));
+                var steamCards = addedCards.Where(game => !game.Profile.IsNativePlatformGame && AppIdValidator.IsValid(game.AppId)).ToArray();
+                await Task.WhenAll(steamCards.Select(LoadMetadataAsync));
+                await Task.WhenAll(steamCards.Select(LoadViewerDataAsync));
                 await dispatcher.InvokeAsync(() =>
                 {
                     RefreshGamesView();
@@ -3053,6 +3361,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     private PlatformSourceOptions BuildPlatformSourceOptions()
     {
         var options = PlatformSourceOptions.CreateDefault();
+        options.ConfiguredGameSources = _settings.ConfiguredGameSources ?? [];
         foreach (var kv in _settings.PlatformSourceRoots)
         {
             var key = kv.Key.ToLowerInvariant();
@@ -3165,6 +3474,51 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         OnPropertyChanged(nameof(PlatformSourceOptions));
         _platformAdapters.Register(new SteamDataAdapter(_platformSourceOptions));
         PlatformSourceRootsChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void AddConfiguredGameSource()
+    {
+        var platform = ConfiguredGamePlatformNames.FirstOrDefault() ?? "gog";
+        var source = new ConfiguredPlatformGameSource(Guid.NewGuid().ToString("N"), platform, string.Empty);
+        var viewModel = new ConfiguredPlatformGameSourceViewModel(source, ConfiguredGamePlatformNames, OnConfiguredGameSourceChanged);
+        ConfiguredGameSources.Add(viewModel);
+        OnConfiguredGameSourceChanged(viewModel);
+    }
+
+    private void RemoveConfiguredGameSource(ConfiguredPlatformGameSourceViewModel? source)
+    {
+        if (source is null || !ConfiguredGameSources.Remove(source)) return;
+        _settings.ConfiguredGameSources = ConfiguredGameSources.Select(item => item.ToModel()).ToList();
+        SaveSettings();
+        _platformSourceOptions = BuildPlatformSourceOptions();
+        RefreshPlatformStatuses();
+        PlatformSourceRootsChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void OnConfiguredGameSourceChanged(ConfiguredPlatformGameSourceViewModel source)
+    {
+        if (!ConfiguredGameSources.Contains(source)) return;
+        var model = source.ToModel();
+        if (string.IsNullOrWhiteSpace(model.Platform)) return;
+        _settings.ConfiguredGameSources = ConfiguredGameSources.Select(item => item.ToModel())
+            .Where(item => !string.IsNullOrWhiteSpace(item.Platform))
+            .ToList();
+        SaveSettings();
+        _platformSourceOptions = BuildPlatformSourceOptions();
+        RefreshPlatformStatuses();
+        PlatformSourceRootsChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void PersistDiscoveredConfiguredGameIds(IEnumerable<PlatformGameSnapshot> snapshots)
+    {
+        foreach (var snapshot in snapshots.Where(item => !string.IsNullOrWhiteSpace(item.ConfiguredSourceId)
+                     && !string.IsNullOrWhiteSpace(item.GameId)))
+        {
+            var source = ConfiguredGameSources.FirstOrDefault(item =>
+                string.Equals(item.Id, snapshot.ConfiguredSourceId, StringComparison.Ordinal));
+            if (source is not null && string.IsNullOrWhiteSpace(source.NativeGameId))
+                source.NativeGameId = snapshot.GameId;
+        }
     }
 
     private void RefreshPlatformStatuses()

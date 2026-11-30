@@ -71,7 +71,7 @@ public sealed partial class Xbox360DataAdapter() : PlatformDataAdapter("xbox360"
                     var achievements = ParseGpd(file);
                     if (achievements.Count == 0) continue;
                     var titleId = TitleIdFromPath(file) ?? "unknown";
-                    Add(titleId, null, file, achievements);
+                    Add(titleId, null, file, achievements, hasCompleteCatalog: true);
                 }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                 {
@@ -107,10 +107,26 @@ public sealed partial class Xbox360DataAdapter() : PlatformDataAdapter("xbox360"
 
         return Task.FromResult(new PlatformCollectResult(Platform, games.Values.ToList(), messages));
 
-        void Add(string gameId, string? title, string source, IReadOnlyList<PlatformAchievement> achievements)
+        void Add(string gameId, string? title, string source, IReadOnlyList<PlatformAchievement> achievements,
+            bool hasCompleteCatalog = false)
         {
             if (!games.TryGetValue(gameId, out var existing) || achievements.Count > existing.Achievements.Count)
-                games[gameId] = new PlatformGameSnapshot(Platform, gameId, title ?? existing?.Title, source, achievements);
+            {
+                games[gameId] = new PlatformGameSnapshot(Platform, gameId, title ?? existing?.Title, source, achievements)
+                {
+                    HasCompleteCatalog = hasCompleteCatalog || existing?.HasCompleteCatalog == true,
+                    DefinitionSourcePath = hasCompleteCatalog ? source : existing?.DefinitionSourcePath,
+                    ProgressSourcePath = source
+                };
+                return;
+            }
+            if (hasCompleteCatalog && !existing.HasCompleteCatalog)
+                games[gameId] = existing with
+                {
+                    HasCompleteCatalog = true,
+                    DefinitionSourcePath = source,
+                    ProgressSourcePath = existing.ProgressSourcePath ?? source
+                };
         }
     }
 
@@ -202,7 +218,12 @@ public sealed partial class Xbox360DataAdapter() : PlatformDataAdapter("xbox360"
                         if (achievements.Count == 0) continue;
                         var key = TitleIdFromPath(file) ?? rule.TitleId;
                         if (!games.TryGetValue(key, out var existing) || achievements.Count > existing.Achievements.Count)
-                            games[key] = new PlatformGameSnapshot("xbox360", key, rule.GameName, file, achievements, "xbox360-recomp");
+                            games[key] = new PlatformGameSnapshot("xbox360", key, rule.GameName, file, achievements, "xbox360-recomp")
+                            {
+                                HasCompleteCatalog = ext == ".gpd",
+                                DefinitionSourcePath = ext == ".gpd" ? file : null,
+                                ProgressSourcePath = file
+                            };
                     }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
                     {
@@ -401,8 +422,10 @@ public sealed partial class Xbox360DataAdapter() : PlatformDataAdapter("xbox360"
                 if (entry.ValueKind != System.Text.Json.JsonValueKind.Object) continue;
                 var id = entry.TryGetProperty("id", out var idValue) ? idValue.ToString() : null;
                 if (string.IsNullOrWhiteSpace(id)) continue;
-                var unlocked = entry.TryGetProperty("unlocked", out var unlockedValue) && unlockedValue.ValueKind == System.Text.Json.JsonValueKind.True;
-                results.Add(new PlatformAchievement(id, Earned: unlocked));
+                bool? unlockedState = entry.TryGetProperty("unlocked", out var unlockedValue)
+                    ? SteamAppIdResolver.NormalizeEarnedFlag(unlockedValue)
+                    : null;
+                results.Add(new PlatformAchievement(id, Earned: unlockedState == true, EarnedKnown: unlockedState.HasValue));
             }
             return results;
         }
@@ -414,7 +437,10 @@ public sealed partial class Xbox360DataAdapter() : PlatformDataAdapter("xbox360"
                 results.Add(new PlatformAchievement(property.Name, Earned: true));
             else if (property.Value.ValueKind == System.Text.Json.JsonValueKind.Object
                      && property.Value.TryGetProperty("earned", out var earned))
-                results.Add(new PlatformAchievement(property.Name, Earned: earned.ValueKind == System.Text.Json.JsonValueKind.True));
+            {
+                var state = SteamAppIdResolver.NormalizeEarnedFlag(earned);
+                results.Add(new PlatformAchievement(property.Name, Earned: state == true, EarnedKnown: state.HasValue));
+            }
         }
         return results;
     }

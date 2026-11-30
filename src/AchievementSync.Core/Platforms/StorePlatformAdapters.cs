@@ -51,7 +51,12 @@ public sealed class GogDataAdapter(PlatformSourceOptions? defaults = null) : Pla
                 if (achievements.Count == 0) continue;
                 var clientId = ClientIdFromPath(database) ?? Path.GetFileName(Path.GetDirectoryName(database)) ?? "gog";
                 if (!games.TryGetValue(clientId, out var existing) || achievements.Count > existing.Achievements.Count)
-                    games[clientId] = new PlatformGameSnapshot(Platform, clientId, null, database, achievements);
+                    games[clientId] = new PlatformGameSnapshot(Platform, clientId, null, database, achievements)
+                    {
+                        HasCompleteCatalog = true,
+                        DefinitionSourcePath = database,
+                        ProgressSourcePath = database
+                    };
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException)
             {
@@ -158,6 +163,8 @@ public sealed class EpicDataAdapter(PlatformSourceOptions? defaults = null)
         var messages = new List<string>();
         var achievementsByGame = new SortedDictionary<string, Dictionary<string, PlatformAchievement>>(StringComparer.OrdinalIgnoreCase);
         var sourcesByGame = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var definitionsByGame = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var progressByGame = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var root in LocalRoots(options).Where(Directory.Exists))
         {
             foreach (var file in Enumerate(root, "achievements_db.json", 6)
@@ -170,6 +177,8 @@ public sealed class EpicDataAdapter(PlatformSourceOptions? defaults = null)
                     var achievements = ReadEpicAchievements(file, isDefinitionFile);
                     if (achievements.Count == 0) continue;
                     var gameId = NearestDirectory(file) ?? "epic";
+                    if (isDefinitionFile) definitionsByGame.TryAdd(gameId, file);
+                    else progressByGame.TryAdd(gameId, file);
                     if (!achievementsByGame.TryGetValue(gameId, out var bucket))
                     {
                         bucket = new Dictionary<string, PlatformAchievement>(StringComparer.OrdinalIgnoreCase);
@@ -189,7 +198,12 @@ public sealed class EpicDataAdapter(PlatformSourceOptions? defaults = null)
         var games = achievementsByGame
             .Where(item => item.Value.Count > 0)
             .Select(item => new PlatformGameSnapshot(Platform, item.Key, null, sourcesByGame[item.Key],
-                item.Value.Values.OrderBy(achievement => achievement.Id, StringComparer.OrdinalIgnoreCase).ToArray()))
+                item.Value.Values.OrderBy(achievement => achievement.Id, StringComparer.OrdinalIgnoreCase).ToArray())
+            {
+                HasCompleteCatalog = definitionsByGame.ContainsKey(item.Key),
+                DefinitionSourcePath = definitionsByGame.GetValueOrDefault(item.Key),
+                ProgressSourcePath = progressByGame.GetValueOrDefault(item.Key)
+            })
             .ToArray();
         if (games.Length == 0) messages.Add("No local Nemirtingas Epic achievement definition or player-state JSON was found.");
         return Task.FromResult(new PlatformCollectResult(Platform, games, messages));

@@ -220,7 +220,7 @@ public partial class MainWindow : Window
     private async void OnAchievementUnlocked(object? sender, AchievementSync.Core.Tracking.AchievementUnlockNotification notification)
     {
         AppLog.Action($"Achievement unlock notification received for AppID {notification.AppId} ({notification.AchievementName}).");
-        var game = _viewModel.Games.FirstOrDefault(item => string.Equals(item.AppId, notification.AppId, StringComparison.Ordinal));
+        var game = _viewModel.Games.FirstOrDefault(item => string.Equals(item.Identity, notification.AppId, StringComparison.Ordinal));
         ImageSource? icon = null;
         try
         {
@@ -239,17 +239,19 @@ public partial class MainWindow : Window
     private void OnGameSessionStateChanged(object? sender, GameSessionEventArgs e)
     {
         var game = e.Game;
-        AppLog.Action($"Play session {(e.Started ? "started" : "ended")} for AppID {game.AppId} ({game.Title}); durationSeconds={e.SessionDuration.TotalSeconds:0}.");
+        AppLog.Action($"Play session {(e.Started ? "started" : "ended")} for {game.Identity} ({game.Title}); durationSeconds={e.SessionDuration.TotalSeconds:0}.");
         if (!e.Started && _viewModel.AutoBackupSavesAfterPlaytime)
-            _ = _viewModel.AutoBackupSavesAfterGameSessionAsync(game.AppId);
+            _ = _viewModel.AutoBackupSavesAfterGameSessionAsync(game.Identity);
         if (!_viewModel.PlaytimeNotificationsEnabled) return;
 
-        var screenshotTask = _steamDbScreenshotCache.GetRandomScreenshotAsync(game.AppId);
+        var screenshotTask = AchievementSync.Core.Metadata.AppIdValidator.IsValid(game.AppId)
+            ? _steamDbScreenshotCache.GetRandomScreenshotAsync(game.AppId)
+            : null;
 
         if (e.Started)
         {
             PlaytimeNotificationWindow.ShowPlaytimeNotification(
-                appId: game.AppId,
+                appId: game.Identity,
                 gameTitle: game.Title,
                 isStart: true,
                 message: "Playtime tracking started · Tracking achievements",
@@ -264,7 +266,7 @@ public partial class MainWindow : Window
             var message = $"Session: {sessionStr}   •   Total: {totalStr}";
 
             PlaytimeNotificationWindow.ShowPlaytimeNotification(
-                appId: game.AppId,
+                appId: game.Identity,
                 gameTitle: game.Title,
                 isStart: false,
                 message: message,

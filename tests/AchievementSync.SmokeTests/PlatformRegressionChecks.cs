@@ -7,6 +7,7 @@ using System.Text.Json;
 using AchievementSync.Core.Platforms;
 using AchievementSync.Core.Scanning.PlatformAdapters;
 using AchievementSync.Core.Synchronization;
+using AchievementSync.Desktop.Services;
 
 /// <summary>
 /// Small anonymized fixtures that exercise the real platform parsers and the real export builder:
@@ -124,6 +125,9 @@ static class PlatformRegressionChecks
 
     private static PlatformAchievement? Find(PlatformGameSnapshot? game, string id) =>
         game?.Achievements.FirstOrDefault(item => string.Equals(item.Id, id, StringComparison.OrdinalIgnoreCase));
+
+    private static double? CompletionPercent(PlatformGameSnapshot snapshot) =>
+        new LocalMetadataGameLibrary(Path.GetTempPath()).MergeProfiles([], [snapshot]).Single().CompletionPercent;
 
     // ---------------------------------------------------------------------------------------------
     // EA Desktop: .bak is read before .log, unlocks are unioned and the latest timestamp wins.
@@ -259,16 +263,17 @@ static class PlatformRegressionChecks
         check(PlayStationDataAdapter.ReadNpwrToCusaMapping(ps4).GetValueOrDefault("NPWR12345_00") == "CUSA22222"
             && Game("NPWR12345_00") is null && modern is not null && modern.Version == "shadps4-modern",
             "ShadPS4 maps the NPWR trophy set to its CUSA game id and prefers the modern layout over a legacy duplicate");
-        check(modern is not null && modern.Achievements.Count == 3
+        check(modern is not null && modern.Achievements.Count == 3 && modern.HasCompleteCatalog
             && Find(modern, "0") is { Earned: true } zero && zero.EarnedTimeUnix == SampleUnix
-            && Find(modern, "1") is { Earned: false } && Find(modern, "2") is { Earned: false } && Find(modern, "9") is null,
-            "ShadPS4 modern layout merges the per-user progress XML into the NPWR schema without inventing unlocks");
+            && Find(modern, "1") is { EarnedKnown: false } && Find(modern, "2") is { Earned: false, EarnedKnown: true }
+            && Find(modern, "9") is null,
+            "ShadPS4 modern layout keeps its complete catalog while preserving absent player state as unknown");
 
         var legacy = Game("CUSA33333");
-        check(legacy is not null && legacy.Version == "shadps4-legacy" && legacy.Achievements.Count == 2
+        check(legacy is not null && legacy.Version == "shadps4-legacy" && legacy.HasCompleteCatalog && legacy.Achievements.Count == 2
             && Find(legacy, "0") is { Earned: true } legacyZero && legacyZero.EarnedTimeUnix == SampleUnix + 100
-            && Find(legacy, "1") is { Earned: false },
-            "ShadPS4 legacy game_data/<CUSA>/TrophyFiles layout is read with unlock state and timestamps");
+            && Find(legacy, "1") is { EarnedKnown: false },
+            "ShadPS4 legacy trophy definitions preserve missing unlock state as unknown");
 
         var kytyLegacy = Game("PPSA01234");
         check(kytyLegacy is not null && kytyLegacy.Achievements.Select(item => item.Id).SequenceEqual(new[] { "0", "2" })
@@ -276,8 +281,9 @@ static class PlatformRegressionChecks
             && Find(kytyLegacy, "2") is { Earned: true } kyty2 && kyty2.EarnedTimeUnix == 0,
             "KytyPS5 legacy unlockedTrophies/unlockedAt state is parsed and millisecond timestamps are normalized");
         var kytyModern = Game("PPSA05678");
-        check(kytyModern is not null && Find(kytyModern, "0") is { Earned: true, TrophyType: "gold" } k0
-            && k0.EarnedTimeUnix == SampleUnix + 100 && Find(kytyModern, "1") is { Earned: false },
+        check(kytyModern is not null && kytyModern.HasCompleteCatalog
+            && Find(kytyModern, "0") is { Earned: true, TrophyType: "gold" } k0
+            && k0.EarnedTimeUnix == SampleUnix + 100 && Find(kytyModern, "1") is { Earned: false, EarnedKnown: true },
             "KytyPS5 modern _Trophies JSON keeps trophy type, unlock state and timestamp");
 
         var rpcs3Game = Game("NPWR00001_00");
@@ -288,6 +294,19 @@ static class PlatformRegressionChecks
         var direct = PlayStationDataAdapter.ReadRpcs3TrophySet(tropconf, tropusr);
         check(direct.Count == 3 && direct.Count(item => item.Earned) == 2,
             "RPCS3 trophy set reader returns two earned trophies for the fixture");
+        var unknownDirect = PlayStationDataAdapter.ReadRpcs3TrophySet(tropconf, Path.Combine(rpcs3, "missing", "TROPUSR.DAT"));
+        var missingXmlState = PlayStationDataAdapter.ReadPs4TrophyXmlDocuments([
+            ("TROP.XML", TrophySchemaXml(Trophy(5, "No state attribute")))
+        ]).Single();
+        var missingKytyStatePath = WriteText(Path.Combine(ps5, "missing-state.json"),
+            "{\"trophies\":[{\"trophy_id\":5,\"type\":\"bronze\"}]}");
+        var missingKytyState = PlayStationDataAdapter.ReadPs5TrophyState(missingKytyStatePath).Single();
+        check(unknownDirect.All(item => !item.EarnedKnown)
+            && !missingXmlState.EarnedKnown && !missingKytyState.EarnedKnown,
+            "PlayStation schema or progress entries without an unlock field remain unknown, not locked");
+        check(Game("CUSA33333")?.HasCompleteCatalog == true && Game("PPSA05678")?.HasCompleteCatalog == true
+            && Game("NPWR00001_00")?.HasCompleteCatalog == true,
+            "PlayStation readers mark complete catalogs only when the local trophy schema provides the full list");
 
         // Export: the RPCS3 unlocks end up in the AppID achievements.json through the real export builder.
         if (rpcs3Game is not null)
@@ -429,8 +448,10 @@ static class PlatformRegressionChecks
         var options = new PlatformSourceOptions { XeniaRoot = root };
         var collected = await new Xbox360DataAdapter().CollectAsync(options);
         var game = collected.Games.FirstOrDefault(item => item.GameId == "4D530001");
-        check(game is not null && game.Achievements.Count == 2 && game.UnlockedCount == 1,
-            "Xenia content folder collection finds the GPD and keys it by its TitleID");
+        check(game is not null && game.Achievements.Count == 2 && game.UnlockedCount == 1
+            && game.HasCompleteCatalog && game.DefinitionSourcePath == game.SourcePath
+            && CompletionPercent(game) == 50,
+            "Xenia GPD exposes its complete achievement catalog, exact source and measurable completion");
 
         if (game is null) return;
         using var json = await ExportAsync(game, "xbox360:4d530001", "730");
@@ -567,8 +588,9 @@ static class PlatformRegressionChecks
         var options = new PlatformSourceOptions { GogRoot = root };
         var collected = await new GogDataAdapter(options).CollectAsync(options);
         var game = collected.Games.FirstOrDefault(item => item.GameId == "12345");
-        check(game is not null && game.UnlockedCount == 2 && game.Achievements.Count == 3,
-            "GOG collection keys the database by its Galaxy client id");
+        check(game is not null && game.UnlockedCount == 2 && game.Achievements.Count == 3
+            && game.HasCompleteCatalog && CompletionPercent(game) == 66.7,
+            "GOG collection keys the complete Galaxy database catalog and measures completion");
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -608,8 +630,9 @@ static class PlatformRegressionChecks
         check(game is not null && game.GameId == "1" && game.Title == "Fixture Sonic" && game.Achievements.Count == 2
             && Find(game, "101") is { Earned: true, Name: "Ring", RarityPercent: 12.5 } ring
             && ring.EarnedTimeUnix == Unix(2024, 1, 2, 3, 4, 5)
-            && Find(game, "102") is { Earned: false, EarnedTimeUnix: 0 },
-            "RetroAchievements parses earned dates and rarity and leaves unearned achievements locked");
+            && Find(game, "102") is { Earned: false, EarnedKnown: true, EarnedTimeUnix: 0 }
+            && game.HasCompleteCatalog && CompletionPercent(game) == 50,
+            "RetroAchievements returns its complete game catalog, parses earned dates, and measures known locked states");
         check(handler.Requests.Count == 2
             && handler.Requests.All(uri => uri.Query.Contains("u=tester", StringComparison.Ordinal))
             && !handler.Requests.Any(uri => uri.Query.Contains("g=2", StringComparison.Ordinal)),

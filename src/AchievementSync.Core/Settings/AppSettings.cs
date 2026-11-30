@@ -1,6 +1,7 @@
 namespace AchievementSync.Core.Settings;
 
 using System.Text.Json.Serialization;
+using AchievementSync.Core.Platforms;
 
 public sealed class AppSettings
 {
@@ -32,6 +33,7 @@ public sealed class AppSettings
 
     // Platform source folders (environment-tokenised paths are accepted).
     public Dictionary<string, string> PlatformSourceRoots { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public List<ConfiguredPlatformGameSource> ConfiguredGameSources { get; set; } = [];
     // User-configured Steam AppID overrides and platform blacklist
     public Dictionary<string, string> SteamAppIdOverrides { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public HashSet<string> PlatformBlacklist { get; set; } = new(StringComparer.OrdinalIgnoreCase);

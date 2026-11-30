@@ -25,6 +25,14 @@ public sealed record PlatformGameSnapshot(
     IReadOnlyList<PlatformAchievement> Achievements,
     string? Version = null)
 {
+    public string? InstallPath { get; init; }
+    public string? SavePath { get; init; }
+    public string? ResolvedSteamAppId { get; init; }
+    public bool HasCompleteCatalog { get; init; }
+    public string? DefinitionSourcePath { get; init; }
+    public string? ProgressSourcePath { get; init; }
+    public string? ConfiguredSourceId { get; init; }
+
     [JsonIgnore] public int UnlockedCount => Achievements.Count(item => item.EarnedKnown && item.Earned);
 
     [JsonIgnore] public bool HasKnownStates => Achievements.Count > 0;
@@ -64,6 +72,7 @@ public sealed class PlatformSourceOptions
     public string? LichiiRoot { get; set; }
     public string? EglantineRoot { get; set; }
     public string? Switch2RecompRoot { get; set; }
+    public IReadOnlyList<ConfiguredPlatformGameSource> ConfiguredGameSources { get; set; } = [];
 
     public string? RetroAchievementsUser { get; set; }
     public string? RetroAchievementsApiKey { get; set; }
@@ -74,6 +83,30 @@ public sealed class PlatformSourceOptions
     public string? XboxXstsToken { get; set; }
     public string? XboxUhs { get; set; }
     public string? XboxXuid { get; set; }
+
+    public PlatformSourceOptions ForConfiguredGameSource(ConfiguredPlatformGameSource source)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        var copy = (PlatformSourceOptions)MemberwiseClone();
+        var path = Environment.ExpandEnvironmentVariables(source.SourcePath);
+        switch (source.Platform.ToLowerInvariant())
+        {
+            case "steam": copy.SteamRoot = path; break;
+            case "xbox": copy.XblenRoot = path; break;
+            case "xboxpc": copy.XboxPcRoot = path; break;
+            case "xbox360": copy.Xbox360Root = path; copy.XeniaRoot = path; break;
+            case "gfwl": copy.GfwlRoot = path; break;
+            case "playstation": copy.Rpcs3Root = path; copy.Ps4Root = path; copy.Ps5Root = path; break;
+            case "gog": copy.GogRoot = path; break;
+            case "epic": copy.EpicRoot = path; break;
+            case "uplay": copy.UplayRoot = path; copy.UplayCacheRoot = path; copy.UplayRuneRoot = path; break;
+            case "ea": copy.EaRoot = path; break;
+            case "recomp": copy.RecompRoot = path; copy.LadxhdRoot = path; break;
+            case "switch2": copy.LichiiRoot = path; copy.EglantineRoot = path; break;
+            case "switch2recomp": copy.Switch2RecompRoot = path; break;
+        }
+        return copy;
+    }
 
     /// <summary>Builds the defaults for this Windows user from well-known locations.</summary>
     public static PlatformSourceOptions CreateDefault()
@@ -108,3 +141,13 @@ public sealed class PlatformSourceOptions
         };
     }
 }
+
+/// <summary>A persisted, game-specific platform source. Paths are explicit user configuration.</summary>
+public sealed record ConfiguredPlatformGameSource(
+    string Id,
+    string Platform,
+    string SourcePath,
+    string? NativeGameId = null,
+    string? Title = null,
+    string? InstallPath = null,
+    string? SavePath = null);

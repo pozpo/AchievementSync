@@ -2663,7 +2663,7 @@ try
     Check(!autoSaveMainViewModelSource.Contains("AutoSaveMonitorLoopAsync", StringComparison.Ordinal)
         && !autoSaveMainViewModelSource.Contains("AutoSaveMonitorInterval", StringComparison.Ordinal)
         && autoSaveSessionEventSource.Contains("if (!e.Started && _viewModel.AutoBackupSavesAfterPlaytime)", StringComparison.Ordinal)
-        && autoSaveSessionEventSource.Contains("AutoBackupSavesAfterGameSessionAsync(game.AppId)", StringComparison.Ordinal),
+        && autoSaveSessionEventSource.Contains("AutoBackupSavesAfterGameSessionAsync(game.Identity)", StringComparison.Ordinal),
         "automatic save backup is triggered by tracked game-session end only, with no idle polling loop");
 
     // Lichii profile save IDs and optional explicitly present achievement JSON are detected without inventing a native API.
@@ -3920,11 +3920,14 @@ try
         """{"EPIC_WIN":{"achievement_id":"EPIC_WIN","unlock_time":1700000000},"EPIC_LOCKED":{"achievement_id":"EPIC_LOCKED","display_name":"Still Locked","unlock_time":-1}}""");
     var epicNativeResult = await epicAdapter.CollectAsync(new PlatformSourceOptions { EpicRoot = epicFixtureRoot });
     var epicNative = epicNativeResult.Games.Single(game => game.GameId == "native-namespace");
+    var epicNativeProfile = new LocalMetadataGameLibrary(Path.Combine(tempRoot, "epic-native-metadata"))
+        .MergeProfiles([], [epicNative]).Single();
     Check(epicNative.Achievements.Single(item => item.Id == "EPIC_WIN") is
             { Earned: true, EarnedKnown: true, EarnedTimeUnix: 1700000000, Name: "First Step", Description: "Finish the first stage" }
         && epicNative.Achievements.Single(item => item.Id == "EPIC_LOCKED") is { Earned: false, EarnedKnown: true }
         && epicNative.Achievements.Single(item => item.Id == "EPIC_UNKNOWN") is { EarnedKnown: false, Hidden: true }
-        && epicNative.Achievements.Single(item => item.Id == "EPIC_WIN").IconPath is null,
+        && epicNative.Achievements.Single(item => item.Id == "EPIC_WIN").IconPath is null
+        && epicNative.HasCompleteCatalog && epicNativeProfile.TotalCount == 3 && epicNativeProfile.CompletionPercent is null,
         "Nemirtingas Epic achievements_db.json definitions merge with explicit player unlock_time without inventing states or local image paths");
     var epicAdapterSource = File.ReadAllText(Path.Combine(repositoryRoot.FullName, "src", "AchievementSync.Core", "Platforms", "StorePlatformAdapters.cs"));
     var epicDesktopSource = File.ReadAllText(Path.Combine(repositoryRoot.FullName, "src", "AchievementSync.Desktop", "MainWindow.xaml"));
@@ -3935,6 +3938,7 @@ try
     // 11. Automatic sync/backup workflows and platform parser regression fixtures
     await AutomaticWorkflowChecks.RunAsync(tempRoot, repositoryRoot.FullName, Check, work => RunOnStaThread(work));
     await PlatformRegressionChecks.RunAsync(tempRoot, Check);
+    await NativePlatformFeatureChecks.RunAsync(tempRoot, repositoryRoot.FullName, Check);
 
     if (args.Contains("--live-github-sync", StringComparer.OrdinalIgnoreCase))
     {

@@ -223,8 +223,15 @@ public sealed class PlatformSourceFileMonitor : IDisposable
         _watchers.Clear();
     }
 
-    private static string? PlatformForRoot(string key) => key.ToLowerInvariant() switch
+    private static string? PlatformForRoot(string key)
     {
+        if (key.StartsWith("game:", StringComparison.OrdinalIgnoreCase))
+        {
+            var separator = key.LastIndexOf(':');
+            return separator >= 0 && separator < key.Length - 1 ? key[(separator + 1)..].ToLowerInvariant() : null;
+        }
+        return key.ToLowerInvariant() switch
+        {
         "steam" => "steam",
         "xblen" => "xbox",
         "xboxpc" => "xboxpc",
@@ -239,6 +246,7 @@ public sealed class PlatformSourceFileMonitor : IDisposable
         "lichii" or "eglantine" => "switch2",
         "switch2recomp" => "switch2recomp",
         "retroachievements" or "ra" => "retroachievements",
-        _ => null
-    };
+            _ => null
+        };
+    }
 }

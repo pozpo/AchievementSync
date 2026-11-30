@@ -214,4 +214,9 @@ public static class AchievementExportPlanner
         [property: JsonPropertyName("earned_time")] long EarnedTime);
 }
 
-public sealed record AchievementExportFile(string RelativePath, string AppId, int AchievementCount, string Json);
+public sealed record AchievementExportFile(
+    string RelativePath,
+    string AppId,
+    int AchievementCount,
+    string Json,
+    byte[]? BinaryContent = null);

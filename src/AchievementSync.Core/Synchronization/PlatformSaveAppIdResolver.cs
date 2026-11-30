@@ -1,5 +1,6 @@
 using AchievementSync.Core.Metadata;
 using AchievementSync.Core.Enabler;
+using AchievementSync.Core.Models;
 using AchievementSync.Core.Platforms;
 
 namespace AchievementSync.Core.Synchronization;
@@ -21,8 +22,8 @@ public static class PlatformSaveAppIdResolver
         ArgumentNullException.ThrowIfNull(resolver);
 
         var snapshotsByKey = snapshots
-            .GroupBy(snapshot => SnapshotKey(snapshot.Platform, snapshot.GameId), StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(group => group.Key, group => group.First(), StringComparer.OrdinalIgnoreCase);
+            .GroupBy(snapshot => SnapshotKey(snapshot.Platform, snapshot.GameId), StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.First(), StringComparer.Ordinal);
         var resolvedByFolder = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var titleLookups = 0;
 
@@ -33,12 +34,14 @@ public static class PlatformSaveAppIdResolver
         {
             cancellationToken.ThrowIfCancellationRequested();
             var segments = group.Key.Split('/');
-            if (segments.Length != 5
-                || !segments[0].Equals("AppID", StringComparison.Ordinal)
+            if (segments.Length < 4 || !segments[0].Equals("AppID", StringComparison.Ordinal)
                 || !segments[1].Equals("_platforms", StringComparison.Ordinal)) continue;
 
-            var platform = segments[2];
-            var gameId = segments[4];
+            var taggedSave = group.First();
+            var platform = taggedSave.NativePlatform ?? segments[2];
+            var gameId = taggedSave.NativeGameId
+                ?? (segments.Length == 5 ? segments[4] : string.Empty);
+            if (string.IsNullOrWhiteSpace(gameId)) continue;
             var key = SnapshotKey(platform, gameId);
             var snapshot = snapshotsByKey.GetValueOrDefault(key)
                 ?? new PlatformGameSnapshot(platform, gameId, IsOpaqueGameId(gameId) ? null : gameId,
@@ -72,7 +75,9 @@ public static class PlatformSaveAppIdResolver
             var suffix = save.RepoPath.StartsWith(currentPrefix, StringComparison.Ordinal)
                 ? save.RepoPath[currentPrefix.Length..]
                 : save.RelativePath.Replace(Path.DirectorySeparatorChar, '/').Replace(Path.AltDirectorySeparatorChar, '/');
-            var rootSegment = segments[3];
+            var rootSegment = segments.Length >= 5
+                ? segments[3]
+                : SaveFileDiscoverer.SanitizeRepositorySegment(save.NativePlatform ?? segments[2]);
             return save with
             {
                 AppId = appId,
@@ -83,7 +88,7 @@ public static class PlatformSaveAppIdResolver
     }
 
     private static string SnapshotKey(string platform, string gameId) =>
-        $"{SaveFileDiscoverer.SanitizeRepositorySegment(platform)}|{SaveFileDiscoverer.SanitizeRepositorySegment(gameId)}";
+        PlatformGameIdentity.CreateKey(platform, gameId);
 
     private static bool IsOpaqueGameId(string value) =>
         value.All(char.IsAsciiDigit)

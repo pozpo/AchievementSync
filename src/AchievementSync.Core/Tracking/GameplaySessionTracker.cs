@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AchievementSync.Core.Metadata;
+using AchievementSync.Core.Models;
 
 namespace AchievementSync.Core.Tracking;
 
@@ -91,7 +92,7 @@ public sealed class GameplaySessionTracker
         ArgumentNullException.ThrowIfNull(appIds);
         lock (_gate)
         {
-            var next = appIds.Where(AppIdValidator.IsValid).ToHashSet(StringComparer.Ordinal);
+            var next = appIds.Where(PlatformGameIdentity.IsTrackableIdentity).ToHashSet(StringComparer.Ordinal);
             var stoppedAt = nowUtc ?? DateTimeOffset.UtcNow;
             var changed = false;
             foreach (var removedAppId in _libraryAppIds.Except(next, StringComparer.Ordinal))
@@ -132,7 +133,7 @@ public sealed class GameplaySessionTracker
 
     public bool AddExecutable(string appId, string executablePath)
     {
-        if (!AppIdValidator.IsValid(appId) || !TryNormalizePath(executablePath, out var normalizedPath)) return false;
+        if (!PlatformGameIdentity.IsTrackableIdentity(appId) || !TryNormalizePath(executablePath, out var normalizedPath)) return false;
 
         lock (_gate)
         {
@@ -454,7 +455,7 @@ public sealed class GameplaySessionTracker
     }
 
     private bool TryGetGame(string appId, out PersistedGame game) =>
-        _state.Games.TryGetValue(appId, out game!) && AppIdValidator.IsValid(appId);
+        _state.Games.TryGetValue(appId, out game!) && PlatformGameIdentity.IsTrackableIdentity(appId);
 
     private PersistedGame GetOrCreateGame(string appId)
     {

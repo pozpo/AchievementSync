@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using System.Net.Http;
+using System.Security;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -17,8 +19,17 @@ public sealed record AchievementCatalogCacheUpdate(int GamesUpdated, int ImagesS
 /// </summary>
 public sealed class LocalAchievementCatalogCache
 {
-    private const int MaximumIconBytes = 4 * 1024 * 1024;
+    private const int MaximumIconBytes = 512 * 1024;
     private const int MaximumCatalogEntries = 5000;
+    private const long MaximumImageCacheBytesPerApp = 64L * 1024 * 1024;
+    private const long MaximumImageCacheBytesTotal = 1024L * 1024 * 1024;
+    private const int MaximumCachedImagesPerApp = 4096;
+    private const int MaximumCachedImagesTotal = 100_000;
+    private static readonly ConcurrentDictionary<string, Lazy<ImageCacheBudget>> ImageCacheBudgets = new(StringComparer.OrdinalIgnoreCase);
+    // A download that just failed is not retried for a while, so one unreachable icon cannot
+    // trigger a new network attempt on every scan, window open or catalog refresh.
+    private static readonly TimeSpan IconFailureCooldown = TimeSpan.FromMinutes(30);
+    private static readonly ConcurrentDictionary<string, DateTimeOffset> RecentIconFailures = new(StringComparer.OrdinalIgnoreCase);
     private static readonly HttpClient DefaultHttp = CreateHttpClient();
 
     private static HttpClient CreateHttpClient()
@@ -56,6 +67,8 @@ public sealed class LocalAchievementCatalogCache
         IReadOnlyList<DiscoveredAchievementFile> sourceFiles,
         CancellationToken cancellationToken = default)
     {
+        // Also trims caches left by older versions, even when this scan has no catalog sources.
+        _ = GetImageCacheBudget();
         var updated = 0;
         var images = 0;
         var failed = 0;
@@ -183,46 +196,86 @@ public sealed class LocalAchievementCatalogCache
         var appDirectory = Path.Combine(_metadataRoot, appId);
         var imageDirectory = Path.Combine(appDirectory, "images");
         Directory.CreateDirectory(imageDirectory);
+        var imageCacheBudget = GetImageCacheBudget();
 
+        // One icon per achievement (the earned icon). An icon this catalog already holds on disk is
+        // kept exactly as it is and is never downloaded or copied again; only achievements that have
+        // no usable icon yet fetch one. Identical icons are downloaded once and shared.
+        var entries = normalized.Achievements.Take(MaximumCatalogEntries).ToArray();
+        var existingIcons = GetExistingIcons(cachedFile, appDirectory);
+        var iconPaths = new string?[entries.Length];
+        var iconSources = new string?[entries.Length];
+        var pendingStores = new Dictionary<string, Task<string?>>(StringComparer.Ordinal);
         using var parallelism = new SemaphoreSlim(4, 4);
-        var iconTasks = normalized.Achievements.Take(MaximumCatalogEntries).Select(async achievement =>
+        for (var index = 0; index < entries.Length; index++)
         {
-            await parallelism.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
+            var achievement = entries[index];
+            if (existingIcons.TryGetValue(achievement.ApiName, out var existingIcon))
             {
-                var icon = await StoreIconAsync(appId, achievement.IconUri, imageDirectory, cancellationToken).ConfigureAwait(false);
-                var lockedIcon = await StoreIconAsync(appId, achievement.LockedIconUri, imageDirectory, cancellationToken).ConfigureAwait(false);
-                return new CachedIconPaths(icon, lockedIcon);
+                iconPaths[index] = existingIcon;
+                continue;
             }
-            finally { parallelism.Release(); }
-        }).ToArray();
-        var iconPaths = await Task.WhenAll(iconTasks).ConfigureAwait(false);
 
-        var rows = normalized.Achievements.Take(MaximumCatalogEntries).Select((achievement, index) => new AppCatalogAchievement(
+            var wantedIcon = string.IsNullOrWhiteSpace(achievement.IconUri) ? achievement.LockedIconUri : achievement.IconUri;
+            var canonicalIcon = CanonicalIconSource(appId, wantedIcon);
+            iconSources[index] = canonicalIcon;
+            if (canonicalIcon is not null && !pendingStores.ContainsKey(canonicalIcon))
+                pendingStores[canonicalIcon] = StoreIconLimitedAsync(
+                    appId, canonicalIcon, imageDirectory, imageCacheBudget, parallelism, cancellationToken);
+        }
+        await Task.WhenAll(pendingStores.Values).ConfigureAwait(false);
+        for (var index = 0; index < entries.Length; index++)
+        {
+            if (iconSources[index] is { } storedSource)
+                iconPaths[index] = await pendingStores[storedSource].ConfigureAwait(false);
+        }
+
+        var rows = entries.Select((achievement, index) => new AppCatalogAchievement(
             achievement.ApiName,
             AchievementIdentity.IsIdentifierLikeDisplayName(achievement.ApiName, achievement.DisplayName)
                 ? achievement.Description ?? AchievementIdentity.HumanizeApiName(achievement.ApiName)
                 : achievement.DisplayName,
             achievement.Description,
-            iconPaths[index].Icon,
+            iconPaths[index],
             achievement.IsHidden,
-            iconPaths[index].LockedIcon)).ToArray();
+            null)).ToArray();
         if (rows.Length == 0) return null;
 
-        Directory.CreateDirectory(appDirectory);
-        await AppCatalogFileStore.WriteAsync(CatalogPath(appId), new AppCatalogFile(
-            appId,
-            normalized.Title ?? cachedFile?.Name,
-            cachedFile?.AchievementsTotal,
-            cachedFile?.SteamMetadataCheckedAtUtc,
-            string.Equals(source, "steam-community", StringComparison.OrdinalIgnoreCase)
-                ? DateTimeOffset.UtcNow
-                : cachedFile?.CommunityFetchedAtUtc,
-            DateTimeOffset.UtcNow,
-            isComplete,
-            source,
-            effectiveDeclaredTotal,
-            rows), cancellationToken).ConfigureAwait(false);
+        // Write catalog.json only when something actually changed. A community refresh still
+        // re-stamps the file, but at most once a day.
+        var catalogName = normalized.Title ?? cachedFile?.Name;
+        var communityRefresh = string.Equals(source, "steam-community", StringComparison.OrdinalIgnoreCase);
+        var unchanged = cachedFile is not null
+            && cachedFile.IsComplete == isComplete
+            && cachedFile.DeclaredTotal == effectiveDeclaredTotal
+            && string.Equals(cachedFile.Name, catalogName, StringComparison.Ordinal)
+            && cachedFile.Achievements.SequenceEqual(rows)
+            && (!communityRefresh
+                || (cachedFile.CommunityFetchedAtUtc is { } lastFetched
+                    && DateTimeOffset.UtcNow - lastFetched < TimeSpan.FromDays(1)));
+        if (!unchanged)
+        {
+            Directory.CreateDirectory(appDirectory);
+            await AppCatalogFileStore.WriteAsync(CatalogPath(appId), new AppCatalogFile(
+                appId,
+                catalogName,
+                cachedFile?.AchievementsTotal,
+                cachedFile?.SteamMetadataCheckedAtUtc,
+                communityRefresh
+                    ? DateTimeOffset.UtcNow
+                    : cachedFile?.CommunityFetchedAtUtc,
+                DateTimeOffset.UtcNow,
+                isComplete,
+                source,
+                effectiveDeclaredTotal,
+                rows), cancellationToken).ConfigureAwait(false);
+        }
+        var referencedImages = rows.SelectMany(row => new[] { row.Icon, row.IconGray })
+            .Where(path => !string.IsNullOrWhiteSpace(path))
+            .Select(path => Path.GetFullPath(Path.Combine(imageDirectory,
+                Path.GetFileName(path!.Replace('/', Path.DirectorySeparatorChar)))))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        imageCacheBudget.RemoveUnreferencedImages(appId, imageDirectory, referencedImages);
         return LoadCatalog(appId);
     }
 
@@ -331,10 +384,68 @@ public sealed class LocalAchievementCatalogCache
         + (string.IsNullOrWhiteSpace(achievement.Description) ? 0 : 4)
         + (string.IsNullOrWhiteSpace(achievement.IconUri) ? 0 : 2));
 
+    private async Task<string?> StoreIconLimitedAsync(
+        string appId,
+        string icon,
+        string imageDirectory,
+        ImageCacheBudget imageCacheBudget,
+        SemaphoreSlim parallelism,
+        CancellationToken cancellationToken)
+    {
+        await parallelism.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await StoreIconAsync(appId, icon, imageDirectory, imageCacheBudget, cancellationToken).ConfigureAwait(false);
+        }
+        finally { parallelism.Release(); }
+    }
+
+    /// <summary>Icons this AppID's catalog.json already points at that exist on disk as valid images, by achievement name.</summary>
+    private static Dictionary<string, string> GetExistingIcons(AppCatalogFile? file, string appDirectory)
+    {
+        var icons = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (file is null) return icons;
+        foreach (var row in file.Achievements)
+        {
+            if (string.IsNullOrWhiteSpace(row.Name) || icons.ContainsKey(row.Name)) continue;
+            foreach (var candidate in new[] { row.Icon, row.IconGray })
+            {
+                if (string.IsNullOrWhiteSpace(candidate)) continue;
+                var fullPath = Path.Combine(appDirectory, candidate.Replace('/', Path.DirectorySeparatorChar));
+                if (!IsValidImageFile(fullPath)) continue;
+                icons[row.Name] = candidate;
+                break;
+            }
+        }
+
+        return icons;
+    }
+
+    /// <summary>
+    /// Puts every spelling of the same Steam icon (legacy or current path, any Steam host, or a bare
+    /// icon hash from the appcache) into one canonical form, so one icon is always one file.
+    /// Local files are returned unchanged.
+    /// </summary>
+    private static string? CanonicalIconSource(string appId, string? icon)
+    {
+        if (string.IsNullOrWhiteSpace(icon)) return null;
+        var trimmed = icon.Trim();
+        if (Uri.TryCreate(trimmed, UriKind.Absolute, out var absolute))
+        {
+            if (absolute.Scheme is "http" or "https")
+                return AchievementIconResolver.Resolve(trimmed, null, appId) ?? trimmed;
+            return trimmed;
+        }
+
+        if (Path.IsPathRooted(trimmed)) return trimmed;
+        return AchievementIconResolver.Resolve(trimmed, null, appId);
+    }
+
     private async Task<string?> StoreIconAsync(
         string appId,
         string? icon,
         string imageDirectory,
+        ImageCacheBudget imageCacheBudget,
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(icon)) return null;
@@ -344,6 +455,9 @@ public sealed class LocalAchievementCatalogCache
         string? localSource = uri?.IsFile == true ? uri.LocalPath : uri is null && Path.IsPathRooted(icon) ? icon : null;
         if (localSource is not null && !File.Exists(localSource)) return null;
         if (localSource is null && (uri is null || uri.Scheme != Uri.UriSchemeHttps)) return null;
+        if (localSource is not null
+            && TryGetImagePathRelativeToCache(localSource, imageDirectory) is { } cachedImage)
+            return IsValidImageFile(localSource) ? cachedImage : null;
 
         var extension = GetImageExtension(localSource ?? uri!.AbsolutePath);
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{appId}\n{icon}")))[..24].ToLowerInvariant();
@@ -352,11 +466,17 @@ public sealed class LocalAchievementCatalogCache
         if (File.Exists(destination))
         {
             if (IsValidImageFile(destination)) return relative;
+            imageCacheBudget.Forget(destination);
             try { File.Delete(destination); }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return null; }
         }
 
+        if (localSource is null
+            && RecentIconFailures.TryGetValue(destination, out var failedAt)
+            && DateTimeOffset.UtcNow - failedAt < IconFailureCooldown) return null;
+
         var temporary = destination + ".tmp-" + Guid.NewGuid().ToString("N");
+        var reserved = false;
         try
         {
             await using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None,
@@ -367,7 +487,9 @@ public sealed class LocalAchievementCatalogCache
                     await using var input = new FileStream(localSource, FileMode.Open, FileAccess.Read,
                         FileShare.ReadWrite | FileShare.Delete, 16 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
                     if (input.Length is <= 0 or > MaximumIconBytes) return null;
-                    await input.CopyToAsync(output, 16 * 1024, cancellationToken).ConfigureAwait(false);
+                    if (!imageCacheBudget.TryReserve(appId, destination, input.Length)) return null;
+                    reserved = true;
+                    if (!await CopyImageWithinLimitAsync(input, output, cancellationToken).ConfigureAwait(false)) return null;
                 }
                 else
                 {
@@ -377,7 +499,13 @@ public sealed class LocalAchievementCatalogCache
                         imageBytes = await TryDownloadImageAsync(downloadUri, cancellationToken).ConfigureAwait(false);
                         if (imageBytes is not null) break;
                     }
-                    if (imageBytes is null) return null;
+                    if (imageBytes is null)
+                    {
+                        RecentIconFailures[destination] = DateTimeOffset.UtcNow;
+                        return null;
+                    }
+                    if (!imageCacheBudget.TryReserve(appId, destination, imageBytes.Length)) return null;
+                    reserved = true;
                     await output.WriteAsync(imageBytes, cancellationToken).ConfigureAwait(false);
                 }
 
@@ -385,11 +513,18 @@ public sealed class LocalAchievementCatalogCache
                 output.Flush(flushToDisk: true);
             }
 
-            if (!IsValidImageFile(temporary)) return null;
+            if (!IsValidImageFile(temporary))
+            {
+                if (localSource is null) RecentIconFailures[destination] = DateTimeOffset.UtcNow;
+                return null;
+            }
 
             // Close the exclusive temporary-file handle before renaming; Windows
             // rejects moving a file that is still open with FileShare.None.
             File.Move(temporary, destination, overwrite: true);
+            imageCacheBudget.Commit(destination);
+            reserved = false;
+            RecentIconFailures.TryRemove(destination, out _);
             return relative;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -403,6 +538,7 @@ public sealed class LocalAchievementCatalogCache
         }
         finally
         {
+            if (reserved) imageCacheBudget.Release(destination);
             try { if (File.Exists(temporary)) File.Delete(temporary); }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
         }
@@ -412,6 +548,40 @@ public sealed class LocalAchievementCatalogCache
     {
         var extension = Path.GetExtension(path).ToLowerInvariant();
         return extension is ".png" or ".jpg" or ".jpeg" or ".webp" or ".bmp" or ".gif" ? extension : ".img";
+    }
+
+    private static async Task<bool> CopyImageWithinLimitAsync(
+        Stream input,
+        Stream output,
+        CancellationToken cancellationToken)
+    {
+        var buffer = new byte[16 * 1024];
+        int read;
+        while ((read = await input.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
+        {
+            if (output.Length + read > MaximumIconBytes) return false;
+            await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+        }
+        return output.Length > 0;
+    }
+
+    private static string? TryGetImagePathRelativeToCache(string path, string imageDirectory)
+    {
+        try
+        {
+            var fullPath = Path.GetFullPath(path);
+            var fullImageDirectory = Path.GetFullPath(imageDirectory);
+            var relative = Path.GetRelativePath(fullImageDirectory, fullPath);
+            if (Path.IsPathRooted(relative)
+                || relative.Equals("..", StringComparison.Ordinal)
+                || relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal)
+                || relative.StartsWith(".." + Path.AltDirectorySeparatorChar, StringComparison.Ordinal)) return null;
+            return "images/" + relative.Replace(Path.DirectorySeparatorChar, '/');
+        }
+        catch (Exception exception) when (exception is ArgumentException or IOException or NotSupportedException or SecurityException)
+        {
+            return null;
+        }
     }
 
     private static bool IsKnownSteamIconHost(string host) =>
@@ -585,6 +755,13 @@ public sealed class LocalAchievementCatalogCache
 
     private string CatalogPath(string appId) => Path.Combine(_metadataRoot, appId, "catalog.json");
 
+    private ImageCacheBudget GetImageCacheBudget()
+    {
+        var root = Path.GetFullPath(_metadataRoot);
+        return ImageCacheBudgets.GetOrAdd(root, static path =>
+            new Lazy<ImageCacheBudget>(() => new ImageCacheBudget(path), LazyThreadSafetyMode.ExecutionAndPublication)).Value;
+    }
+
     private int CountImages(string appId)
     {
         var directory = Path.Combine(_metadataRoot, appId, "images");
@@ -592,5 +769,224 @@ public sealed class LocalAchievementCatalogCache
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return 0; }
     }
 
-    private sealed record CachedIconPaths(string? Icon, string? LockedIcon);
+    /// <summary>Tracks and bounds the persistent achievement artwork cache on disk.</summary>
+    private sealed class ImageCacheBudget
+    {
+        private readonly object _gate = new();
+        private readonly string _metadataRoot;
+        private readonly Dictionary<string, CachedImage> _images = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, (string AppId, long Bytes)> _reservations = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, long> _appBytes = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, int> _appCounts = new(StringComparer.Ordinal);
+        private long _totalBytes;
+
+        public ImageCacheBudget(string metadataRoot)
+        {
+            _metadataRoot = metadataRoot;
+            LoadExistingImages();
+            TrimToLimits();
+        }
+
+        public bool TryReserve(string appId, string path, long bytes)
+        {
+            if (bytes is <= 0 or > MaximumIconBytes) return false;
+            var fullPath = Path.GetFullPath(path);
+            lock (_gate)
+            {
+                if (_images.ContainsKey(fullPath) || _reservations.ContainsKey(fullPath) || File.Exists(fullPath)) return false;
+                var appBytes = _appBytes.GetValueOrDefault(appId);
+                var appCount = _appCounts.GetValueOrDefault(appId);
+                while (appBytes + bytes > MaximumImageCacheBytesPerApp || appCount >= MaximumCachedImagesPerApp)
+                {
+                    if (!DeleteOldestManagedImage(appId)) return false;
+                    appBytes = _appBytes.GetValueOrDefault(appId);
+                    appCount = _appCounts.GetValueOrDefault(appId);
+                }
+                while (_totalBytes + bytes > MaximumImageCacheBytesTotal
+                       || _images.Count + _reservations.Count >= MaximumCachedImagesTotal)
+                    if (!DeleteOldestManagedImage(null)) return false;
+
+                _reservations[fullPath] = (appId, bytes);
+                _appBytes[appId] = appBytes + bytes;
+                _appCounts[appId] = appCount + 1;
+                _totalBytes += bytes;
+                return true;
+            }
+        }
+
+        public void Commit(string path)
+        {
+            var fullPath = Path.GetFullPath(path);
+            lock (_gate)
+            {
+                if (!_reservations.Remove(fullPath, out var reservation)) return;
+                var writeTime = File.Exists(fullPath) ? File.GetLastWriteTimeUtc(fullPath) : DateTime.UtcNow;
+                _images[fullPath] = new CachedImage(reservation.AppId, reservation.Bytes, writeTime, IsManagedImagePath(fullPath));
+            }
+        }
+
+        public void Release(string path)
+        {
+            var fullPath = Path.GetFullPath(path);
+            lock (_gate)
+            {
+                if (_reservations.Remove(fullPath, out var reservation)) RemoveUsage(reservation.AppId, reservation.Bytes);
+            }
+        }
+
+        public void Forget(string path)
+        {
+            var fullPath = Path.GetFullPath(path);
+            lock (_gate)
+            {
+                if (_images.Remove(fullPath, out var image)) RemoveUsage(image.AppId, image.Bytes);
+            }
+        }
+
+        public void RemoveUnreferencedImages(string appId, string imageDirectory, IReadOnlySet<string> referencedPaths)
+        {
+            var directory = Path.GetFullPath(imageDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                + Path.DirectorySeparatorChar;
+            lock (_gate)
+            {
+                var stalePaths = _images.Where(pair => pair.Value.AppId == appId
+                                                       && pair.Value.Managed
+                                                       && pair.Key.StartsWith(directory, StringComparison.OrdinalIgnoreCase)
+                                                       && !referencedPaths.Contains(pair.Key))
+                    .Select(pair => pair.Key).ToArray();
+                foreach (var path in stalePaths) DeleteImage(path);
+            }
+        }
+
+        private void LoadExistingImages()
+        {
+            if (!Directory.Exists(_metadataRoot)) return;
+            try
+            {
+                foreach (var appDirectory in Directory.EnumerateDirectories(_metadataRoot, "*", SearchOption.TopDirectoryOnly))
+                {
+                    var appId = Path.GetFileName(appDirectory);
+                    if (!AppIdValidator.IsValid(appId)) continue;
+                    var imagesDirectory = Path.Combine(appDirectory, "images");
+                    if (!Directory.Exists(imagesDirectory)) continue;
+                    foreach (var path in Directory.EnumerateFiles(imagesDirectory, "*", SearchOption.TopDirectoryOnly))
+                    {
+                        try
+                        {
+                            var info = new FileInfo(path);
+                            if (!info.Exists) continue;
+                            if (IsTemporaryImagePath(path))
+                            {
+                                if (DateTime.UtcNow - info.LastWriteTimeUtc > TimeSpan.FromHours(1)) info.Delete();
+                                continue;
+                            }
+                            if (IsManagedImagePath(path) && (info.Length < 12 || info.Length > MaximumIconBytes))
+                            {
+                                try
+                                {
+                                    info.Delete();
+                                    continue;
+                                }
+                                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or SecurityException)
+                                {
+                                    // Keep undeletable files in the budget so they block further growth.
+                                }
+                            }
+                            _images[Path.GetFullPath(path)] = new CachedImage(appId, info.Length, info.LastWriteTimeUtc,
+                                IsManagedImagePath(path));
+                            _appBytes[appId] = _appBytes.GetValueOrDefault(appId) + info.Length;
+                            _appCounts[appId] = _appCounts.GetValueOrDefault(appId) + 1;
+                            _totalBytes += info.Length;
+                        }
+                        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
+                                                           or ArgumentException or SecurityException) { }
+                    }
+                    var catalogPath = Path.Combine(appDirectory, "catalog.json");
+                    var catalog = AppCatalogFileStore.Read(catalogPath, appId);
+                    if (!File.Exists(catalogPath) || catalog is not null)
+                    {
+                        // One icon per achievement: grey icons left by older versions are no longer referenced.
+                        var referencedPaths = (catalog?.Achievements ?? [])
+                            .Select(row => row.Icon ?? row.IconGray)
+                            .Where(icon => !string.IsNullOrWhiteSpace(icon))
+                            .Select(icon => Path.GetFullPath(Path.Combine(appDirectory,
+                                icon!.Replace('/', Path.DirectorySeparatorChar))))
+                            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                        RemoveUnreferencedImages(appId, imagesDirectory, referencedPaths);
+                    }
+                }
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or SecurityException) { }
+        }
+
+        private void TrimToLimits()
+        {
+            lock (_gate)
+            {
+                foreach (var appId in _appBytes.Keys.ToArray())
+                {
+                    var appImages = _images.Where(pair => pair.Value.AppId == appId && pair.Value.Managed)
+                        .OrderBy(pair => pair.Value.LastWriteUtc).Select(pair => pair.Key).ToArray();
+                    foreach (var path in appImages)
+                    {
+                        if (_appBytes.GetValueOrDefault(appId) <= MaximumImageCacheBytesPerApp
+                            && _appCounts.GetValueOrDefault(appId) <= MaximumCachedImagesPerApp) break;
+                        DeleteImage(path);
+                    }
+                }
+
+                var oldestImages = _images.Where(pair => pair.Value.Managed)
+                    .OrderBy(pair => pair.Value.LastWriteUtc).Select(pair => pair.Key).ToArray();
+                foreach (var path in oldestImages)
+                {
+                    if (_totalBytes <= MaximumImageCacheBytesTotal && _images.Count <= MaximumCachedImagesTotal) break;
+                    DeleteImage(path);
+                }
+            }
+        }
+
+        private bool DeleteOldestManagedImage(string? appId)
+        {
+            var oldest = _images.Where(pair => pair.Value.Managed
+                                               && (appId is null || pair.Value.AppId == appId))
+                .OrderBy(pair => pair.Value.LastWriteUtc).Select(pair => pair.Key).FirstOrDefault();
+            return oldest is not null && DeleteImage(oldest);
+        }
+
+        private bool DeleteImage(string path)
+        {
+            if (!_images.TryGetValue(path, out var image)) return false;
+            try
+            {
+                if (File.Exists(path)) File.Delete(path);
+                _images.Remove(path);
+                RemoveUsage(image.AppId, image.Bytes);
+                return true;
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or SecurityException)
+            {
+                return false;
+            }
+        }
+
+        private void RemoveUsage(string appId, long bytes)
+        {
+            _totalBytes = Math.Max(0, _totalBytes - bytes);
+            _appBytes[appId] = Math.Max(0, _appBytes.GetValueOrDefault(appId) - bytes);
+            _appCounts[appId] = Math.Max(0, _appCounts.GetValueOrDefault(appId) - 1);
+        }
+
+        private static bool IsTemporaryImagePath(string path) =>
+            Path.GetFileName(path).Contains(".tmp-", StringComparison.OrdinalIgnoreCase);
+
+        private static bool IsManagedImagePath(string path)
+        {
+            var extension = Path.GetExtension(path);
+            if (extension is not (".png" or ".jpg" or ".jpeg" or ".webp" or ".bmp" or ".gif" or ".img")) return false;
+            var name = Path.GetFileNameWithoutExtension(path);
+            return name.Length == 24 && name.All(Uri.IsHexDigit);
+        }
+
+        private sealed record CachedImage(string AppId, long Bytes, DateTime LastWriteUtc, bool Managed);
+    }
 }

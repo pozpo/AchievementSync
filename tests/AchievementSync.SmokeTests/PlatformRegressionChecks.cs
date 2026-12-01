@@ -4,6 +4,7 @@ using System.Net;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
+using AchievementSync.Core.Models;
 using AchievementSync.Core.Platforms;
 using AchievementSync.Core.Scanning.PlatformAdapters;
 using AchievementSync.Core.Synchronization;
@@ -80,30 +81,41 @@ static class PlatformRegressionChecks
                 EarnedTimeUnix: 1700000200, IconPath: "images/earned.png"),
             new PlatformAchievement("ACH_STATE_UNKNOWN", Name: "Pending", Earned: false, EarnedKnown: false)
         ]);
-        await store.SaveAsync([snapshot]);
-        var directory = store.DirectoryFor("gog", "product:42", "Fixture Game");
-        await store.SaveAsync([snapshot with
+        var nativeWrite = await store.SaveAsync([snapshot]);
+        var cached = await store.LoadCachedSnapshotsAsync();
+        var inMemory = PlatformSnapshotStore.MergeSnapshots([snapshot, snapshot with
         {
             Achievements = [snapshot.Achievements[0] with { Earned = false, EarnedTimeUnix = 0 }]
         }]);
-        using var localStates = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(directory, "achievements.json")));
-        using var definitions = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(directory, "achievement-definitions.json")));
-        using var info = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(directory, "game-info.json")));
-        var restoredCache = await new PlatformSnapshotStore(Path.Combine(root, "metadata")).LoadCachedSnapshotsAsync();
-        var restoredGame = restoredCache.SingleOrDefault(item => item.GameId == "product:42");
-        check(directory.Contains("metadata_platforms", StringComparison.OrdinalIgnoreCase)
-            && localStates.RootElement.GetProperty("ACH_LOCAL").GetProperty("earned").GetBoolean()
-            && !localStates.RootElement.TryGetProperty("ACH_STATE_UNKNOWN", out _)
-            && definitions.RootElement.EnumerateArray().Any(item => item.GetProperty("id").GetString() == "ACH_STATE_UNKNOWN")
-            && info.RootElement.GetProperty("gameId").GetString() == "product:42"
-            && info.RootElement.GetProperty("title").GetString() == "Fixture Game"
-            && restoredGame?.Achievements.Single(item => item.Id == "ACH_LOCAL") is { Earned: true, EarnedKnown: true }
-            && restoredGame.Achievements.Single(item => item.Id == "ACH_STATE_UNKNOWN").EarnedKnown == false
+        var nativeProfile = new LocalMetadataGameLibrary(Path.Combine(root, "metadata"))
+            .MergeProfiles([], [snapshot]).Single();
+        var rejectsNativeDirectory = false;
+        try { _ = store.DirectoryFor("gog", "product:42", "Fixture Game"); }
+        catch (ArgumentException) { rejectsNativeDirectory = true; }
+        check(nativeWrite.GamesWritten == 0 && nativeWrite.FilesWritten == 0 && cached.Count == 0
+            && !Directory.Exists(Path.Combine(root, "metadata"))
+            && rejectsNativeDirectory
+            && inMemory.Single().Achievements.Single(item => item.Id == "ACH_LOCAL").Earned
+            && nativeProfile.Identity == PlatformGameIdentity.CreateKey("gog", "product:42")
+            && nativeProfile.Achievements.Single(item => item.ApiName == "ACH_STATE_UNKNOWN").IsUnlocked is null
             && File.ReadAllText(source) == "original achievement source",
-            "unmapped source data survives restart by platform and native identity with separate definitions, preserving unlocks and source files");
-        var sameTitleOtherGame = store.DirectoryFor("gog", "product/43", "Fixture Game");
-        check(!string.Equals(directory, sameTitleOtherGame, StringComparison.OrdinalIgnoreCase),
-            "same-title platform games with different native IDs receive separate local export folders");
+            "native sources stay read-only and session-only while in-memory merging preserves confirmed unlocks");
+
+        var storeSteamSnapshot = new PlatformGameSnapshot("steam", "730", "Fixture Steam Game", "steam://fixture", [
+            new PlatformAchievement("Defeat_Mantis", Earned: true, EarnedTimeUnix: 1754144765),
+            new PlatformAchievement("Obtain_Archetype", Earned: false, EarnedKnown: true)
+        ]);
+        var steamWrite = await store.SaveAsync([storeSteamSnapshot]);
+        using var localStates = JsonDocument.Parse(await File.ReadAllTextAsync(
+            Path.Combine(root, "metadata", "730", "achievements.json")));
+        var lockedState = localStates.RootElement.GetProperty("Obtain_Archetype");
+        check(steamWrite.GamesWritten == 1
+            && store.DirectoryFor("steam", "730") == Path.Combine(root, "metadata", "730")
+            && localStates.RootElement.GetProperty("Defeat_Mantis").GetProperty("earned").GetBoolean()
+            && localStates.RootElement.GetProperty("Defeat_Mantis").GetProperty("earned_time").GetInt64() == 1754144765
+            && lockedState.GetProperty("earned").ValueKind == JsonValueKind.False
+            && lockedState.GetProperty("earned_time").GetInt64() == 0,
+            "verified Steam snapshots write the exact AppID JSON contract with boolean states and Unix-second times");
     }
 
     private static string WriteText(string path, string text)

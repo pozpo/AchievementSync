@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using AchievementSync.Core.Models;
 
 namespace AchievementSync.Core.Metadata;
@@ -23,7 +24,8 @@ public sealed record AppCatalogAchievement(
     string? Description,
     string? Icon,
     bool Hidden,
-    string? IconGray);
+    // Kept only so catalogs written by older versions still load. New catalogs hold one icon per achievement.
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? IconGray);
 
 public static class AppCatalogFileStore
 {
@@ -175,7 +177,9 @@ public static class AppCatalogFileStore
 public static class AppMetadataLayout
 {
     private static readonly string[] LegacyAppFiles =
-    ["steam.json", "catalog-state.json", "steam-community-catalog.json", "platform-info.json"];
+    ["steam.json", "catalog-state.json", "steam-community-catalog.json", "platform-info.json",
+     // Local copies of these two were write-only; catalog.json and achievements.json replace them.
+     "game-info.json", "achievement-definitions.json"];
 
     public static void RemoveLegacyFiles(string metadataRoot, string appId)
     {

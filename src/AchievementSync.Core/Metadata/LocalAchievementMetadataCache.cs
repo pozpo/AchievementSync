@@ -68,6 +68,7 @@ public sealed class LocalAchievementMetadataCache(string? rootDirectory = null)
             var profileCandidates = appGroup
                 .Where(file => file.ParsedSuccessfully
                     && (string.Equals(file.FileName, "achievements.json", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(file.FileName, "achievement.ini", StringComparison.OrdinalIgnoreCase)
                         || string.Equals(file.FileName, "achievements.ini", StringComparison.OrdinalIgnoreCase)
                         || string.Equals(file.FileName, "achiev.ini", StringComparison.OrdinalIgnoreCase)))
                 .OrderByDescending(file => file.LastWriteTimeUtc)

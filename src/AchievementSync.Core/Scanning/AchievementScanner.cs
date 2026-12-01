@@ -10,6 +10,7 @@ public sealed class AchievementScanner
     {
         "achievements.json",
         "game-info.json",
+        "achievement.ini",
         "achievements.ini",
         "achiev.ini"
     };
@@ -262,7 +263,9 @@ public sealed class AchievementScanner
 
     private static bool IsSteamAppIdFolderLocation(string locationId) => locationId.Trim().ToLowerInvariant() is
         "steam-public-root" or "steam-codex-public" or "steam-rune-public" or "goldberg-steam" or "gse"
-        or "steam-codex-appdata" or "achievement-watcher-data" or "achievement-watcher-user" or "programdata-steam";
+        or "steam-codex-appdata" or "achievement-watcher-data" or "achievement-watcher-user" or "programdata-steam"
+        or "onlinefix-public" or "empress-public" or "empress-public-root" or "empress-public-user-root"
+        or "empress" or "smartsteamemu" or "skidrow" or "creamapi";
 
     private static bool IsWithinRoot(string root, string path)
     {

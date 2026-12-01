@@ -105,6 +105,14 @@ public sealed class SteamAppIdResolver
             }
         }
 
+        // Platform adapters and restored platform metadata may carry a previously verified mapping.
+        if (resolvedAppId is null && AppIdValidator.IsValid(snapshot.ResolvedSteamAppId))
+        {
+            resolvedAppId = snapshot.ResolvedSteamAppId;
+            confidence = SteamMappingConfidence.High;
+            reason = "Verified Steam AppID carried by platform source";
+        }
+
         // 2. Direct Steam AppID.
         if (resolvedAppId is null
             && platform.Equals("steam", StringComparison.OrdinalIgnoreCase)

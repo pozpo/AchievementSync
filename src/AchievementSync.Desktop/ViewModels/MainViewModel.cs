@@ -173,7 +173,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     {
         _enableDiagnostics = enableDiagnostics;
         _settings = settings ?? _settingsStore.Load();
+        if (string.IsNullOrWhiteSpace(_settings.GitHubOwner)) _settings.GitHubOwner = "pozpo";
+        if (string.IsNullOrWhiteSpace(_settings.GitHubRepository)) _settings.GitHubRepository = "achievement-viewer";
+        if (string.IsNullOrWhiteSpace(_settings.GitHubBranch)) _settings.GitHubBranch = "user";
         _settings.ConfiguredGameSources ??= [];
+        _settings.ConfiguredGameSources = _settings.ConfiguredGameSources.Where(HasConfiguredGameSourceData).ToList();
         if (_settings.AutoBackupSavesAfterPlaytime)
             _backupStatus = "Automatic save backup is enabled. Saves are uploaded only when a tracked play session ends.";
         MigrateLegacyPlatformCredentials();
@@ -218,9 +222,16 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
         PlatformStatuses = _platformScanService.Adapters.Select(adapter =>
         {
-            var configured = adapter.IsConfiguredFor(_platformSourceOptions);
+            var configuredSources = _settings.ConfiguredGameSources.Where(source =>
+                string.Equals(source.Platform, adapter.Platform, StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrWhiteSpace(source.SourcePath)).ToArray();
+            var adapterAvailable = adapter.IsConfiguredFor(_platformSourceOptions);
+            var configured = adapterAvailable || configuredSources.Length > 0;
+            var available = adapterAvailable || configuredSources.Any(source =>
+                Directory.Exists(Environment.ExpandEnvironmentVariables(source.SourcePath)));
             return new PlatformRunStatus(adapter.Platform, adapter.DisplayName, configured, adapter.ConfigurationHint,
-                0, configured ? "Ready to scan" : "Not configured");
+                0, configured ? available ? "Ready to scan" : "Configured source is unavailable" : "Unavailable",
+                IsAvailable: available);
         }).ToArray();
 
         PlatformSourceEntries = new ObservableCollection<PlatformSourceRootViewModel>(
@@ -1164,14 +1175,14 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 PlatformStatuses = PlatformStatuses.Select(item =>
                     updatedStatuses.TryGetValue(item.Platform, out var updated) ? updated : item).ToArray();
             }
-            if (startupPlatformReport.GamesConverted > 0)
-                AppLog.Info($"Platform startup import wrote {startupPlatformReport.FilesWritten} metadata file(s) for {startupPlatformReport.GamesConverted} game(s).");
+            if (startupPlatformReport.Snapshots.Count > 0)
+                AppLog.Info($"Platform startup scan read {startupPlatformReport.Snapshots.Count} snapshot(s); {startupPlatformReport.FilesWritten} verified Steam metadata file(s) were written.");
             if (startupPlatformReport.Snapshots.Count > 0)
             {
                 PersistDiscoveredConfiguredGameIds(startupPlatformReport.Snapshots);
                 await MergePlatformSnapshotsToCanonicalMetadataAsync(startupPlatformReport.Snapshots);
             }
-            _platformSnapshots = await _platformScanService.LoadCachedSnapshotsAsync();
+            _platformSnapshots = PlatformSnapshotStore.MergeSnapshots(startupPlatformReport.Snapshots);
 
             var cacheUpdate = await Task.Run(() => _localMetadataCache.UpdateAsync(result.SourceFiles, _platformAdapters));
             if (cacheUpdate.UpdatedFiles > 0 || cacheUpdate.FailedFiles > 0)
@@ -1930,10 +1941,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         try
         {
             var platformReport = await _platformScanService.ScanAsync(options, cancellationToken: cancellationToken).ConfigureAwait(false);
+            snapshots.AddRange(_platformSnapshots);
             snapshots.AddRange(platformReport.Snapshots);
             if (platformReport.Messages.Count > 0)
                 failures.AddRange(platformReport.Messages.Take(12));
-            snapshots.AddRange(await _platformScanService.LoadCachedSnapshotsAsync(cancellationToken).ConfigureAwait(false));
+            snapshots = PlatformSnapshotStore.MergeSnapshots(snapshots).ToList();
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -1967,7 +1979,13 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             .Where(file => MetadataAchievementExportPlanner.ContainsUnlockedAchievement(file.Json))
             .Select(file => file.AppId)
             .ToHashSet(StringComparer.Ordinal);
+        var steamMappedNativeIdentities = plan.Resolutions
+            .Where(resolution => AppIdValidator.IsValid(resolution.ResolvedSteamAppId)
+                && resolution.Confidence is SteamMappingConfidence.Exact or SteamMappingConfidence.High or SteamMappingConfidence.Override)
+            .Select(resolution => PlatformGameIdentity.CreateKey(resolution.Platform, resolution.SourceGameId))
+            .ToHashSet(StringComparer.Ordinal);
         var nativeSnapshots = snapshots.Where(snapshot => !snapshot.Platform.Equals("steam", StringComparison.OrdinalIgnoreCase)
+                && !steamMappedNativeIdentities.Contains(PlatformGameIdentity.CreateKey(snapshot.Platform, snapshot.GameId))
                 && (onlyAppId is null || string.Equals(
                     PlatformGameIdentity.CreateKey(snapshot.Platform, snapshot.GameId), onlyAppId, StringComparison.Ordinal)))
             .GroupBy(snapshot => PlatformGameIdentity.CreateKey(snapshot.Platform, snapshot.GameId), StringComparer.Ordinal)
@@ -2317,11 +2335,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         PlatformSourceOptions sourceOptions, CancellationToken cancellationToken)
     {
         var report = await _platformScanService.ScanAsync(sourceOptions, SaveBackupAdapterPlatforms, cancellationToken);
-        var cached = await _platformScanService.LoadCachedSnapshotsAsync(cancellationToken);
-        return report.Snapshots.Concat(cached)
+        return PlatformSnapshotStore.MergeSnapshots(report.Snapshots.Concat(_platformSnapshots))
             .Where(snapshot => SaveBackupAdapterPlatforms.Contains(snapshot.Platform))
-            .GroupBy(snapshot => PlatformGameIdentity.CreateKey(snapshot.Platform, snapshot.GameId), StringComparer.Ordinal)
-            .Select(group => group.First())
             .ToArray();
     }
 
@@ -2546,7 +2561,6 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             }
 
             var totalFiles = plans.Sum(plan => plan.Saves.Count)
-                + plans.Sum(plan => plan.NativeArtwork.Count)
                 + plans.Count(plan => !string.IsNullOrWhiteSpace(plan.AchievementsJson))
                 + plans.Sum(plan => new[]
                 {
@@ -2556,7 +2570,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 }.Count(value => !string.IsNullOrWhiteSpace(value)));
             var confirmation = MessageBox.Show(
                 $"Restore {totalFiles:N0} file(s) for {plans.Count:N0} game(s) from {GitHubOwner}/{GitHubRepository} (branch {GitHubBranch})?\n\n" +
-                "Native platform metadata, achievement definitions, progress and artwork will be restored to the local platform cache. Missing save files will be restored to configured locations. Missing Steam achievements will be restored to the local metadata cache and, when recorded, their original source location. Existing files will be kept.",
+                "Native achievement metadata will be held in memory for this session; configured sources are read again on the next scan. Missing save files will be restored to configured locations. Missing Steam achievements will be restored to the local AppID metadata folder and, when recorded, their original source location. Existing files will be kept.",
                 "Confirm restore",
                 MessageBoxButton.YesNo,
                 MessageBoxImage.Warning);
@@ -2575,7 +2589,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                     restoreIssues++;
                     RestoreResults.Add($"{plan.AppId} — {issue}");
                 }
-                foreach (var save in plan.Saves.Concat(plan.NativeArtwork))
+                foreach (var save in plan.Saves)
                 {
                     try
                     {
@@ -2617,8 +2631,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 }
             }
 
-            // Restore viewer-compatible achievement state into the same cache consumed by the Game Library.
-            // Also recreate the recorded original file when this repository has a source mapping.
+            // Native metadata is session-only. Do not create a local platform cache or modify its source files.
+            var restoredNativeSnapshots = new List<PlatformGameSnapshot>();
             foreach (var plan in plans)
             {
                 if (PlatformGameIdentity.IsValidKey(plan.AppId)
@@ -2628,15 +2642,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                     try
                     {
                         var snapshot = BuildRestoredNativeSnapshot(plan);
-                        var write = await _platformScanService.SaveRestoredSnapshotAsync(snapshot);
-                        if (write.Failed > 0)
-                            throw new IOException("The restored native platform snapshot could not be written to the local cache.");
-                        restored++;
-                        RestoreResults.Add($"{plan.AppId} — restored native game metadata and achievement definitions to the local library cache");
+                        restoredNativeSnapshots.Add(snapshot);
+                        RestoreResults.Add($"{plan.AppId} — loaded native metadata for this session; scan the configured source to refresh it");
                         continue;
                     }
-                    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException
-                                                       or JsonException or InvalidDataException)
+                    catch (Exception exception) when (exception is ArgumentException or JsonException or InvalidDataException)
                     {
                         failedRestore++;
                         RestoreResults.Add($"{plan.AppId} — native metadata restore failed: {exception.Message}");
@@ -2699,9 +2709,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
             RestoreStatus = $"Restore complete: {restored:N0} file(s) restored, {failedRestore:N0} failed"
                 + (restoreIssues == 0 ? "." : $", {restoreIssues:N0} issue(s) need attention.");
+            if (restoredNativeSnapshots.Count > 0)
+                _platformSnapshots = PlatformSnapshotStore.MergeSnapshots(_platformSnapshots.Concat(restoredNativeSnapshots));
             if (plans.Any(plan => PlatformGameIdentity.IsValidKey(plan.AppId)))
             {
-                _platformSnapshots = await _platformScanService.LoadCachedSnapshotsAsync();
                 await RefreshLibraryProgressFromMetadataAsync();
             }
             if (restoredAchievementIds.Count > 0)
@@ -2750,8 +2761,6 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             || !string.Equals(identity, PlatformGameIdentity.CreateKey(platform, nativeGameId), StringComparison.Ordinal))
             throw new InvalidDataException("The native game identity in this backup is inconsistent.");
 
-        var gameSegment = PlatformGameIdentity.CreateRepositorySegment(platform, nativeGameId);
-        var artworkDirectory = Path.Combine(MetadataRoot, "_platforms", platform, gameSegment, "artwork");
         var definitions = JsonSerializer.Deserialize<PlatformAchievementDefinition[]>(
             plan.NativeAchievementDefinitionsJson!, new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? [];
         Dictionary<string, PlatformAchievementState> states;
@@ -2768,15 +2777,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
         string? LocalArtwork(string? path)
         {
-            if (string.IsNullOrWhiteSpace(path)) return null;
-            if (Uri.TryCreate(path, UriKind.Absolute, out var uri))
-                return uri.Scheme is "http" or "https" ? uri.AbsoluteUri : null;
-            if (!path.StartsWith("artwork/", StringComparison.Ordinal)) return null;
-            var fileName = path["artwork/".Length..];
-            if (string.IsNullOrWhiteSpace(fileName) || fileName.Contains('/') || fileName.Contains('\\')
-                || fileName is "." or "..") return null;
-            var local = Path.Combine(artworkDirectory, fileName);
-            return File.Exists(local) ? local : null;
+            return Uri.TryCreate(path, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https"
+                ? uri.AbsoluteUri
+                : null;
         }
 
         var achievements = definitions.Where(item => !string.IsNullOrWhiteSpace(item.Id))
@@ -2809,7 +2812,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         var sourcePath = !string.IsNullOrWhiteSpace(recordedSourcePath)
             && (File.Exists(recordedSourcePath) || Directory.Exists(recordedSourcePath))
                 ? recordedSourcePath
-                : $"local-cache://github-restored/{platform}/{gameSegment}";
+                : $"session://github-restored/{platform}/{PlatformGameIdentity.CreateRepositorySegment(platform, nativeGameId)}";
         var installPath = configuredSource?.InstallPath;
         if (string.IsNullOrWhiteSpace(installPath)) installPath = ReadRestorePath(restoration, "installPath");
         var savePath = configuredSource?.SavePath;
@@ -3232,7 +3235,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 PersistDiscoveredConfiguredGameIds(report.Snapshots);
                 await MergePlatformSnapshotsToCanonicalMetadataAsync(report.Snapshots);
             }
-            _platformSnapshots = await _platformScanService.LoadCachedSnapshotsAsync();
+            _platformSnapshots = PlatformSnapshotStore.MergeSnapshots(_platformSnapshots.Concat(report.Snapshots));
             if (report.Platforms.Count > 0)
             {
                 var updated = report.Platforms.ToDictionary(item => item.Platform, StringComparer.OrdinalIgnoreCase);
@@ -3488,7 +3491,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     private void RemoveConfiguredGameSource(ConfiguredPlatformGameSourceViewModel? source)
     {
         if (source is null || !ConfiguredGameSources.Remove(source)) return;
-        _settings.ConfiguredGameSources = ConfiguredGameSources.Select(item => item.ToModel()).ToList();
+        _settings.ConfiguredGameSources = ConfiguredGameSources.Select(item => item.ToModel())
+            .Where(HasConfiguredGameSourceData).ToList();
         SaveSettings();
         _platformSourceOptions = BuildPlatformSourceOptions();
         RefreshPlatformStatuses();
@@ -3501,13 +3505,20 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         var model = source.ToModel();
         if (string.IsNullOrWhiteSpace(model.Platform)) return;
         _settings.ConfiguredGameSources = ConfiguredGameSources.Select(item => item.ToModel())
-            .Where(item => !string.IsNullOrWhiteSpace(item.Platform))
+            .Where(HasConfiguredGameSourceData)
             .ToList();
         SaveSettings();
         _platformSourceOptions = BuildPlatformSourceOptions();
         RefreshPlatformStatuses();
         PlatformSourceRootsChanged?.Invoke(this, EventArgs.Empty);
     }
+
+    private static bool HasConfiguredGameSourceData(ConfiguredPlatformGameSource source) =>
+        !string.IsNullOrWhiteSpace(source.SourcePath)
+        || !string.IsNullOrWhiteSpace(source.NativeGameId)
+        || !string.IsNullOrWhiteSpace(source.Title)
+        || !string.IsNullOrWhiteSpace(source.InstallPath)
+        || !string.IsNullOrWhiteSpace(source.SavePath);
 
     private void PersistDiscoveredConfiguredGameIds(IEnumerable<PlatformGameSnapshot> snapshots)
     {
@@ -3525,14 +3536,20 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     {
         PlatformStatuses = _platformScanService.Adapters.Select(adapter =>
         {
-            var configured = adapter.IsConfiguredFor(_platformSourceOptions);
+            var configuredSources = _settings.ConfiguredGameSources.Where(source =>
+                string.Equals(source.Platform, adapter.Platform, StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrWhiteSpace(source.SourcePath)).ToArray();
+            var adapterAvailable = adapter.IsConfiguredFor(_platformSourceOptions);
+            var configured = adapterAvailable || configuredSources.Length > 0;
+            var available = adapterAvailable || configuredSources.Any(source =>
+                Directory.Exists(Environment.ExpandEnvironmentVariables(source.SourcePath)));
             var previous = _platformStatuses.FirstOrDefault(item =>
                 string.Equals(item.Platform, adapter.Platform, StringComparison.OrdinalIgnoreCase));
-            var status = previous is null || previous.Status == "Not configured"
-                ? configured ? "Ready to scan" : "Not configured"
+            var status = previous is null || previous.Status is "Not configured" or "Unavailable"
+                ? !configured ? "Not configured" : available ? "Ready to scan" : "Configured source is unavailable"
                 : previous.Status;
             return new PlatformRunStatus(adapter.Platform, adapter.DisplayName, configured,
-                adapter.ConfigurationHint, previous?.GamesFound ?? 0, status);
+                adapter.ConfigurationHint, previous?.GamesFound ?? 0, status, available, previous?.ImportDetails);
         }).ToArray();
     }
 

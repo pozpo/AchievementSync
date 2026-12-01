@@ -7,7 +7,7 @@ using AchievementSync.Core.Scanning;
 
 namespace AchievementSync.Desktop.Services;
 
-/// <summary>Combines scanned Steam profiles with the local platform snapshot cache used by the Platforms page.</summary>
+/// <summary>Combines AppID-scoped local metadata with platform snapshots from the current scan session.</summary>
 public sealed class LocalMetadataGameLibrary(string metadataRoot)
 {
     private readonly string _metadataRoot = Path.GetFullPath(metadataRoot);
@@ -136,6 +136,7 @@ public sealed class LocalMetadataGameLibrary(string metadataRoot)
             {
                 Title = merged.Title ?? snapshot.Title,
                 SourcePath = merged.SourcePath.StartsWith("local-cache://", StringComparison.OrdinalIgnoreCase)
+                    || merged.SourcePath.StartsWith("session://", StringComparison.OrdinalIgnoreCase)
                     ? snapshot.SourcePath
                     : merged.SourcePath,
                 InstallPath = merged.InstallPath ?? snapshot.InstallPath,

@@ -1330,16 +1330,6 @@ public sealed class GitHubAchievementSyncClient
             if (string.IsNullOrWhiteSpace(definitions)) continue;
 
             var artwork = new List<RestoreItem>();
-            var cacheArtworkRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "AchievementSync", "metadata", "_platforms", folderSegments[2], folderSegments[3], "artwork");
-            foreach (var artworkPath in paths.Where(path => path.StartsWith(folder + "/artwork/", StringComparison.Ordinal))
-                         .Order(StringComparer.Ordinal))
-            {
-                if (!IsSafeRepositoryRelativePath(artworkPath)) continue;
-                var fileName = artworkPath[(folder + "/artwork/").Length..];
-                if (string.IsNullOrWhiteSpace(fileName) || fileName.Contains('/')) continue;
-                artwork.Add(new RestoreItem(artworkPath, Path.Combine(cacheArtworkRoot, fileName), 0, false));
-            }
 
             var nativeIssues = new List<string>();
             var sourceAvailable = localOptions?.ConfiguredGameSources.Any(source =>
@@ -1351,7 +1341,7 @@ public sealed class GitHubAchievementSyncClient
             var expandedSourcePath = PathSanitizer.Expand(portableSourcePath);
             if (!sourceAvailable || expandedSourcePath is null
                 || (!File.Exists(expandedSourcePath) && !Directory.Exists(expandedSourcePath)))
-                nativeIssues.Add("The achievement source folder is not configured or is unavailable; the native game was restored to the library cache and will need a source folder to refresh.");
+                nativeIssues.Add("The achievement source folder is not configured or is unavailable; configure it on the Platforms page to read current native progress.");
 
             var planIndex = plans.FindIndex(plan => string.Equals(plan.RepositoryFolder, folder, StringComparison.Ordinal));
             var plan = planIndex >= 0
@@ -1371,8 +1361,7 @@ public sealed class GitHubAchievementSyncClient
             });
         }
 
-        // Achievement exports do not need a save-backup manifest. Restore them into the local metadata cache
-        // so a clean PC can rebuild its library from the user's GitHub branch.
+        // Steam AppID exports can restore into the AppID metadata folder; native exports stay session-only.
         foreach (var path in paths.Where(path => path.StartsWith("AppID/", StringComparison.Ordinal)
                      && path.EndsWith("/achievements.json", StringComparison.Ordinal)).Order(StringComparer.Ordinal))
         {

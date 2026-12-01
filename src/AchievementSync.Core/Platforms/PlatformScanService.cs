@@ -8,9 +8,8 @@ namespace AchievementSync.Core.Platforms;
 
 public sealed record PlatformWriteReport(int GamesWritten, int FilesWritten, int Failed, IReadOnlyList<string> Messages);
 
-/// <summary>Converts platform snapshots to the viewer JSON contract and writes them under the local
-/// metadata folder. Steam data keeps its numeric AppID folder; every other platform uses
-/// <c>_platforms/&lt;platform&gt;/&lt;id&gt;</c> so console and store ids can never overwrite Steam AppIDs.</summary>
+/// <summary>Writes verified Steam snapshots to the AppID metadata folder. Native platform snapshots
+/// remain in memory and are read again from their configured sources on the next scan.</summary>
 public sealed class PlatformSnapshotStore
 {
     private static readonly UTF8Encoding Utf8WithoutBom = new(false);
@@ -20,7 +19,6 @@ public sealed class PlatformSnapshotStore
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase
     };
     private readonly string _root;
-    private readonly string _platformRoot;
     private readonly LocalAchievementCatalogCache _catalogCache;
 
     public PlatformSnapshotStore(string? rootDirectory = null, string? platformRootDirectory = null)
@@ -28,135 +26,27 @@ public sealed class PlatformSnapshotStore
         _root = Path.GetFullPath(rootDirectory ?? Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "AchievementSync", "metadata"));
-        var parent = Directory.GetParent(_root)?.FullName ?? _root;
-        _platformRoot = Path.GetFullPath(platformRootDirectory ?? Path.Combine(parent, "metadata_platforms"));
         _catalogCache = new LocalAchievementCatalogCache(_root);
     }
 
     public string RootDirectory => _root;
-    public string PlatformRootDirectory => _platformRoot;
 
     public string DirectoryFor(string platform, string gameId, string? title = null)
     {
-        return platform.Equals("steam", StringComparison.OrdinalIgnoreCase) && IsNumericId(Sanitize(gameId))
-            ? Path.Combine(_root, Sanitize(gameId))
-            : Path.Combine(_platformRoot, Sanitize(platform), PlatformGameIdentity.CreateRepositorySegment(platform, gameId));
+        if (!platform.Equals("steam", StringComparison.OrdinalIgnoreCase) || !AppIdValidator.IsValid(gameId))
+            throw new ArgumentException("Only verified Steam AppIDs have a local metadata directory.", nameof(gameId));
+        return Path.Combine(_root, gameId);
     }
 
-    public async Task<IReadOnlyList<PlatformGameSnapshot>> LoadCachedSnapshotsAsync(
+    /// <summary>Native snapshots are deliberately session-only; source files are rescanned on startup.</summary>
+    public Task<IReadOnlyList<PlatformGameSnapshot>> LoadCachedSnapshotsAsync(
         CancellationToken cancellationToken = default)
     {
-        var snapshots = new List<PlatformGameSnapshot>();
-        if (!Directory.Exists(_platformRoot)) return snapshots;
-
-        string[] platformDirectories;
-        try { platformDirectories = Directory.GetDirectories(_platformRoot); }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Security.SecurityException)
-        { return snapshots; }
-
-        foreach (var platformDirectory in platformDirectories)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var platform = Path.GetFileName(platformDirectory);
-            string[] gameDirectories;
-            try { gameDirectories = Directory.GetDirectories(platformDirectory); }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Security.SecurityException)
-            { continue; }
-            foreach (var gameDirectory in gameDirectories)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                try
-                {
-                    var infoPath = Path.Combine(gameDirectory, "game-info.json");
-                    var statePath = Path.Combine(gameDirectory, "achievements.json");
-                    var definitionPath = Path.Combine(gameDirectory, "achievement-definitions.json");
-                    if (!File.Exists(infoPath)) continue;
-                    var info = JsonSerializer.Deserialize<PlatformGameInfo>(
-                        await File.ReadAllTextAsync(infoPath, cancellationToken).ConfigureAwait(false),
-                        new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
-                    if (info is null || string.IsNullOrWhiteSpace(info.GameId)) continue;
-
-                    var achievements = new Dictionary<string, PlatformAchievement>(StringComparer.OrdinalIgnoreCase);
-                    if (File.Exists(definitionPath))
-                    {
-                        var definitions = JsonSerializer.Deserialize<PlatformAchievementDefinition[]>(
-                            await File.ReadAllTextAsync(definitionPath, cancellationToken).ConfigureAwait(false),
-                            new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? [];
-                        foreach (var definition in definitions.Where(item => !string.IsNullOrWhiteSpace(item.Id)))
-                        {
-                            achievements[definition.Id] = new PlatformAchievement(
-                                definition.Id, definition.Name, definition.Description,
-                                IconPath: definition.IconPath, IconGrayPath: definition.IconGrayPath,
-                                TrophyType: definition.TrophyType, RarityPercent: definition.RarityPercent,
-                                Hidden: definition.Hidden, EarnedKnown: false);
-                        }
-                    }
-
-                    if (File.Exists(statePath))
-                    {
-                        using var document = JsonDocument.Parse(await File.ReadAllTextAsync(statePath, cancellationToken)
-                            .ConfigureAwait(false), new JsonDocumentOptions { MaxDepth = 64 });
-                        if (document.RootElement.ValueKind == JsonValueKind.Object)
-                        {
-                            foreach (var property in document.RootElement.EnumerateObject())
-                            {
-                                if (property.Value.ValueKind != JsonValueKind.Object
-                                    || !property.Value.TryGetProperty("earned", out var earnedElement)
-                                    || SteamAppIdResolver.NormalizeEarnedFlag(earnedElement) is not { } earned) continue;
-                                var earnedTime = property.Value.TryGetProperty("earned_time", out var timeElement)
-                                    ? SteamAppIdResolver.NormalizeUnixSeconds(timeElement)
-                                    : 0;
-                                var definition = achievements.TryGetValue(property.Name, out var existing) ? existing : null;
-                                achievements[property.Name] = new PlatformAchievement(
-                                    property.Name,
-                                    definition?.Name,
-                                    definition?.Description,
-                                    earned,
-                                    earned ? earnedTime : 0,
-                                    definition?.IconPath,
-                                    definition?.IconGrayPath,
-                                    definition?.TrophyType,
-                                    definition?.RarityPercent,
-                                    definition?.Hidden ?? false,
-                                    EarnedKnown: true);
-                            }
-                        }
-                    }
-
-                    if (achievements.Count == 0) continue;
-                    snapshots.Add(new PlatformGameSnapshot(
-                        info.Platform,
-                        info.GameId,
-                        info.Title,
-                        !string.IsNullOrWhiteSpace(info.SourcePath)
-                            && (File.Exists(Environment.ExpandEnvironmentVariables(info.SourcePath))
-                                || Directory.Exists(Environment.ExpandEnvironmentVariables(info.SourcePath)))
-                            ? Environment.ExpandEnvironmentVariables(info.SourcePath)
-                            : $"local-cache://metadata_platforms/{Path.GetFileName(platformDirectory)}/{Path.GetFileName(gameDirectory)}",
-                        achievements.Values.OrderBy(item => item.Id, StringComparer.OrdinalIgnoreCase).ToArray(),
-                        "local-cache")
-                    {
-                        InstallPath = info.InstallPath,
-                        SavePath = info.SavePath,
-                        ResolvedSteamAppId = AppIdValidator.IsValid(info.ResolvedSteamAppId) ? info.ResolvedSteamAppId : null,
-                        HasCompleteCatalog = info.HasCompleteCatalog,
-                        DefinitionSourcePath = info.DefinitionSourcePath,
-                        ProgressSourcePath = info.ProgressSourcePath,
-                        ConfiguredSourceId = info.ConfiguredSourceId
-                    });
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
-                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException
-                                                   or NotSupportedException or System.Security.SecurityException)
-                {
-                    // One partial or corrupt local snapshot must not hide other cached games.
-                }
-            }
-        }
-        return MergeCachedSnapshots(snapshots);
+        cancellationToken.ThrowIfCancellationRequested();
+        return Task.FromResult<IReadOnlyList<PlatformGameSnapshot>>([]);
     }
 
-    private static IReadOnlyList<PlatformGameSnapshot> MergeCachedSnapshots(IEnumerable<PlatformGameSnapshot> snapshots)
+    public static IReadOnlyList<PlatformGameSnapshot> MergeSnapshots(IEnumerable<PlatformGameSnapshot> snapshots)
     {
         var merged = new Dictionary<string, PlatformGameSnapshot>(StringComparer.Ordinal);
         foreach (var snapshot in snapshots)
@@ -200,6 +90,7 @@ public sealed class PlatformSnapshotStore
             {
                 Title = existing.Title ?? snapshot.Title,
                 SourcePath = existing.SourcePath.StartsWith("local-cache://", StringComparison.OrdinalIgnoreCase)
+                    || existing.SourcePath.StartsWith("session://", StringComparison.OrdinalIgnoreCase)
                     ? snapshot.SourcePath
                     : existing.SourcePath,
                 InstallPath = existing.InstallPath ?? snapshot.InstallPath,
@@ -240,49 +131,23 @@ public sealed class PlatformSnapshotStore
         foreach (var snapshot in snapshots)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (!snapshot.Platform.Equals("steam", StringComparison.OrdinalIgnoreCase)
+                || !AppIdValidator.IsValid(snapshot.GameId)) continue;
             if (snapshot.Achievements.Count == 0) continue;
             try
             {
-                if (snapshot.Platform.Equals("steam", StringComparison.OrdinalIgnoreCase) && IsNumericId(snapshot.GameId))
-                    AppMetadataLayout.RemoveLegacyFiles(_root, snapshot.GameId);
+                AppMetadataLayout.RemoveLegacyFiles(_root, snapshot.GameId);
                 var directory = DirectoryFor(snapshot.Platform, snapshot.GameId, snapshot.Title);
                 Directory.CreateDirectory(directory);
-                var legacyDirectory = Path.Combine(_platformRoot, Sanitize(snapshot.Platform), BuildGameIdentity(snapshot.Title, snapshot.GameId));
-                var previousLegacyState = new[]
-                {
-                    Path.Combine(legacyDirectory, "achievements.json"),
-                    Path.Combine(_root, "_platforms", Sanitize(snapshot.Platform), Sanitize(snapshot.GameId), "achievements.json")
-                }.FirstOrDefault(File.Exists);
                 var knownStates = snapshot.Achievements.Count(item => item.EarnedKnown && !string.IsNullOrWhiteSpace(item.Id));
                 if (knownStates > 0)
                 {
                     var states = await MergeStatesAsync(Path.Combine(directory, "achievements.json"), snapshot,
-                        previousLegacyState, cancellationToken).ConfigureAwait(false);
+                        null, cancellationToken).ConfigureAwait(false);
                     await WriteAtomicAsync(Path.Combine(directory, "achievements.json"), states, cancellationToken).ConfigureAwait(false);
                     files++;
                 }
 
-                var achievementDefinitions = snapshot.Achievements
-                    .Where(item => !string.IsNullOrWhiteSpace(item.Id))
-                    .Select(item => new PlatformAchievementDefinition(
-                        item.Id, item.Name, item.Description, item.IconPath, item.IconGrayPath,
-                        item.TrophyType, item.RarityPercent, item.Hidden))
-                    .ToArray();
-                if (achievementDefinitions.Length > 0)
-                {
-                    var definitionsPath = Path.Combine(directory, "achievement-definitions.json");
-                    var mergedDefinitions = await MergeDefinitionsAsync(definitionsPath, achievementDefinitions, cancellationToken,
-                            Path.Combine(legacyDirectory, "achievement-definitions.json"))
-                        .ConfigureAwait(false);
-                    var definitionBytes = JsonSerializer.SerializeToUtf8Bytes(mergedDefinitions, JsonOptions);
-                    await WriteAtomicAsync(definitionsPath, definitionBytes, cancellationToken)
-                        .ConfigureAwait(false);
-                    files++;
-                }
-                var infoPath = Path.Combine(directory, "game-info.json");
-                var info = await MergeGameInfoAsync(infoPath, snapshot, cancellationToken).ConfigureAwait(false);
-                await WriteAtomicAsync(infoPath, info, cancellationToken).ConfigureAwait(false);
-                files++;
                 written++;
 
                 if (snapshot.Platform.Equals("steam", StringComparison.OrdinalIgnoreCase)
@@ -401,97 +266,6 @@ public sealed class PlatformSnapshotStore
         return JsonSerializer.SerializeToUtf8Bytes(merged, JsonOptions);
     }
 
-    private static async Task<IReadOnlyList<PlatformAchievementDefinition>> MergeDefinitionsAsync(
-        string path,
-        IReadOnlyList<PlatformAchievementDefinition> incoming,
-        CancellationToken cancellationToken,
-        string? legacyPath = null)
-    {
-        var merged = new Dictionary<string, PlatformAchievementDefinition>(StringComparer.OrdinalIgnoreCase);
-        var existingPath = File.Exists(path) ? path : legacyPath;
-        if (!string.IsNullOrWhiteSpace(existingPath) && File.Exists(existingPath))
-        {
-            try
-            {
-                var existing = JsonSerializer.Deserialize<PlatformAchievementDefinition[]>(
-                    await File.ReadAllTextAsync(existingPath, cancellationToken).ConfigureAwait(false),
-                    new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? [];
-                foreach (var definition in existing.Where(item => !string.IsNullOrWhiteSpace(item.Id)))
-                    merged[definition.Id] = definition;
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException
-                                               or NotSupportedException or System.Security.SecurityException)
-            {
-                // Keep scanning; the new snapshot can still restore the current definitions.
-            }
-        }
-
-        foreach (var definition in incoming.Where(item => !string.IsNullOrWhiteSpace(item.Id)))
-        {
-            if (!merged.TryGetValue(definition.Id, out var previous))
-            {
-                merged[definition.Id] = definition;
-                continue;
-            }
-
-            merged[definition.Id] = definition with
-            {
-                Name = definition.Name ?? previous.Name,
-                Description = definition.Description ?? previous.Description,
-                IconPath = definition.IconPath ?? previous.IconPath,
-                IconGrayPath = definition.IconGrayPath ?? previous.IconGrayPath,
-                TrophyType = definition.TrophyType ?? previous.TrophyType,
-                RarityPercent = definition.RarityPercent ?? previous.RarityPercent,
-                Hidden = definition.Hidden || previous.Hidden
-            };
-        }
-
-        return merged.Values.OrderBy(item => item.Id, StringComparer.OrdinalIgnoreCase).ToArray();
-    }
-
-    private static async Task<byte[]> MergeGameInfoAsync(
-        string path,
-        PlatformGameSnapshot snapshot,
-        CancellationToken cancellationToken)
-    {
-        PlatformGameInfo? previous = null;
-        if (File.Exists(path))
-        {
-            try
-            {
-                previous = JsonSerializer.Deserialize<PlatformGameInfo>(
-                    await File.ReadAllTextAsync(path, cancellationToken).ConfigureAwait(false),
-                    new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException
-                                               or NotSupportedException or System.Security.SecurityException)
-            {
-                // A fresh adapter snapshot can reconstruct the game-info record.
-            }
-        }
-
-        var sourcePath = snapshot.SourcePath.StartsWith("local-cache://", StringComparison.OrdinalIgnoreCase)
-            ? previous?.SourcePath
-            : snapshot.SourcePath;
-        var info = new PlatformGameInfo(
-            snapshot.Platform,
-            snapshot.GameId,
-            snapshot.Title ?? previous?.Title,
-            sourcePath ?? previous?.SourcePath,
-            snapshot.InstallPath ?? previous?.InstallPath,
-            snapshot.SavePath ?? previous?.SavePath,
-            AppIdValidator.IsValid(snapshot.ResolvedSteamAppId)
-                ? snapshot.ResolvedSteamAppId
-                : previous?.ResolvedSteamAppId,
-            snapshot.HasCompleteCatalog || (previous?.HasCompleteCatalog ?? false),
-            snapshot.DefinitionSourcePath ?? previous?.DefinitionSourcePath,
-            snapshot.ProgressSourcePath ?? previous?.ProgressSourcePath,
-            snapshot.ConfiguredSourceId ?? previous?.ConfiguredSourceId);
-        return JsonSerializer.SerializeToUtf8Bytes(info, JsonOptions);
-    }
-
     private static async Task WriteAtomicAsync(string path, byte[] contents, CancellationToken cancellationToken)
     {
         var temporary = path + ".tmp-" + Guid.NewGuid().ToString("N");
@@ -547,26 +321,39 @@ public sealed record PlatformAchievementDefinition(
     double? RarityPercent,
     bool Hidden);
 
-public sealed record PlatformGameInfo(
-    string Platform,
-    string GameId,
-    string? Title,
-    string? SourcePath = null,
-    string? InstallPath = null,
-    string? SavePath = null,
-    string? ResolvedSteamAppId = null,
-    bool HasCompleteCatalog = false,
-    string? DefinitionSourcePath = null,
-    string? ProgressSourcePath = null,
-    string? ConfiguredSourceId = null);
-
 public sealed record PlatformRunStatus(
     string Platform,
     string DisplayName,
     bool IsConfigured,
     string? Hint,
     int GamesFound,
-    string Status);
+    string Status,
+    bool IsAvailable = true,
+    string? ImportDetails = null)
+{
+    public string Availability => !IsAvailable ? "Unavailable" : GamesFound > 0 ? "Detected" : IsConfigured ? "Configured" : "Unavailable";
+    public string ParserCapabilities => PlatformParserCapabilities.Describe(Platform);
+}
+
+public static class PlatformParserCapabilities
+{
+    public static string Describe(string platform) => platform.ToLowerInvariant() switch
+    {
+        "steam" => "UserGameStatsSchema_{AppID}.bin, UserGameStats_{user}_{AppID}.bin; userdata/{account}/{AppID}/stats/{achievements.bin|achievements.json|user_stats.bin} (Valve KV or JSON).",
+        "xbox" or "gfwl" => "achievements.dat (16-byte XBLessness records) and achievements.json with recognized earned/unlocked fields.",
+        "xboxpc" => "MicrosoftGame.config for installed-game matching; achievement catalog and progress from the authenticated Xbox Network API.",
+        "xbox360" => "Xenia *.gpd binary profiles; recognized recomp progress in *.json, *.toml and *.tsv files.",
+        "playstation" => "RPCS3 TROPCONF.SFM + TROPUSR.DAT; ShadPS4 TROP*.XML and trophy icons; Kyty trophies_*.json and supported trophy archives/configs.",
+        "gog" => "Galaxy Applications/<client>/Gameplay/<user>/gameplay.db; reads the achievement SQLite table.",
+        "epic" => "NemirtingasEpicEmu achievements_db.json definitions and achievements.json player state.",
+        "uplay" => "Ubisoft *.spool progress and local achievement cache; optional RUNE achievements.cfg (INI/JSON); HKCU\\SOFTWARE\\LumaPlay registry values when enabled.",
+        "ea" => "EADesktopVerbose.log and EADesktopVerbose.bak; parses achievement events and merges log rotation.",
+        "recomp" => "PS4 TROPHY*.TRP with npbind.dat, decrypted XML/JSON and launcher logs; PS3/LADXHD JSON, XML, DAT, TXT, SAV and INI source records.",
+        "switch2" or "switch2recomp" => "Optional achievements.json only (recognized earned/unlocked fields); save/profile files are not treated as achievement definitions.",
+        "retroachievements" => "Official RetroAchievements Web API catalog and per-user progress; no local achievement file parser.",
+        _ => "No file parser is registered for this platform."
+    };
+}
 
 public sealed record PlatformScanReport(
     IReadOnlyList<PlatformRunStatus> Platforms,
@@ -623,12 +410,16 @@ public sealed class PlatformScanService
                 .Where(source => string.Equals(source.Platform, adapter.Platform, StringComparison.OrdinalIgnoreCase)
                     && !string.IsNullOrWhiteSpace(source.SourcePath))
                 .ToArray();
-            var isConfigured = adapter.IsConfiguredFor(options)
-                || configuredSources.Any(source => Directory.Exists(Environment.ExpandEnvironmentVariables(source.SourcePath)));
+            var adapterAvailable = adapter.IsConfiguredFor(options);
+            var configuredSourceAvailable = configuredSources.Any(source =>
+                Directory.Exists(Environment.ExpandEnvironmentVariables(source.SourcePath)));
+            var isConfigured = adapterAvailable || configuredSources.Length > 0;
+            var isAvailable = adapterAvailable || configuredSourceAvailable;
+            var messageStart = messages.Count;
             if (!isConfigured)
             {
                 statuses.Add(new PlatformRunStatus(adapter.Platform, adapter.DisplayName, false,
-                    adapter.ConfigurationHint, 0, "Not configured"));
+                    adapter.ConfigurationHint, 0, "Not configured", IsAvailable: false));
                 continue;
             }
 
@@ -670,7 +461,10 @@ public sealed class PlatformScanService
                 var platformGameCount = snapshots.Count(snapshot => string.Equals(snapshot.Platform, adapter.Platform, StringComparison.OrdinalIgnoreCase));
                 statuses.Add(new PlatformRunStatus(adapter.Platform, adapter.DisplayName, isConfigured, adapter.ConfigurationHint,
                     platformGameCount,
-                    platformGameCount == 0 ? "No local achievement data found" : $"{platformGameCount} game(s) converted"));
+                    !isAvailable ? "Configured source is unavailable"
+                        : platformGameCount == 0 ? "No compatible achievement data detected" : $"{platformGameCount} game(s) detected",
+                    isAvailable,
+                    string.Join(" ", messages.Skip(messageStart).Distinct(StringComparer.Ordinal))));
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -679,14 +473,14 @@ public sealed class PlatformScanService
             catch (Exception exception)
             {
                 statuses.Add(new PlatformRunStatus(adapter.Platform, adapter.DisplayName, isConfigured, adapter.ConfigurationHint, 0,
-                    $"Failed: {exception.GetType().Name}"));
+                    $"Failed: {exception.GetType().Name}", isAvailable, exception.Message));
                 messages.Add($"{adapter.DisplayName}: a malformed or unavailable source was skipped ({exception.GetType().Name}).");
             }
         }
 
         var write = await _store.SaveAsync(snapshots, cancellationToken).ConfigureAwait(false);
         messages.AddRange(write.Messages);
-        return new PlatformScanReport(statuses, write.GamesWritten, write.FilesWritten, messages)
+        return new PlatformScanReport(statuses, snapshots.Count, write.FilesWritten, messages)
         {
             Snapshots = snapshots
         };

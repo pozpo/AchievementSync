@@ -70,14 +70,15 @@ static class NativePlatformFeatureChecks
         var snapshotStore = new PlatformSnapshotStore(metadataRoot);
         var write = await snapshotStore.SaveAsync([gog, xenia]);
         var cached = await snapshotStore.LoadCachedSnapshotsAsync();
-        var nativeProfiles = new LocalMetadataGameLibrary(metadataRoot).MergeProfiles([], cached)
+        var nativeProfiles = new LocalMetadataGameLibrary(metadataRoot).MergeProfiles([], [gog, xenia])
             .Where(profile => profile.IsNativePlatformGame).ToDictionary(profile => profile.Platform!, StringComparer.Ordinal);
-        check(write.Failed == 0 && cached.Count == 2 && nativeProfiles.Count == 2
+        check(write.Failed == 0 && write.GamesWritten == 0 && cached.Count == 0
+            && !Directory.Exists(metadataRoot) && nativeProfiles.Count == 2
             && nativeProfiles["gog"].AppId == string.Empty
             && nativeProfiles["gog"].Identity == otherPlatformIdentity
             && nativeProfiles["gog"].Achievements.Single().IsUnlocked is null
             && nativeProfiles["gog"].CompletionPercent is null,
-            "definitions without progress load into the native Game Library without fabricating an AppID or locked state");
+            "configured native snapshots load directly into the library without local metadata directories or fabricated states");
         check(nativeProfiles["xbox360"].AppId == "730"
             && nativeProfiles["xbox360"].Identity == identity
             && nativeProfiles["xbox360"].UnlockedCount == 1
@@ -181,6 +182,12 @@ static class NativePlatformFeatureChecks
             && gogFiles.Single(file => file.RelativePath.EndsWith("/achievements.json", StringComparison.Ordinal)).Json.Trim() == "{}",
             "native GitHub export includes complete definitions and restoration metadata, omits unknown states, and supports zero-progress games and artwork");
 
+        var mappedExport = await PlatformAchievementExportBuilder.BuildAsync([], [xenia],
+            new SteamAppIdResolver((_, _) => Task.FromResult<string?>(null)));
+        check(mappedExport.Resolutions.Single().Confidence == SteamMappingConfidence.High
+            && mappedExport.CanonicalFiles.Single().RelativePath == "AppID/730/achievements.json",
+            "verified Steam mappings carried by native adapters merge into the AppID export");
+
         var nativeAchievementFile = xeniaFiles.Single(file => file.RelativePath.EndsWith("/achievements.json", StringComparison.Ordinal));
         var nativeSegment = PlatformGameIdentity.CreateRepositorySegment("xbox360", nativeGameId);
         GitHubAchievementSyncClient.ValidateExportFilePath(
@@ -278,9 +285,9 @@ static class NativePlatformFeatureChecks
                 new PlatformSourceOptions { ConfiguredGameSources = [source] });
             var plan = plans.Single(item => item.AppId == identity && item.RepositoryFolder == backupFolder);
             check(plan.NativeGameInfoJson is not null && plan.NativeAchievementDefinitionsJson == definitionsJson
-                && plan.AchievementsJson == progressJson && plan.NativeArtwork.Count == 1
+                && plan.AchievementsJson == progressJson && plan.NativeArtwork.Count == 0
                 && plan.Saves.Single().TargetPath == savePath && plan.Issues.Count == 0,
-                "fresh-install GitHub restore discovers native metadata, artwork, progress, and saves under the configured game's save directory");
+                "fresh-install GitHub restore reads native metadata without a local cache and resolves saves under the configured directory");
         }
 
         var mainWindowSource = await File.ReadAllTextAsync(Path.Combine(repositoryRoot,
@@ -291,6 +298,8 @@ static class NativePlatformFeatureChecks
             && mainViewModelSource.Contains("ObserveNativePlatformUnlocks()", StringComparison.Ordinal)
             && mainViewModelSource.Contains("_unlockTracker.ObserveMany(nativeProfiles)", StringComparison.Ordinal)
             && mainViewModelSource.Contains("RequestAutoSyncAfterUnlock(notification.AppId)", StringComparison.Ordinal)
+            && mainViewModelSource.Contains("steamMappedNativeIdentities.Contains", StringComparison.Ordinal)
+            && mainViewModelSource.Contains("PlatformSnapshotStore.MergeSnapshots", StringComparison.Ordinal)
             && mainViewModelSource.Contains("FileMode.CreateNew", StringComparison.Ordinal)
             && mainViewModelSource.Contains("if (File.Exists(save.TargetPath))", StringComparison.Ordinal),
             "native unlock sync and session backup use stable identity, while restore keeps existing user files");

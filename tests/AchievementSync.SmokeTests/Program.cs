@@ -105,7 +105,8 @@ try
             var localImageFiles = Directory.Exists(localImageDirectory)
                 ? Directory.EnumerateFiles(localImageDirectory).Where(IsImageFile).ToArray()
                 : [];
-            Check(localCatalog is not null && localCatalog.Achievements.Count >= 66 && localImageFiles.Length >= 132,
+            Check(localCatalog is not null && localCatalog.Achievements.Count >= 66 && localImageFiles.Length >= 66
+                && localImageFiles.Length <= localCatalog.Achievements.Count,
                 "the production cache repopulates LocalAppData AchievementSync/Metadata/4115450 with all achievement icons");
             Console.WriteLine($"LOCAL CACHE: AppID 4115450; entries={localCatalog?.Achievements.Count ?? 0}; images={localImageFiles.Length}; metadataRoot={localMetadataRoot}.");
         }
@@ -496,6 +497,8 @@ try
     var newSettings = new AppSettings();
     Check(!newSettings.AutoBackupSavesAfterPlaytime && !newSettings.AutoSyncAfterUnlock && newSettings.GitHubBranch == "user",
         "automatic uploads are opt-in and the compatible viewer branch is the default");
+    Check(newSettings.GitHubOwner == "pozpo" && newSettings.GitHubRepository == "achievement-viewer",
+        "GitHub backup defaults to pozpo/achievement-viewer while remaining configurable");
 
     var devicePoll = 0;
     var requestedIntervals = new List<int>();
@@ -1171,14 +1174,67 @@ try
             ? Directory.EnumerateFiles(Path.Combine(offlineIconMetadata, "4115450", "images")).ToArray()
             : [];
         var offlineCatalog = new LocalAchievementCatalogCache(offlineIconMetadata).LoadCatalog("4115450");
-        Check(populatedCatalog is not null && iconRequestCount == 2 && imageFiles.Length == 2
+        Check(populatedCatalog is not null && iconRequestCount == 1 && imageFiles.Length == 1
             && imageFiles.All(IsImageFile)
             && offlineCatalog?.Achievements.Single().IconUri is { } offlineIcon
             && LocalAchievementCatalogCache.IsValidMetadataImageUri(offlineIcon),
             "Steam achievement icons are downloaded, validated, and reload from Metadata offline after restart");
         Check((bool)communityCacheFreshnessCheck.Invoke(null, [offlineCatalog, "Fixture game"])!,
             "a complete on-disk community icon cache is accepted as fresh without a network refresh");
+        await communityCatalogCache.CacheCatalogAsync("4115450", offlineCatalog!, source: "local");
+        var recachedImageCount = Directory.EnumerateFiles(Path.Combine(offlineIconMetadata, "4115450", "images")).Count(IsImageFile);
+        Check(recachedImageCount == imageFiles.Length && iconRequestCount == 1,
+            "re-caching catalog icons already inside the AppID image directory reuses them instead of copying them again");
     }
+    var orphanImageCacheRoot = Path.Combine(tempRoot, "orphan-achievement-images");
+    var orphanImageDirectory = Path.Combine(orphanImageCacheRoot, "9000001", "images");
+    Directory.CreateDirectory(orphanImageDirectory);
+    for (var index = 0; index < 742; index++)
+        File.WriteAllBytes(Path.Combine(orphanImageDirectory, index.ToString("x24", CultureInfo.InvariantCulture) + ".png"), pngBytes);
+    var orphanRequests = 0;
+    using (var orphanIconHttp = new HttpClient(new TestHttpHandler((_, _) =>
+    {
+        Interlocked.Increment(ref orphanRequests);
+        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(pngBytes) });
+    })))
+    {
+        var orphanCache = new LocalAchievementCatalogCache(orphanImageCacheRoot, httpClient: orphanIconHttp);
+        var currentCatalog = new ParsedProfile("9000001", "fixture", "fixture://current-catalog", DateTimeOffset.UtcNow,
+        [
+            new AchievementRecord("ACH_ONE", "One", "First", null, null,
+                IconUri: "https://steamcdn-a.akamaihd.net/steamcommunity/public/images/apps/9000001/one.png",
+                LockedIconUri: "https://steamcdn-a.akamaihd.net/steamcommunity/public/images/apps/9000001/one-gray.png"),
+            new AchievementRecord("ACH_TWO", "Two", "Second", null, null,
+                IconUri: "https://steamcdn-a.akamaihd.net/steamcommunity/public/images/apps/9000001/two.png",
+                LockedIconUri: "https://steamcdn-a.akamaihd.net/steamcommunity/public/images/apps/9000001/two-gray.png")
+        ], true, "Fixture game");
+        await orphanCache.CacheCatalogAsync("9000001", currentCatalog, source: "steam-community");
+        var remainingImages = Directory.EnumerateFiles(orphanImageDirectory).Where(IsImageFile).ToArray();
+        Check(remainingImages.Length == 2 && orphanRequests == 2,
+            "catalog refresh removes 742 unreferenced old icons and keeps exactly one icon per achievement");
+    }
+    var boundedImageCacheRoot = Path.Combine(tempRoot, "bounded-achievement-image-cache");
+    var overBudgetImageDirectory = Path.Combine(boundedImageCacheRoot, "730", "images");
+    Directory.CreateDirectory(overBudgetImageDirectory);
+    for (var index = 0; index < 129; index++)
+    {
+        var path = Path.Combine(overBudgetImageDirectory, index.ToString("x24", CultureInfo.InvariantCulture) + ".png");
+        using (var image = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            image.SetLength(512L * 1024);
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddMinutes(-index));
+    }
+    var overBudgetCatalogRows = Enumerable.Range(0, 129).Select(index => new AppCatalogAchievement(
+        $"ACH_{index}", $"Achievement {index}", null,
+        $"images/{index.ToString("x24", CultureInfo.InvariantCulture)}.png", false, null)).ToArray();
+    await AppCatalogFileStore.WriteAsync(Path.Combine(boundedImageCacheRoot, "730", "catalog.json"),
+        new AppCatalogFile("730", "Fixture", 129, null, null, DateTimeOffset.UtcNow,
+            true, "fixture", 129, overBudgetCatalogRows));
+    await new LocalAchievementCatalogCache(boundedImageCacheRoot)
+        .UpdateAsync(Array.Empty<DiscoveredAchievementFile>());
+    var boundedImages = Directory.EnumerateFiles(overBudgetImageDirectory).ToArray();
+    var boundedImageBytes = boundedImages.Sum(path => new FileInfo(path).Length);
+    Check(boundedImageBytes <= 64L * 1024 * 1024 && boundedImages.Length == 128,
+        "achievement image cache trims an over-budget AppID directory to its 64 MiB limit on an empty scan");
     var detailsXaml = File.ReadAllText(Path.Combine(repositoryRoot.FullName,
         "src", "AchievementSync.Desktop", "GameDetailsWindow.xaml"));
     Check(detailsXaml.Contains("x:Name=\"CatalogNote\"", StringComparison.Ordinal)
@@ -1592,6 +1648,32 @@ try
     Check(numericCandidateScan.Games.Count == 0
         && numericCandidateScan.Issues.Any(issue => issue.Contains("Could not identify an AppID", StringComparison.OrdinalIgnoreCase)),
         "a numeric directory in a custom source is not assumed to be a Steam AppID");
+
+    var onlineFixRoot = Path.Combine(tempRoot, "onlinefix-source", "1501750");
+    Directory.CreateDirectory(onlineFixRoot);
+    var onlineFixIni = Path.Combine(onlineFixRoot, "achievement.ini");
+    File.WriteAllText(onlineFixIni, "[Defeat_Mantis]\nearned=true\nearned_time=1754144765\n[Obtain_Archetype]\nearned=false\n");
+    var onlineFixScan = await new AchievementScanner().ScanAsync(
+        [new ScanLocation("onlinefix-public", "OnlineFix fixture", Path.GetDirectoryName(onlineFixRoot)!, true, false, true)]);
+    Check(onlineFixScan.Games.SingleOrDefault()?.AppId == "1501750"
+        && onlineFixScan.Games.Single().Achievements.Single(item => item.ApiName == "Defeat_Mantis").UnlockTimeUnix == 1754144765
+        && onlineFixScan.Games.Single().Achievements.Single(item => item.ApiName == "Obtain_Archetype").IsUnlocked == false,
+        "OnlineFix numeric AppID folders resolve and achievement.ini converts all recognized states");
+    var onlineFixMetadataRoot = Path.Combine(tempRoot, "onlinefix-metadata");
+    var onlineFixMetadataUpdate = await new LocalAchievementMetadataCache(onlineFixMetadataRoot)
+        .UpdateAsync(onlineFixScan.SourceFiles);
+    using (var onlineFixMetadata = JsonDocument.Parse(File.ReadAllText(
+        Path.Combine(onlineFixMetadataRoot, "1501750", "achievements.json"))))
+    {
+        var mantis = onlineFixMetadata.RootElement.GetProperty("Defeat_Mantis");
+        var archetype = onlineFixMetadata.RootElement.GetProperty("Obtain_Archetype");
+        Check(onlineFixMetadataUpdate.UpdatedFiles == 1
+            && mantis.GetProperty("earned").ValueKind == JsonValueKind.True
+            && mantis.GetProperty("earned_time").GetInt64() == 1754144765
+            && archetype.GetProperty("earned").ValueKind == JsonValueKind.False
+            && archetype.GetProperty("earned_time").GetInt64() == 0,
+            "verified OnlineFix AppIDs produce exact Steam metadata JSON with API identifiers, booleans and Unix seconds");
+    }
 
     var metadataRoot = Path.Combine(formatsRoot, "metadata");
     var metadataCache = new LocalAchievementMetadataCache(metadataRoot);
@@ -3081,119 +3163,119 @@ try
     Check(!freshCfg.Contains("DENUVO_EXE_HASH", StringComparison.Ordinal) && !freshCfg.Contains("DENUVO_DLL_HASH", StringComparison.Ordinal),
         "EA plan computes real SHA-1 DenuvoExeHash and DenuvoDllHash when dbdata.dll is present");
 
-    // ---------------- 1.3.0 release + UI refresh smoke checks ----------------
-    var v130DesktopRoot = Path.Combine(repositoryRoot.FullName, "src", "AchievementSync.Desktop");
-    var v130CoreRoot = Path.Combine(repositoryRoot.FullName, "src", "AchievementSync.Core");
-    var v130DesktopAssembly = typeof(MainViewModel).Assembly;
-    var v130CoreAssembly = typeof(GameProfile).Assembly;
+    // ---------------- 1.4.0 release + UI refresh smoke checks ----------------
+    var v140DesktopRoot = Path.Combine(repositoryRoot.FullName, "src", "AchievementSync.Desktop");
+    var v140CoreRoot = Path.Combine(repositoryRoot.FullName, "src", "AchievementSync.Core");
+    var v140DesktopAssembly = typeof(MainViewModel).Assembly;
+    var v140CoreAssembly = typeof(GameProfile).Assembly;
 
-    Check(v130DesktopAssembly.GetName().Version is { Major: 1, Minor: 3, Build: 0 }
-        && v130DesktopAssembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion == "1.3.0"
-        && v130DesktopAssembly.GetCustomAttribute<AssemblyFileVersionAttribute>()?.Version == "1.3.0",
-        "desktop app reports assembly, file and product version 1.3.0");
-    Check(v130CoreAssembly.GetName().Version is { Major: 1, Minor: 3, Build: 0 }
-        && (v130CoreAssembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? string.Empty)
-            .StartsWith("1.3.0", StringComparison.Ordinal),
-        "core library reports version 1.3.0");
+    Check(v140DesktopAssembly.GetName().Version is { Major: 1, Minor: 4, Build: 0 }
+        && v140DesktopAssembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion == "1.4.0"
+        && v140DesktopAssembly.GetCustomAttribute<AssemblyFileVersionAttribute>()?.Version == "1.4.0",
+        "desktop app reports assembly, file and product version 1.4.0");
+    Check(v140CoreAssembly.GetName().Version is { Major: 1, Minor: 4, Build: 0 }
+        && (v140CoreAssembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? string.Empty)
+            .StartsWith("1.4.0", StringComparison.Ordinal),
+        "core library reports version 1.4.0");
 
-    var v130CoreProject = File.ReadAllText(Path.Combine(v130CoreRoot, "AchievementSync.Core.csproj"));
-    var v130DesktopProject = File.ReadAllText(Path.Combine(v130DesktopRoot, "AchievementSync.Desktop.csproj"));
-    Check(v130CoreProject.Contains("<Version>1.3.0</Version>", StringComparison.Ordinal)
-        && v130CoreProject.Contains("<DebugType>embedded</DebugType>", StringComparison.Ordinal)
-        && v130DesktopProject.Contains("<Version>1.3.0</Version>", StringComparison.Ordinal)
-        && v130DesktopProject.Contains("<AssemblyVersion>1.3.0.0</AssemblyVersion>", StringComparison.Ordinal)
-        && v130DesktopProject.Contains("<FileVersion>1.3.0</FileVersion>", StringComparison.Ordinal)
-        && v130DesktopProject.Contains("<InformationalVersion>1.3.0</InformationalVersion>", StringComparison.Ordinal)
-        && v130DesktopProject.Contains("<RuntimeIdentifier Condition=\"'$(IsPublishing)' == 'true' and '$(RuntimeIdentifier)' == ''\">win-x64</RuntimeIdentifier>", StringComparison.Ordinal)
-        && v130DesktopProject.Contains("<SelfContained Condition=\"'$(IsPublishing)' == 'true'\">true</SelfContained>", StringComparison.Ordinal)
-        && v130DesktopProject.Contains("<PublishSingleFile>true</PublishSingleFile>", StringComparison.Ordinal)
-        && v130DesktopProject.Contains("<IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>", StringComparison.Ordinal)
-        && v130DesktopProject.Contains("<DebugType>embedded</DebugType>", StringComparison.Ordinal)
-        && v130DesktopProject.Contains("<CopyOutputSymbolsToPublishDirectory>false</CopyOutputSymbolsToPublishDirectory>", StringComparison.Ordinal)
-        && !v130CoreProject.Contains("1.2.0", StringComparison.Ordinal)
-        && !v130DesktopProject.Contains("1.2.0", StringComparison.Ordinal),
-        "both projects declare 1.3.0 and desktop publish defaults to a self-contained single-file win-x64 executable");
-    Check(File.ReadAllText(Path.Combine(v130DesktopRoot, "Services", "GitHubReleaseUpdateService.cs")).Contains("AchievementSync-Update/1.3.0", StringComparison.Ordinal)
-        && File.ReadAllText(Path.Combine(v130DesktopRoot, "Services", "SteamCommunityCatalogClient.cs")).Contains("AchievementSync/1.3.0", StringComparison.Ordinal),
-        "HTTP user-agent strings advertise version 1.3.0");
+    var v140CoreProject = File.ReadAllText(Path.Combine(v140CoreRoot, "AchievementSync.Core.csproj"));
+    var v140DesktopProject = File.ReadAllText(Path.Combine(v140DesktopRoot, "AchievementSync.Desktop.csproj"));
+    Check(v140CoreProject.Contains("<Version>1.4.0</Version>", StringComparison.Ordinal)
+        && v140CoreProject.Contains("<DebugType>embedded</DebugType>", StringComparison.Ordinal)
+        && v140DesktopProject.Contains("<Version>1.4.0</Version>", StringComparison.Ordinal)
+        && v140DesktopProject.Contains("<AssemblyVersion>1.4.0.0</AssemblyVersion>", StringComparison.Ordinal)
+        && v140DesktopProject.Contains("<FileVersion>1.4.0</FileVersion>", StringComparison.Ordinal)
+        && v140DesktopProject.Contains("<InformationalVersion>1.4.0</InformationalVersion>", StringComparison.Ordinal)
+        && v140DesktopProject.Contains("<RuntimeIdentifier Condition=\"'$(IsPublishing)' == 'true' and '$(RuntimeIdentifier)' == ''\">win-x64</RuntimeIdentifier>", StringComparison.Ordinal)
+        && v140DesktopProject.Contains("<SelfContained Condition=\"'$(IsPublishing)' == 'true'\">true</SelfContained>", StringComparison.Ordinal)
+        && v140DesktopProject.Contains("<PublishSingleFile>true</PublishSingleFile>", StringComparison.Ordinal)
+        && v140DesktopProject.Contains("<IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>", StringComparison.Ordinal)
+        && v140DesktopProject.Contains("<DebugType>embedded</DebugType>", StringComparison.Ordinal)
+        && v140DesktopProject.Contains("<CopyOutputSymbolsToPublishDirectory>false</CopyOutputSymbolsToPublishDirectory>", StringComparison.Ordinal)
+        && !v140CoreProject.Contains("1.2.0", StringComparison.Ordinal)
+        && !v140DesktopProject.Contains("1.2.0", StringComparison.Ordinal),
+        "both projects declare 1.4.0 and desktop publish defaults to a self-contained single-file win-x64 executable");
+    Check(File.ReadAllText(Path.Combine(v140DesktopRoot, "Services", "GitHubReleaseUpdateService.cs")).Contains("AchievementSync-Update/1.4.0", StringComparison.Ordinal)
+        && File.ReadAllText(Path.Combine(v140DesktopRoot, "Services", "SteamCommunityCatalogClient.cs")).Contains("AchievementSync/1.4.0", StringComparison.Ordinal),
+        "HTTP user-agent strings advertise version 1.4.0");
 
-    System.Xml.Linq.XNamespace v130XamlNamespace = "http://schemas.microsoft.com/winfx/2006/xaml";
-    var v130Documents = new[]
+    System.Xml.Linq.XNamespace v140XamlNamespace = "http://schemas.microsoft.com/winfx/2006/xaml";
+    var v140Documents = new[]
     {
-        System.Xml.Linq.XDocument.Load(Path.Combine(v130DesktopRoot, "MainWindow.xaml")),
-        System.Xml.Linq.XDocument.Load(Path.Combine(v130DesktopRoot, "Themes", "ModernTheme.xaml")),
-        System.Xml.Linq.XDocument.Load(Path.Combine(v130DesktopRoot, "App.xaml")),
-        System.Xml.Linq.XDocument.Load(Path.Combine(v130DesktopRoot, "Views", "MappingReviewDialog.xaml"))
+        System.Xml.Linq.XDocument.Load(Path.Combine(v140DesktopRoot, "MainWindow.xaml")),
+        System.Xml.Linq.XDocument.Load(Path.Combine(v140DesktopRoot, "Themes", "ModernTheme.xaml")),
+        System.Xml.Linq.XDocument.Load(Path.Combine(v140DesktopRoot, "App.xaml")),
+        System.Xml.Linq.XDocument.Load(Path.Combine(v140DesktopRoot, "Views", "MappingReviewDialog.xaml"))
     };
-    Check(v130Documents.All(document => document.Root is not null),
+    Check(v140Documents.All(document => document.Root is not null),
         "MainWindow.xaml, ModernTheme.xaml, App.xaml and MappingReviewDialog.xaml are well-formed XML");
 
-    var v130KnownKeys = v130Documents
+    var v140KnownKeys = v140Documents
         .SelectMany(document => document.Descendants())
-        .Select(element => (string?)element.Attribute(v130XamlNamespace + "Key"))
+        .Select(element => (string?)element.Attribute(v140XamlNamespace + "Key"))
         .OfType<string>()
         .ToHashSet(StringComparer.Ordinal);
-    var mappingReviewXaml = File.ReadAllText(Path.Combine(v130DesktopRoot, "Views", "MappingReviewDialog.xaml"));
-    var v130UnresolvedResources = new[] { mainWindowXaml, modernThemeXaml, mappingReviewXaml }
+    var mappingReviewXaml = File.ReadAllText(Path.Combine(v140DesktopRoot, "Views", "MappingReviewDialog.xaml"));
+    var v140UnresolvedResources = new[] { mainWindowXaml, modernThemeXaml, mappingReviewXaml }
         .SelectMany(text => System.Text.RegularExpressions.Regex
             .Matches(text, @"\{(?:StaticResource|DynamicResource)\s+([\w.]+)\}")
             .Select(match => match.Groups[1].Value))
         .Distinct(StringComparer.Ordinal)
-        .Where(key => !v130KnownKeys.Contains(key))
+        .Where(key => !v140KnownKeys.Contains(key))
         .ToArray();
-    Check(v130UnresolvedResources.Length == 0,
-        "every resource key used by MainWindow, ModernTheme and Mapping Review resolves (unresolved: " + string.Join(", ", v130UnresolvedResources) + ")");
+    Check(v140UnresolvedResources.Length == 0,
+        "every resource key used by MainWindow, ModernTheme and Mapping Review resolves (unresolved: " + string.Join(", ", v140UnresolvedResources) + ")");
     Check(mappingReviewXaml.Contains("<Grid Margin=\"22\" Background=\"{StaticResource Modern.CanvasBrush}\"", StringComparison.Ordinal)
         && !System.Text.RegularExpressions.Regex.IsMatch(mappingReviewXaml,
             "<Window\\b[^>]*Background=\"\\{StaticResource Modern\\.CanvasBrush\\}"),
         "Mapping Review resolves its canvas brush from content after its window resources load");
 
-    var v130ImplicitThemeStyles = v130Documents[1].Root!.Elements()
-        .Where(element => element.Name.LocalName == "Style" && element.Attribute(v130XamlNamespace + "Key") is null)
+    var v140ImplicitThemeStyles = v140Documents[1].Root!.Elements()
+        .Where(element => element.Name.LocalName == "Style" && element.Attribute(v140XamlNamespace + "Key") is null)
         .ToArray();
-    Check(v130ImplicitThemeStyles.Length == 0,
+    Check(v140ImplicitThemeStyles.Length == 0,
         "ModernTheme declares keyed styles only, so no other window or control changes appearance");
 
-    var v130MainWindowCode = File.ReadAllText(Path.Combine(v130DesktopRoot, "MainWindow.xaml.cs"));
-    var v130ClickHandlers = System.Text.RegularExpressions.Regex.Matches(mainWindowXaml, "\\bClick=\"(\\w+)\"")
+    var v140MainWindowCode = File.ReadAllText(Path.Combine(v140DesktopRoot, "MainWindow.xaml.cs"));
+    var v140ClickHandlers = System.Text.RegularExpressions.Regex.Matches(mainWindowXaml, "\\bClick=\"(\\w+)\"")
         .Select(match => match.Groups[1].Value)
         .Distinct(StringComparer.Ordinal)
         .ToArray();
-    Check(v130ClickHandlers.Length >= 4
-        && v130ClickHandlers.All(handler => v130MainWindowCode.Contains(handler + "(", StringComparison.Ordinal)),
+    Check(v140ClickHandlers.Length >= 4
+        && v140ClickHandlers.All(handler => v140MainWindowCode.Contains(handler + "(", StringComparison.Ordinal)),
         "every Click handler in MainWindow.xaml still exists in the code-behind");
     Check(new[] { "AchievementEnablerHost", "GitHubTokenBox", "RetroAchievementsApiKeyBox" }
             .All(name => mainWindowXaml.Contains("x:Name=\"" + name + "\"", StringComparison.Ordinal)
-                && v130MainWindowCode.Contains(name, StringComparison.Ordinal)),
+                && v140MainWindowCode.Contains(name, StringComparison.Ordinal)),
         "named elements used by the code-behind are still declared in MainWindow.xaml");
     Check(mainWindowXaml.Contains("Binding OpenEnablerWizardCommand", StringComparison.Ordinal)
         && System.Text.RegularExpressions.Regex.IsMatch(mainWindowXaml,
             "Binding IsEnablerVisible, Converter=\\{StaticResource BoolToVisibility\\}\\}\"\\s*>\\s*<ContentControl x:Name=\"AchievementEnablerHost\"\\s*/>"),
         "the Achievement Enabler navigation command and host area are untouched by the redesign");
 
-    var v130PropertyNames = v130DesktopAssembly.GetTypes().Concat(v130CoreAssembly.GetTypes())
+    var v140PropertyNames = v140DesktopAssembly.GetTypes().Concat(v140CoreAssembly.GetTypes())
         .SelectMany(type => type.GetProperties(BindingFlags.Instance | BindingFlags.Public))
         .Select(property => property.Name)
         .ToHashSet(StringComparer.Ordinal);
-    var v130MissingBindings = System.Text.RegularExpressions.Regex
+    var v140MissingBindings = System.Text.RegularExpressions.Regex
         .Matches(mainWindowXaml, @"\{Binding\s+(?:Path=)?(?:DataContext\.)?([A-Za-z_][A-Za-z0-9_]*)")
         .Select(match => match.Groups[1].Value)
         .Distinct(StringComparer.Ordinal)
-        .Where(name => name != "ViewportHeight" && !v130PropertyNames.Contains(name))
+        .Where(name => name != "ViewportHeight" && !v140PropertyNames.Contains(name))
         .ToArray();
-    Check(v130MissingBindings.Length == 0,
-        "every MainWindow binding names a real view-model property (missing: " + string.Join(", ", v130MissingBindings) + ")");
+    Check(v140MissingBindings.Length == 0,
+        "every MainWindow binding names a real view-model property (missing: " + string.Join(", ", v140MissingBindings) + ")");
     Check(new[] { "IsScanning", "IsLibraryEmpty", "IsGameResultsEmpty", "IsGamesVisible", "IsPlatformsVisible", "IsActivityVisible", "IsEnablerVisible", "IsSettingsVisible" }
             .All(name => typeof(MainViewModel).GetProperty(name)?.PropertyType == typeof(bool))
         && typeof(GameCardViewModel).GetProperty("Progress")?.PropertyType == typeof(double),
         "properties read by the redesigned triggers (active nav, skeletons, completion badge) exist with the expected types");
 
-    var v130ThemeOutcomes = RunOnStaThread(() =>
+    var v140ThemeOutcomes = RunOnStaThread(() =>
     {
         var outcomes = new List<(bool Passed, string Description)>();
         var themeText = modernThemeXaml.Replace(
             "clr-namespace:AchievementSync.Desktop.Helpers\"",
-            "clr-namespace:AchievementSync.Desktop.Helpers;assembly=" + v130DesktopAssembly.GetName().Name + "\"",
+            "clr-namespace:AchievementSync.Desktop.Helpers;assembly=" + v140DesktopAssembly.GetName().Name + "\"",
             StringComparison.Ordinal);
         using var themeStream = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(themeText));
         var theme = (System.Windows.ResourceDictionary)System.Windows.Markup.XamlReader.Load(themeStream);
@@ -3244,7 +3326,7 @@ try
             "search box can be registered as the Ctrl+F focus target"));
         return outcomes;
     });
-    foreach (var outcome in v130ThemeOutcomes)
+    foreach (var outcome in v140ThemeOutcomes)
         Check(outcome.Passed, outcome.Description);
 
     var mappingReviewDialogCreated = RunOnStaThread(() =>
@@ -3258,7 +3340,7 @@ try
         "Mapping Review dialog initializes on an STA thread with its canvas background resolved");
 
     // =========================================================================
-    // NEW PLATFORMS & FEATURES VERIFICATION (v1.3.0 Complete Platform Support)
+    // NEW PLATFORMS & FEATURES VERIFICATION (v1.4.0 Complete Platform Support)
     // =========================================================================
 
     // 1. SteamAppIdResolver: Normalization & Resolution Pipeline

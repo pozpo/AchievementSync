@@ -11,6 +11,7 @@ public sealed class IniAchievementParser : IAchievementParser
 {
     private static readonly HashSet<string> IniNames = new(StringComparer.OrdinalIgnoreCase)
     {
+        "achievement.ini",
         "achievements.ini",
         "achiev.ini"
     };

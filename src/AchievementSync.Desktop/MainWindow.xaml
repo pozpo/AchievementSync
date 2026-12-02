@@ -540,7 +540,7 @@
                                         <Grid.ColumnDefinitions><ColumnDefinition Width="1.1*"/><ColumnDefinition Width="1.2*"/><ColumnDefinition Width="0.8*"/></Grid.ColumnDefinitions>
                                         <StackPanel Margin="0,0,10,0"><TextBlock Text="OWNER" Style="{StaticResource Modern.Text.Overline}" Margin="2,0,0,5"/><TextBox Text="{Binding GitHubOwner, UpdateSourceTrigger=LostFocus}" Style="{StaticResource Modern.TextBox}" ToolTip="Your GitHub account name"/></StackPanel>
                                         <StackPanel Grid.Column="1" Margin="0,0,10,0"><TextBlock Text="REPOSITORY" Style="{StaticResource Modern.Text.Overline}" Margin="2,0,0,5"/><TextBox Text="{Binding GitHubRepository, UpdateSourceTrigger=LostFocus}" Style="{StaticResource Modern.TextBox}" ToolTip="Your achievement-viewer fork"/></StackPanel>
-                                        <StackPanel Grid.Column="2"><TextBlock Text="BRANCH" Style="{StaticResource Modern.Text.Overline}" Margin="2,0,0,5"/><TextBox Text="{Binding GitHubBranch, UpdateSourceTrigger=LostFocus}" Style="{StaticResource Modern.TextBox}" ToolTip="For example: user"/></StackPanel>
+                                        <StackPanel Grid.Column="2"><TextBlock Text="DATA BRANCH" Style="{StaticResource Modern.Text.Overline}" Margin="2,0,0,5"/><TextBlock Text="user" FontSize="13" FontWeight="SemiBold" Margin="2,8,0,0" ToolTip="AchievementSync always stores data on the user branch."/></StackPanel>
                                     </Grid>
 
                                     <StackPanel Grid.Column="1" Grid.Row="1" Margin="0,4,18,0">
@@ -579,7 +579,7 @@
                                     </StackPanel>
                                     <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,16,0">
                                         <Button Content="Backup saves" Command="{Binding BackupSavesCommand}" IsEnabled="{Binding CanBackup}" Style="{StaticResource Modern.PrimaryButton}" Padding="14,9" Margin="0,0,0,8" ToolTip="Connect GitHub first. Finds saves in known and configured folders, including saves with no achievement file. Steam-mapped saves go to AppID/&lt;id&gt;/save; unmatched native and platform saves go to AppID/_platforms/&lt;platform&gt;/&lt;root&gt;/&lt;game&gt;. Older PlatformSave backups remain restorable."/>
-                                        <Button Content="Restore from GitHub" Command="{Binding RestoreSavesCommand}" IsEnabled="{Binding CanRestore}" Style="{StaticResource Modern.SecondaryButton}" Padding="14,9" ToolTip="Connect GitHub first. Scans the selected branch even on a new PC with an empty library, then restores missing saves and achievements to the paths recorded in restoration-manifest.json. Existing files are kept."/>
+                                        <Button Content="Restore from GitHub" Command="{Binding RestoreSavesCommand}" IsEnabled="{Binding CanRestore}" Style="{StaticResource Modern.SecondaryButton}" Padding="14,9" ToolTip="Connect GitHub first. Scans the user branch even on a new PC with an empty library, then restores missing saves and achievements to the paths recorded in restoration-manifest.json. Existing files are kept."/>
                                     </StackPanel>
                                     <StackPanel Grid.Column="2">
                                         <TextBlock Text="RESTORE" Style="{StaticResource Modern.Text.Overline}"/>

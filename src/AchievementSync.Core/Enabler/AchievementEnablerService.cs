@@ -1770,6 +1770,22 @@ public sealed class AchievementEnablerService
     {
         var isR2 = target == EnablerTarget.UplayR2;
         var variantName = isR2 ? "Ubisoft Connect R2" : "Ubisoft Connect R1";
+        var markerNames = isR2
+            ? new HashSet<string>(["uplay_r2.ini", "upc_r2.ini"], StringComparer.OrdinalIgnoreCase)
+            : new HashSet<string>(["uplay_r1.ini", "upc_r1.ini"], StringComparer.OrdinalIgnoreCase);
+        var markerScan = FindUbisoftConfigurationMarker(detection.GameDirectory, markerNames);
+        if (markerScan.Error is not null)
+        {
+            blockers.Add($"Unable to verify {variantName} configuration because the selected game folder could not be fully scanned ({markerScan.Error}). Check the folder permissions and try again.");
+            return;
+        }
+        if (!markerScan.Found)
+        {
+            var markerVariant = isR2 ? "Ubisoft R2" : "Ubisoft R1";
+            var expectedMarkers = isR2 ? "uplay_r2.ini or upc_r2.ini" : "uplay_r1.ini or upc_r1.ini";
+            blockers.Add($"{markerVariant} configuration was not detected. The selected game folder must contain {expectedMarkers} before Achievement Enabler can configure this game.");
+            return;
+        }
 
         string? bundledRuntime = null;
         try
@@ -1895,6 +1911,123 @@ public sealed class AchievementEnablerService
             warnings.Add($"No executable was selected, so the {variantName} desktop shortcut cannot be created.");
 
         notes.Add($"{variantName} emulator configured in '{destination}'. Save data and earned achievements will be stored in '{savePath}'.");
+    }
+
+    private (bool Found, string? Error) FindUbisoftConfigurationMarker(
+        string gameDirectory, IReadOnlySet<string> markerNames)
+    {
+        try
+        {
+            var excludedRoots = new[]
+            {
+                _adaptersRoot,
+                _metadataRoot,
+                _universeLanDataRoot,
+                Path.Combine(_localAppDataRoot, "AchievementSync"),
+                Path.Combine(_applicationDataRoot, "Achievements"),
+                EmbeddedUplayR1Runtime.RootPath,
+                EmbeddedUplayR2Runtime.RootPath,
+                AppContext.BaseDirectory,
+                Path.Combine(AppContext.BaseDirectory, "Resources"),
+                FindSourceResourcesDirectory()
+            }.Where(root => !string.IsNullOrWhiteSpace(root))
+                .Select(root => Path.GetFullPath(root!))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            var selectedRoot = Path.GetFullPath(gameDirectory);
+            var rootAttributes = File.GetAttributes(selectedRoot);
+            if ((rootAttributes & FileAttributes.Directory) == 0)
+                return (false, "the selected path is not a directory");
+
+            // Treat the selected folder itself as the installation root if it is a junction,
+            // but reject nested links that resolve outside that selected installation.
+            if ((rootAttributes & FileAttributes.ReparsePoint) != 0)
+            {
+                var rootTarget = new DirectoryInfo(selectedRoot).ResolveLinkTarget(returnFinalTarget: true);
+                if (rootTarget is null)
+                    return (false, "the selected folder link could not be resolved");
+                selectedRoot = Path.GetFullPath(rootTarget.FullName);
+                if ((File.GetAttributes(selectedRoot) & FileAttributes.Directory) == 0)
+                    return (false, "the selected folder link does not point to a directory");
+            }
+            if (excludedRoots.Any(root => IsPathWithin(root, selectedRoot)))
+                return (false, "the selected folder is an AchievementSync application, resource, adapter, or metadata directory");
+
+            bool IsExcluded(string path) => excludedRoots.Any(root => IsPathWithin(root, path));
+
+            var pending = new Stack<string>();
+            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var found = false;
+            pending.Push(selectedRoot);
+            while (pending.Count > 0)
+            {
+                var currentDirectory = Path.GetFullPath(pending.Pop());
+                var currentAttributes = File.GetAttributes(currentDirectory);
+                if ((currentAttributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    var currentTarget = new DirectoryInfo(currentDirectory).ResolveLinkTarget(returnFinalTarget: true);
+                    if (currentTarget is null)
+                        return (false, "a nested directory link could not be resolved");
+                    currentDirectory = Path.GetFullPath(currentTarget.FullName);
+                    if (!IsPathWithin(selectedRoot, currentDirectory)) continue;
+                    currentAttributes = File.GetAttributes(currentDirectory);
+                }
+                if ((currentAttributes & FileAttributes.Directory) == 0) continue;
+                if (IsExcluded(currentDirectory)) continue;
+                if (!visited.Add(currentDirectory)) continue;
+
+                foreach (var file in Directory.GetFiles(currentDirectory, "*", SearchOption.TopDirectoryOnly))
+                {
+                    if (!markerNames.Contains(Path.GetFileName(file))) continue;
+                    var attributes = File.GetAttributes(file);
+                    if ((attributes & FileAttributes.ReparsePoint) != 0)
+                    {
+                        var fileTarget = new FileInfo(file).ResolveLinkTarget(returnFinalTarget: true);
+                        if (fileTarget is null)
+                            return (false, "a matching marker link could not be resolved");
+                        var targetPath = Path.GetFullPath(fileTarget.FullName);
+                        if (!IsPathWithin(selectedRoot, targetPath) || IsExcluded(targetPath)) continue;
+                        attributes = File.GetAttributes(targetPath);
+                        if ((attributes & FileAttributes.Directory) != 0) continue;
+                    }
+                    found = true;
+                }
+
+                foreach (var childDirectory in Directory.GetDirectories(currentDirectory, "*", SearchOption.TopDirectoryOnly))
+                {
+                    var attributes = File.GetAttributes(childDirectory);
+                    var directoryToScan = Path.GetFullPath(childDirectory);
+                    if ((attributes & FileAttributes.ReparsePoint) != 0)
+                    {
+                        var directoryTarget = new DirectoryInfo(childDirectory).ResolveLinkTarget(returnFinalTarget: true);
+                        if (directoryTarget is null)
+                            return (false, "a nested directory link could not be resolved");
+                        directoryToScan = Path.GetFullPath(directoryTarget.FullName);
+                        if (!IsPathWithin(selectedRoot, directoryToScan) || IsExcluded(directoryToScan)) continue;
+                        if ((File.GetAttributes(directoryToScan) & FileAttributes.Directory) == 0) continue;
+                    }
+                    if (IsExcluded(directoryToScan)) continue;
+                    pending.Push(directoryToScan);
+                }
+            }
+
+            return (found, null);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
+                                           or System.Security.SecurityException or ArgumentException or NotSupportedException)
+        {
+            return (false, exception.Message);
+        }
+    }
+
+    private static string? FindSourceResourcesDirectory()
+    {
+        for (var directory = new DirectoryInfo(AppContext.BaseDirectory); directory is not null; directory = directory.Parent)
+        {
+            var candidate = Path.Combine(directory.FullName, "src", "AchievementSync.Core", "Resources");
+            if (Directory.Exists(candidate)) return Path.GetFullPath(candidate);
+        }
+        return null;
     }
 
     private void BuildLumaPlayPlan(EnablerDetection detection, string? gameId,

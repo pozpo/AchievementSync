@@ -11,7 +11,9 @@ public sealed class AppSettings
     // Empty until an authenticated GitHub identity is verified. Never default to a developer account.
     public string GitHubOwner { get; set; } = string.Empty;
     public string GitHubRepository { get; set; } = "achievement-viewer";
-    public string GitHubBranch { get; set; } = "user";
+    // The viewer website stays on main; AchievementSync data always belongs on user.
+    // A setter is retained so legacy settings JSON can be read without preserving its value.
+    public string GitHubBranch { get => "user"; set { } }
     public string GitHubLogin { get; set; } = string.Empty;
     public Dictionary<string, GitHubRepositoryPreference> GitHubRepositoryPreferences { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public string GitHubDisplayName { get; set; } = string.Empty;
@@ -58,7 +60,7 @@ public sealed class GitHubRepositoryPreference
 {
     public string Owner { get; set; } = string.Empty;
     public string Repository { get; set; } = "achievement-viewer";
-    public string Branch { get; set; } = "user";
+    public string Branch { get => "user"; set { } }
 }
 
 public sealed class CustomLocationPreference

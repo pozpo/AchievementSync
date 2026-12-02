@@ -182,7 +182,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         _settings = settings ?? _settingsStore.Load();
         _settings.GitHubRepositoryPreferences ??= new Dictionary<string, GitHubRepositoryPreference>(StringComparer.OrdinalIgnoreCase);
         if (string.IsNullOrWhiteSpace(_settings.GitHubRepository)) _settings.GitHubRepository = "achievement-viewer";
-        if (string.IsNullOrWhiteSpace(_settings.GitHubBranch)) _settings.GitHubBranch = "user";
+        _settings.GitHubBranch = "user";
         _settings.ConfiguredGameSources ??= [];
         _settings.ConfiguredGameSources = _settings.ConfiguredGameSources.Where(HasConfiguredGameSourceData).ToList();
         if (_settings.AutoBackupSavesAfterPlaytime)
@@ -883,8 +883,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     }
     public string GitHubBranch
     {
-        get => _settings.GitHubBranch;
-        set { var cleaned = value?.Trim() ?? string.Empty; if (_settings.GitHubBranch == cleaned) return; InvalidateGitHubAccountOperations(); _settings.GitHubBranch = cleaned; _isGitHubRepositoryReady = false; GitHubAccountDestination.SaveCurrent(_settings); SaveSettings(); InvalidateGitHubPreview(); OnPropertyChanged(nameof(CanBuildGitHubPreview)); OnPropertyChanged(nameof(IsGitHubRepositoryReady)); CommandManager.InvalidateRequerySuggested(); }
+        get => "user";
+        set => _settings.GitHubBranch = "user";
     }
     public bool IsLibraryEmpty { get => _isLibraryEmpty; private set => Set(ref _isLibraryEmpty, value); }
     public bool IsGameResultsEmpty { get => _isGameResultsEmpty; private set => Set(ref _isGameResultsEmpty, value); }
@@ -1449,7 +1449,6 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 token,
                 _settings.GitHubLogin,
                 string.IsNullOrWhiteSpace(_settings.GitHubRepository) ? "achievement-viewer" : _settings.GitHubRepository,
-                string.IsNullOrWhiteSpace(_settings.GitHubBranch) ? "user" : _settings.GitHubBranch,
                 progress,
                 cancellationToken).ConfigureAwait(false);
             await Application.Current!.Dispatcher.InvokeAsync(() =>
@@ -1656,7 +1655,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             if (!string.Equals(GitHubOwner, _settings.GitHubLogin, StringComparison.OrdinalIgnoreCase))
                 throw new GitHubApiException("Choose a repository owned by the connected GitHub account.");
 
-            var target = new GitHubSyncTarget(GitHubOwner, GitHubRepository, GitHubBranch);
+            var target = new GitHubSyncTarget(GitHubOwner, GitHubRepository);
             var exportPlan = await BuildGitHubAchievementExportsAsync(operationToken);
             var planned = exportPlan.Files;
             var failures = exportPlan.Failures;
@@ -1979,7 +1978,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 if (!string.Equals(GitHubOwner, _settings.GitHubLogin, StringComparison.OrdinalIgnoreCase))
                     throw new GitHubApiException("Choose a repository owned by the connected GitHub account.");
 
-                var target = new GitHubSyncTarget(GitHubOwner, GitHubRepository, GitHubBranch);
+                var target = new GitHubSyncTarget(GitHubOwner, GitHubRepository);
                 var preview = await _githubSyncClient.BuildPreviewAsync(token, target, planned, operationToken);
                 if (preview.Changes.Count == 0) { AutoSyncStatus = $"Auto-sync: {profile.Title ?? appId} is already up to date."; return; }
                 var result = await _githubSyncClient.PushAsync(token, preview, operationToken);
@@ -2023,7 +2022,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             if (!string.Equals(GitHubOwner, _settings.GitHubLogin, StringComparison.OrdinalIgnoreCase))
                 throw new GitHubApiException("Choose a repository owned by the connected GitHub account.");
 
-            var target = new GitHubSyncTarget(GitHubOwner, GitHubRepository, GitHubBranch);
+            var target = new GitHubSyncTarget(GitHubOwner, GitHubRepository);
             BulkSyncStatus = "Waiting for Game Library achievement data…";
             var exportPlan = await BuildGitHubAchievementExportsAsync(operationToken);
             var planned = exportPlan.Files;
@@ -2669,7 +2668,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 if (confirmation != MessageBoxResult.Yes) { BackupStatus = "Backup cancelled."; return false; }
             }
 
-            var target = new GitHubSyncTarget(GitHubOwner, GitHubRepository, GitHubBranch);
+            var target = new GitHubSyncTarget(GitHubOwner, GitHubRepository);
             BackupStatus = $"Uploading backup… 0% ({saves.Count:N0} saves · {FormatBytes(_backupBytesTotal)})";
             var saveBackupProgress = new Progress<AchievementSync.Core.Synchronization.SaveBackupProgress>(update =>
             {
@@ -2766,7 +2765,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             if (!string.Equals(GitHubOwner, _settings.GitHubLogin, StringComparison.OrdinalIgnoreCase))
                 throw new GitHubApiException("Choose a repository owned by the connected GitHub account.");
 
-            var target = new GitHubSyncTarget(GitHubOwner, GitHubRepository, GitHubBranch);
+            var target = new GitHubSyncTarget(GitHubOwner, GitHubRepository);
             // A fresh install has no library AppIDs yet. An empty filter deliberately means “enumerate the branch”.
             var plans = await _githubSyncClient.PullSaveBackupAsync(
                 token, target, Array.Empty<string>(), BuildPlatformSourceOptions(), operationToken);

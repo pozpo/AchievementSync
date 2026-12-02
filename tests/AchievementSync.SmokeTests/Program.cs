@@ -3055,6 +3055,7 @@ try
     var mockUplayR2Game = Path.Combine(tempRoot, "MockUplayR2Game");
     Directory.CreateDirectory(mockUplayR2Game);
     File.WriteAllText(Path.Combine(mockUplayR2Game, "uplay_r2_loader64.dll"), "fake-original-dll");
+    File.WriteAllText(Path.Combine(mockUplayR2Game, "uplay_r2.ini"), "[Settings]\n");
     var uplayR2Detect = await enablerService.DetectAsync(mockUplayR2Game);
     Check(uplayR2Detect.SuggestedTarget == AchievementSync.Core.Enabler.EnablerTarget.UplayR2, "Uplay R2 game detected correctly");
     var uplayR2Plan = enablerService.BuildPlan(uplayR2Detect, AchievementSync.Core.Enabler.EnablerTarget.UplayR2, gameIdOverride: "12345");
@@ -3069,12 +3070,120 @@ try
     var mockUplayR1Game = Path.Combine(tempRoot, "MockUplayR1Game");
     Directory.CreateDirectory(mockUplayR1Game);
     File.WriteAllText(Path.Combine(mockUplayR1Game, "upc_r1_loader64.dll"), "fake-original-dll");
+    File.WriteAllText(Path.Combine(mockUplayR1Game, "upc_r1.ini"), "[Settings]\n");
     var uplayR1Detect = await enablerService.DetectAsync(mockUplayR1Game);
     Check(uplayR1Detect.SuggestedTarget == AchievementSync.Core.Enabler.EnablerTarget.UplayR1, "Uplay R1 game detected correctly");
     var uplayR1Plan = enablerService.BuildPlan(uplayR1Detect, AchievementSync.Core.Enabler.EnablerTarget.UplayR1, gameIdOverride: "12345");
     Check(uplayR1Plan.Blockers.Count == 0, "Uplay R1 plan has zero blockers");
     var uplayR1Apply = enablerService.Apply(uplayR1Plan);
     Check(uplayR1Apply.FilesWritten > 0, "Uplay R1 plan applied successfully");
+
+    async Task<EnablerPlan> BuildUbisoftMarkerFixture(string fixtureName, EnablerTarget target, params string[] markerPaths)
+    {
+        var gameRoot = Path.Combine(tempRoot, "Ubisoft Marker Preflight", fixtureName);
+        Directory.CreateDirectory(gameRoot);
+        var loaderName = target == EnablerTarget.UplayR2 ? "uplay_r2_loader64.dll" : "uplay_r1_loader64.dll";
+        File.WriteAllText(Path.Combine(gameRoot, loaderName), "fixture loader");
+        foreach (var markerPath in markerPaths)
+        {
+            var fullPath = Path.Combine(gameRoot, markerPath);
+            Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
+            File.WriteAllText(fullPath, "[Ubisoft fixture]\n");
+        }
+
+        var detection = await enablerService.DetectAsync(gameRoot);
+        return enablerService.BuildPlan(detection, target, gameIdOverride: "12345", targetSelectionConfirmed: true);
+    }
+
+    var r1UplayMarkerPlan = await BuildUbisoftMarkerFixture("R1-uplay-marker", EnablerTarget.UplayR1, "uplay_r1.ini");
+    var r1UpcMarkerPlan = await BuildUbisoftMarkerFixture("R1-upc-marker", EnablerTarget.UplayR1, "upc_r1.ini");
+    var r2UplayMarkerPlan = await BuildUbisoftMarkerFixture("R2-uplay-marker", EnablerTarget.UplayR2, "uplay_r2.ini");
+    var r2UpcMarkerPlan = await BuildUbisoftMarkerFixture("R2-upc-marker", EnablerTarget.UplayR2, "upc_r2.ini");
+    Check(r1UplayMarkerPlan.Blockers.Count == 0, "Ubisoft R1 preflight accepts uplay_r1.ini");
+    Check(r1UpcMarkerPlan.Blockers.Count == 0, "Ubisoft R1 preflight accepts upc_r1.ini when it is the only matching marker");
+    Check(r2UplayMarkerPlan.Blockers.Count == 0, "Ubisoft R2 preflight accepts uplay_r2.ini");
+    Check(r2UpcMarkerPlan.Blockers.Count == 0, "Ubisoft R2 preflight accepts upc_r2.ini when it is the only matching marker");
+
+    var nestedR1MarkerPlan = await BuildUbisoftMarkerFixture("nested-R1-marker", EnablerTarget.UplayR1,
+        Path.Combine("Binaries", "Win64", "upc_r1.ini"));
+    Check(nestedR1MarkerPlan.Blockers.Count == 0,
+        "Ubisoft marker preflight finds a matching INI in a nested game directory");
+    var caseInsensitiveR1MarkerPlan = await BuildUbisoftMarkerFixture("case-insensitive-R1-marker", EnablerTarget.UplayR1,
+        "UPLAY_R1.INI");
+    Check(caseInsensitiveR1MarkerPlan.Blockers.Count == 0,
+        "Ubisoft marker preflight matches expected filenames case-insensitively");
+
+    var r1WrongVersionPlan = await BuildUbisoftMarkerFixture("R1-has-only-R2-marker", EnablerTarget.UplayR1, "upc_r2.ini");
+    var r2WrongVersionPlan = await BuildUbisoftMarkerFixture("R2-has-only-R1-marker", EnablerTarget.UplayR2, "uplay_r1.ini");
+    Check(r1WrongVersionPlan.Blockers.Count > 0 && r1WrongVersionPlan.Items.Count == 0,
+        "Ubisoft R1 preflight rejects R2-only markers before creating deployment operations");
+    Check(r2WrongVersionPlan.Blockers.Count > 0 && r2WrongVersionPlan.Items.Count == 0,
+        "Ubisoft R2 preflight rejects R1-only markers before creating deployment operations");
+
+    var r1BackupOnlyPlan = await BuildUbisoftMarkerFixture("R1-backup-only", EnablerTarget.UplayR1, "uplay_r1.ini.BAK");
+    var r1MissingMarkerPlan = await BuildUbisoftMarkerFixture("R1-no-marker", EnablerTarget.UplayR1);
+    var r2MissingMarkerPlan = await BuildUbisoftMarkerFixture("R2-no-marker", EnablerTarget.UplayR2);
+    Check(r1BackupOnlyPlan.Blockers.Count > 0 && r1BackupOnlyPlan.Items.Count == 0,
+        "Ubisoft marker preflight does not accept a .BAK file by itself");
+    Check(r1MissingMarkerPlan.Blockers.Count > 0 && r1MissingMarkerPlan.Items.Count == 0
+        && r1MissingMarkerPlan.Blockers[0].Contains("Ubisoft R1 configuration was not detected", StringComparison.Ordinal)
+        && r2MissingMarkerPlan.Blockers.Count > 0 && r2MissingMarkerPlan.Items.Count == 0
+        && r2MissingMarkerPlan.Blockers[0].Contains("Ubisoft R2 configuration was not detected", StringComparison.Ordinal),
+        "Ubisoft R1 and R2 both block when their matching configuration marker is absent");
+
+    var runtimeOnlyPlan = await BuildUbisoftMarkerFixture("R1-bundled-template-only", EnablerTarget.UplayR1);
+    Check(File.Exists(Path.Combine(uplayR1Path, "uplay_r1.ini"))
+        && runtimeOnlyPlan.Blockers.Count > 0 && runtimeOnlyPlan.Items.Count == 0,
+        "Ubisoft runtime INI templates do not satisfy the selected game's marker preflight");
+
+    var sourceUplayResourceRoot = Path.Combine(repositoryRoot.FullName, "src", "AchievementSync.Core", "Resources", "UplayR1Template");
+    var sourceResourceDetection = new EnablerDetection(sourceUplayResourceRoot, null, "12345", EnablerTarget.UplayR1,
+        [], sourceUplayResourceRoot, [], false);
+    var sourceResourcePlan = enablerService.BuildPlan(sourceResourceDetection, EnablerTarget.UplayR1,
+        gameIdOverride: "12345", targetSelectionConfirmed: true);
+    var applicationDirectory = Path.GetFullPath(AppContext.BaseDirectory);
+    var applicationDirectoryDetection = new EnablerDetection(applicationDirectory, null, "12345", EnablerTarget.UplayR1,
+        [], applicationDirectory, [], false);
+    var applicationDirectoryPlan = enablerService.BuildPlan(applicationDirectoryDetection, EnablerTarget.UplayR1,
+        gameIdOverride: "12345", targetSelectionConfirmed: true);
+    Check(sourceResourcePlan.Blockers.Count > 0 && sourceResourcePlan.Items.Count == 0
+        && applicationDirectoryPlan.Blockers.Count > 0 && applicationDirectoryPlan.Items.Count == 0,
+        "Ubisoft marker preflight rejects embedded Resource and application directories as game evidence");
+
+    var excludedTemplateGame = Path.Combine(tempRoot, "Ubisoft Marker Preflight", "excluded-template-only");
+    var excludedAdapterRoot = Path.Combine(excludedTemplateGame, "adapter-templates");
+    var excludedLocalAppDataRoot = Path.Combine(excludedTemplateGame, "local-profile");
+    var excludedRuntimeRoot = Path.Combine(excludedLocalAppDataRoot, "AchievementSync", "tools", "uplay");
+    Directory.CreateDirectory(excludedAdapterRoot);
+    Directory.CreateDirectory(excludedRuntimeRoot);
+    File.WriteAllText(Path.Combine(excludedAdapterRoot, "uplay_r1.ini"), "adapter template");
+    File.WriteAllText(Path.Combine(excludedRuntimeRoot, "upc_r1.ini"), "extracted runtime template");
+    File.WriteAllText(Path.Combine(excludedTemplateGame, "uplay_r1_loader64.dll"), "fixture loader");
+    var excludedTemplateService = new AchievementEnablerService(
+        adaptersRoot: excludedAdapterRoot,
+        localAppDataRoot: excludedLocalAppDataRoot,
+        applicationDataRoot: Path.Combine(tempRoot, "profile", "Roaming"),
+        desktopDirectory: Path.Combine(tempRoot, "Desktop"));
+    var excludedTemplateDetection = await excludedTemplateService.DetectAsync(excludedTemplateGame);
+    var excludedTemplatePlan = excludedTemplateService.BuildPlan(excludedTemplateDetection,
+        EnablerTarget.UplayR1, gameIdOverride: "12345", targetSelectionConfirmed: true);
+    Check(excludedTemplatePlan.Blockers.Count > 0 && excludedTemplatePlan.Items.Count == 0,
+        "Ubisoft marker preflight ignores adapter and extracted-runtime template directories");
+
+    var blockedGameRoot = Path.Combine(tempRoot, "Ubisoft Marker Preflight", "R1-no-marker");
+    var blockedFilesBeforeApply = Directory.EnumerateFiles(blockedGameRoot, "*", SearchOption.AllDirectories)
+        .Order(StringComparer.OrdinalIgnoreCase)
+        .ToDictionary(path => path, File.ReadAllBytes, StringComparer.OrdinalIgnoreCase);
+    var blockedApplyRejected = false;
+    try { enablerService.Apply(r1MissingMarkerPlan); }
+    catch (InvalidOperationException) { blockedApplyRejected = true; }
+    var blockedFilesAfterApply = Directory.EnumerateFiles(blockedGameRoot, "*", SearchOption.AllDirectories)
+        .Order(StringComparer.OrdinalIgnoreCase)
+        .ToDictionary(path => path, File.ReadAllBytes, StringComparer.OrdinalIgnoreCase);
+    Check(blockedApplyRejected && blockedFilesBeforeApply.Count == blockedFilesAfterApply.Count
+        && blockedFilesBeforeApply.All(pair => blockedFilesAfterApply.TryGetValue(pair.Key, out var bytes)
+            && pair.Value.AsSpan().SequenceEqual(bytes)),
+        "A Ubisoft marker-blocked plan cannot be applied and leaves its game folder unchanged");
 
     // 3. Epic Nemirtingas Plan & Apply
     var mockEpicGame = Path.Combine(tempRoot, "MockEpicGame");

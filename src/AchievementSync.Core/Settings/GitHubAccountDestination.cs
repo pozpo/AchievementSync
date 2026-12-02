@@ -20,13 +20,11 @@ public static class GitHubAccountDestination
             {
                 settings.GitHubOwner = preference.Owner;
                 settings.GitHubRepository = preference.Repository;
-                settings.GitHubBranch = preference.Branch;
             }
             else
             {
                 settings.GitHubOwner = account.Login;
                 settings.GitHubRepository = "achievement-viewer";
-                settings.GitHubBranch = "user";
             }
         }
         else if (!string.Equals(settings.GitHubOwner, account.Login, StringComparison.OrdinalIgnoreCase))
@@ -38,8 +36,7 @@ public static class GitHubAccountDestination
 
         settings.GitHubRepository = string.IsNullOrWhiteSpace(settings.GitHubRepository)
             ? "achievement-viewer" : settings.GitHubRepository.Trim();
-        settings.GitHubBranch = string.IsNullOrWhiteSpace(settings.GitHubBranch)
-            ? "user" : settings.GitHubBranch.Trim();
+        settings.GitHubBranch = "user";
         settings.GitHubLogin = account.Login;
         SaveCurrent(settings);
         return changed;
@@ -59,7 +56,7 @@ public static class GitHubAccountDestination
         {
             Owner = settings.GitHubOwner,
             Repository = settings.GitHubRepository,
-            Branch = settings.GitHubBranch
+            Branch = "user"
         };
     }
 

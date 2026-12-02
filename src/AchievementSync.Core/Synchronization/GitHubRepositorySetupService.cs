@@ -32,13 +32,11 @@ public sealed class GitHubRepositorySetupService
         string token,
         string expectedLogin,
         string repositoryName = UpstreamRepository,
-        string dataBranch = DataBranch,
         IProgress<string>? progress = null,
         CancellationToken cancellationToken = default)
     {
         ValidateName(expectedLogin, nameof(expectedLogin));
         ValidateName(repositoryName, nameof(repositoryName));
-        ValidateBranch(dataBranch);
         var identity = await GetAsync("user", token, cancellationToken).ConfigureAwait(false);
         var actualLogin = GitHubDeviceFlowClient.RequiredString(identity.RootElement, "login");
         if (!string.Equals(actualLogin, expectedLogin, StringComparison.OrdinalIgnoreCase))
@@ -107,11 +105,7 @@ public sealed class GitHubRepositorySetupService
         if (!await HasCompatibleViewerFilesAsync(actualLogin, repositoryName, repository.DefaultBranch, token, cancellationToken).ConfigureAwait(false))
             throw new GitHubApiException($"{target} already exists but is not a compatible Achievement Viewer repository. It was left unchanged.");
 
-        var userBranchCreated = await EnsureDataBranchAsync(actualLogin, repositoryName, repository.DefaultBranch, DataBranch, token, progress, cancellationToken).ConfigureAwait(false);
-        var selectedBranchCreated = string.Equals(dataBranch, DataBranch, StringComparison.Ordinal)
-            ? false
-            : await EnsureDataBranchAsync(actualLogin, repositoryName, repository.DefaultBranch, dataBranch, token, progress, cancellationToken).ConfigureAwait(false);
-        var branchCreated = userBranchCreated || selectedBranchCreated;
+        var branchCreated = await EnsureDataBranchAsync(actualLogin, repositoryName, repository.DefaultBranch, token, progress, cancellationToken).ConfigureAwait(false);
         (bool Enabled, string? Url, string Message) pages;
         try
         {
@@ -124,13 +118,13 @@ public sealed class GitHubRepositorySetupService
         catch (Exception exception) when (exception is GitHubApiException or HttpRequestException or TaskCanceledException)
         {
             pages = (false, null,
-                $"GitHub Pages could not be checked: {exception.Message} The repository and data branch are ready; achievement sync and save backup remain available.");
+                $"GitHub Pages could not be checked: {exception.Message} The repository and user data branch are ready; achievement sync and save backup remain available.");
         }
         var viewerUrl = pages.Enabled
             ? pages.Url ?? $"https://{actualLogin}.github.io/{repositoryName}/"
             : null;
         var summary = branchCreated
-            ? $"{target} is ready. Created the required data branch from {repository.DefaultBranch}."
+            ? $"{target} is ready. Created the user data branch from {repository.DefaultBranch}."
             : $"{target} is ready. Existing user data branch was preserved.";
         summary += pages.Enabled
             ? $" Viewer: {viewerUrl}"
@@ -139,36 +133,34 @@ public sealed class GitHubRepositorySetupService
         return new GitHubRepositorySetupResult(
             true, false, null, actualLogin, repositoryName, repository.DefaultBranch, DataBranch,
             branchCreated, pages.Enabled, viewerUrl, pages.Message,
-            string.Equals(dataBranch, DataBranch, StringComparison.Ordinal)
-                ? summary : summary + $" Sync branch: {dataBranch}.");
+            summary);
     }
 
     private async Task<bool> EnsureDataBranchAsync(
         string owner,
         string repository,
         string defaultBranch,
-        string branchName,
         string token,
         IProgress<string>? progress,
         CancellationToken cancellationToken)
     {
         var target = $"{owner}/{repository}";
         progress?.Report("Checking the user data branch…");
-        if (await TryGetRefShaAsync(owner, repository, branchName, token, cancellationToken).ConfigureAwait(false) is not null)
+        if (await TryGetRefShaAsync(owner, repository, DataBranch, token, cancellationToken).ConfigureAwait(false) is not null)
             return false;
 
         var sourceSha = await TryGetRefShaAsync(owner, repository, defaultBranch, token, cancellationToken).ConfigureAwait(false);
         if (sourceSha is null)
             throw new GitHubApiException($"The repository's default branch '{defaultBranch}' has no readable commit, so the user branch could not be created.");
 
-        progress?.Report($"Creating the {branchName} data branch from the viewer website branch…");
+        progress?.Report($"Creating the user data branch from {defaultBranch}…");
         using var response = await SendAsync(HttpMethod.Post, $"repos/{Escape(owner)}/{Escape(repository)}/git/refs", token,
-            new { @ref = $"refs/heads/{branchName}", sha = sourceSha }, cancellationToken).ConfigureAwait(false);
+            new { @ref = $"refs/heads/{DataBranch}", sha = sourceSha }, cancellationToken).ConfigureAwait(false);
         if (response.IsSuccessStatusCode) return true;
         if (response.StatusCode is HttpStatusCode.Conflict or HttpStatusCode.UnprocessableEntity
-            && await TryGetRefShaAsync(owner, repository, branchName, token, cancellationToken).ConfigureAwait(false) is not null)
+            && await TryGetRefShaAsync(owner, repository, DataBranch, token, cancellationToken).ConfigureAwait(false) is not null)
             return false; // Another setup instance created it. Never replace it.
-        throw await CreateApiExceptionAsync(response, $"GitHub could not create the {branchName} branch in {target}", cancellationToken).ConfigureAwait(false);
+        throw await CreateApiExceptionAsync(response, $"GitHub could not create the user branch in {target}", cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<(bool Enabled, string? Url, string Message)> EnsurePagesAsync(
@@ -210,8 +202,8 @@ public sealed class GitHubRepositorySetupService
                 return (true, url ?? $"https://{owner}.github.io/{repository}/", "GitHub Pages source was updated to main /.");
             var updateFailure = await CreateApiExceptionAsync(update, "GitHub Pages source could not be updated", cancellationToken).ConfigureAwait(false);
             if (update.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.NotFound or HttpStatusCode.UnprocessableEntity)
-                return (false, null, "The repository and data branch are ready, but GitHub did not grant permission to change the Pages source. Select main and / in Settings → Pages. Sync and backups remain available.");
-            return (false, null, $"The repository and data branch are ready, but Pages configuration failed: {updateFailure.Message}");
+                return (false, null, "The repository and user data branch are ready, but GitHub did not grant permission to change the Pages source. Select main and / in Settings → Pages. Sync and backups remain available.");
+            return (false, null, $"The repository and user data branch are ready, but Pages configuration failed: {updateFailure.Message}");
         }
 
         if (current.StatusCode == HttpStatusCode.NotFound)
@@ -228,12 +220,12 @@ public sealed class GitHubRepositorySetupService
             }
             var failure = await CreateApiExceptionAsync(create, "GitHub Pages could not be enabled automatically", cancellationToken).ConfigureAwait(false);
             if (create.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.NotFound or HttpStatusCode.UnprocessableEntity)
-                return (false, null, "The repository and data branch are ready, but GitHub did not grant Pages setup permission. Enable Pages from main / in repository Settings → Pages. Sync and backups remain available.");
-            return (false, null, $"The repository and data branch are ready, but Pages setup failed: {failure.Message}");
+                return (false, null, "The repository and user data branch are ready, but GitHub did not grant Pages setup permission. Enable Pages from main / in repository Settings → Pages. Sync and backups remain available.");
+            return (false, null, $"The repository and user data branch are ready, but Pages setup failed: {failure.Message}");
         }
 
         if (current.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.Unauthorized)
-            return (false, null, "The repository and data branch are ready, but GitHub Pages settings are not readable with this credential. Enable Pages from main / in repository Settings → Pages. Sync and backups remain available.");
+            return (false, null, "The repository and user data branch are ready, but GitHub Pages settings are not readable with this credential. Enable Pages from main / in repository Settings → Pages. Sync and backups remain available.");
         throw await CreateApiExceptionAsync(current, "GitHub Pages status could not be checked", cancellationToken).ConfigureAwait(false);
     }
 
@@ -379,14 +371,6 @@ public sealed class GitHubRepositorySetupService
     {
         if (string.IsNullOrWhiteSpace(name) || name.Any(character => !(char.IsAsciiLetterOrDigit(character) || character is '-' or '_' or '.')))
             throw new ArgumentException("Use a GitHub owner or repository name, not a URL.", parameterName);
-    }
-
-    private static void ValidateBranch(string branch)
-    {
-        if (string.IsNullOrWhiteSpace(branch) || branch.StartsWith('/') || branch.EndsWith('/')
-            || branch.Contains("..", StringComparison.Ordinal) || branch.Contains("//", StringComparison.Ordinal)
-            || branch.Any(character => !(char.IsAsciiLetterOrDigit(character) || character is '-' or '_' or '.' or '/')))
-            throw new ArgumentException("The GitHub data branch name is invalid.", nameof(branch));
     }
 
     private static string Escape(string value) => Uri.EscapeDataString(value);

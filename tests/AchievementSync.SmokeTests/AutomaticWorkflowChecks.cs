@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using AchievementSync.Core.Platforms;
+using AchievementSync.Core.Settings;
 using AchievementSync.Core.Synchronization;
 using AchievementSync.Desktop.ViewModels;
 
@@ -107,7 +108,8 @@ static class AutomaticWorkflowChecks
         using (var http = remote.CreateClient())
         {
             var client = new GitHubAchievementSyncClient(http);
-            var target = new GitHubSyncTarget("pozpo", "viewer", "user");
+            var legacyBranchSettings = new AppSettings { GitHubBranch = "main" };
+            var target = new GitHubSyncTarget("pozpo", "viewer", legacyBranchSettings.GitHubBranch);
             const string token = "github_pat_synthetic";
             var preview = await client.BuildPreviewAsync(token, target, automaticPlan.Files);
             check(preview.Changes.Select(change => change.RelativePath).Order(StringComparer.Ordinal)
@@ -162,6 +164,8 @@ static class AutomaticWorkflowChecks
             && !syncBody.Contains("MetadataAchievementExportPlanner.Build(", StringComparison.Ordinal)
             && syncBody.Contains("Choose a repository owned by the connected GitHub account.", StringComparison.Ordinal)
             && syncBody.Contains("ReadGitHubTokenAsync(operationToken)", StringComparison.Ordinal)
+            && syncBody.Contains("new GitHubSyncTarget(GitHubOwner, GitHubRepository)", StringComparison.Ordinal)
+            && viewModelSource.Contains("get => \"user\";", StringComparison.Ordinal)
             && viewModelSource.Contains("if (!_settings.AutoSyncAfterUnlock) return;", StringComparison.Ordinal),
             "SyncUnlockedGameAsync uses the multi-platform exporter and keeps opt-in, token and repository-owner checks");
     }
@@ -447,7 +451,7 @@ static class AutomaticWorkflowChecks
         {
             var path = request.RequestUri!.AbsolutePath;
             if (request.Method == HttpMethod.Get && path == "/repos/pozpo/viewer")
-                return Json($"{{\"full_name\":\"pozpo/viewer\",\"default_branch\":\"user\",\"private\":{(IsPrivate ? "true" : "false")},\"permissions\":{{\"push\":true}}}}");
+                return Json($"{{\"full_name\":\"pozpo/viewer\",\"default_branch\":\"main\",\"private\":{(IsPrivate ? "true" : "false")},\"permissions\":{{\"push\":true}}}}");
             if (request.Method == HttpMethod.Get && path.EndsWith("/git/ref/heads/user", StringComparison.Ordinal))
                 return Json("""{"object":{"sha":"commit-old"}}""");
             if (request.Method == HttpMethod.Get && path.EndsWith("/git/commits/commit-old", StringComparison.Ordinal))

@@ -1812,7 +1812,13 @@ public sealed record GitHubAccount(string Login, string? DisplayName, string? Av
     public bool HasRepositoryWriteAccess => HasPublicRepositoryAccess;
 }
 public sealed record GitHubRepository(string FullName, string DefaultBranch, bool CanPush, bool IsPrivate);
-public sealed record GitHubSyncTarget(string Owner, string Repository, string Branch);
+public sealed record GitHubSyncTarget(string Owner, string Repository)
+{
+    // Retain the old constructor for source compatibility, but ignore any stale branch value.
+    public GitHubSyncTarget(string Owner, string Repository, string Branch) : this(Owner, Repository) { }
+
+    public string Branch => GitHubRepositorySetupService.DataBranch;
+}
 public sealed record GitHubSyncChange(
     string RelativePath,
     string AppId,

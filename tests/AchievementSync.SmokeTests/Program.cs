@@ -96,8 +96,21 @@ try
         var phantomImageFiles = Directory.Exists(phantomImageDirectory)
             ? Directory.EnumerateFiles(phantomImageDirectory).Where(IsImageFile).ToArray()
             : [];
-        Check(phantomCatalog is not null && phantomImageFiles.Length > 0,
-            "Phantom Blade Zero achievement icons are downloaded into a fresh Metadata/4115450/images cache");
+        var phantomEarnedIcons = phantomCatalog?.Achievements.Count(item =>
+            LocalAchievementCatalogCache.IsValidMetadataImageUri(item.IconUri)) ?? 0;
+        var phantomGreyIcons = phantomCatalog?.Achievements.Count(item =>
+            LocalAchievementCatalogCache.IsValidMetadataImageUri(item.LockedIconUri)) ?? 0;
+        var phantomReferencedImages = phantomCatalog?.Achievements
+            .SelectMany(item => new[] { item.IconUri, item.LockedIconUri })
+            .Where(LocalAchievementCatalogCache.IsValidMetadataImageUri)
+            .Select(uri => new Uri(uri!).LocalPath)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Count() ?? 0;
+        Check(phantomCatalog is not null && phantomCatalog.Achievements.Count == 66
+            && phantomEarnedIcons == 66 && phantomGreyIcons == 66,
+            $"Phantom Blade Zero has 66 earned and 66 grey icon files (earned={phantomEarnedIcons}, grey={phantomGreyIcons})");
+        Check(phantomImageFiles.Length == phantomReferencedImages,
+            $"Phantom Blade Zero image cache contains each referenced icon file (files={phantomImageFiles.Length}, referenced={phantomReferencedImages})");
         if (args.Contains("--populate-local-phantom-cache", StringComparer.OrdinalIgnoreCase))
         {
             var localMetadataRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -133,7 +146,7 @@ try
             && offlineCatalog.Achievements.Any(item => AchievementIdentity.IsMetadataImageUri(item.IconUri)),
             "cached achievement catalog and local icon paths can be reloaded offline");
 
-        Console.WriteLine($"CACHE INTEGRATION: screenshots={screenshotFiles.Length}; achievementIcons={validIconFiles}; descriptions={describedEntries}; Phantom Blade Zero icons={phantomImageFiles.Length}; metadataRoot={integrationMetadataRoot}.");
+        Console.WriteLine($"CACHE INTEGRATION: screenshots={screenshotFiles.Length}; achievementIcons={validIconFiles}; descriptions={describedEntries}; Phantom Blade Zero earned={phantomEarnedIcons}, grey={phantomGreyIcons}, imageFiles={phantomImageFiles.Length}; metadataRoot={integrationMetadataRoot}.");
         return 0;
     }
 
@@ -1180,19 +1193,99 @@ try
         var imageFiles = Directory.Exists(Path.Combine(offlineIconMetadata, "4115450", "images"))
             ? Directory.EnumerateFiles(Path.Combine(offlineIconMetadata, "4115450", "images")).ToArray()
             : [];
+        var persistedIcons = AppCatalogFileStore.Read(
+            Path.Combine(offlineIconMetadata, "4115450", "catalog.json"), "4115450")?.Achievements.Single();
         var offlineCatalog = new LocalAchievementCatalogCache(offlineIconMetadata).LoadCatalog("4115450");
-        Check(populatedCatalog is not null && iconRequestCount == 1 && imageFiles.Length == 1
+        Check(populatedCatalog is not null && iconRequestCount == 2 && imageFiles.Length == 2
             && imageFiles.All(IsImageFile)
-            && offlineCatalog?.Achievements.Single().IconUri is { } offlineIcon
-            && LocalAchievementCatalogCache.IsValidMetadataImageUri(offlineIcon),
-            "Steam achievement icons are downloaded, validated, and reload from Metadata offline after restart");
+            && persistedIcons?.Icon is { } storedEarned && persistedIcons.IconGray is { } storedLocked
+            && storedEarned != storedLocked,
+            "earned and grey Steam icon URLs download to distinct paths in catalog.json");
+        Check(offlineCatalog?.Achievements.Single().IconUri is { } offlineEarned
+            && offlineCatalog.Achievements.Single().LockedIconUri is { } offlineLocked
+            && offlineEarned != offlineLocked
+            && LocalAchievementCatalogCache.IsValidMetadataImageUri(offlineEarned)
+            && LocalAchievementCatalogCache.IsValidMetadataImageUri(offlineLocked),
+            "both earned and grey icon paths reload from Metadata offline after restart");
         Check((bool)communityCacheFreshnessCheck.Invoke(null, [offlineCatalog, "Fixture game"])!,
             "a complete on-disk community icon cache is accepted as fresh without a network refresh");
         await communityCatalogCache.CacheCatalogAsync("4115450", offlineCatalog!, source: "local");
         var recachedImageCount = Directory.EnumerateFiles(Path.Combine(offlineIconMetadata, "4115450", "images")).Count(IsImageFile);
-        Check(recachedImageCount == imageFiles.Length && iconRequestCount == 1,
-            "re-caching catalog icons already inside the AppID image directory reuses them instead of copying them again");
+        Check(recachedImageCount == imageFiles.Length && iconRequestCount == 2,
+            "re-caching both catalog icon variants already inside the AppID image directory reuses them instead of downloading again");
     }
+
+    var independentIconRoot = Path.Combine(tempRoot, "independent-earned-grey-cache");
+    var independentAppDirectory = Path.Combine(independentIconRoot, "9000002");
+    var independentImageDirectory = Path.Combine(independentAppDirectory, "images");
+    Directory.CreateDirectory(independentImageDirectory);
+    File.WriteAllBytes(Path.Combine(independentImageDirectory, "earned-existing.png"), pngBytes);
+    File.WriteAllBytes(Path.Combine(independentImageDirectory, "grey-existing.png"), pngBytes);
+    await AppCatalogFileStore.WriteAsync(Path.Combine(independentAppDirectory, "catalog.json"),
+        new AppCatalogFile("9000002", "Fixture game", null, null, null, DateTimeOffset.UtcNow,
+            true, "steam-community", 2,
+        [
+            new AppCatalogAchievement("ACH_EARNED_CACHED", "Earned cached", "Fixture", "images/earned-existing.png", false, null),
+            new AppCatalogAchievement("ACH_GREY_CACHED", "Grey cached", "Fixture", null, false, "images/grey-existing.png")
+        ]));
+    var independentIconRequests = 0;
+    using (var independentHttp = new HttpClient(new TestHttpHandler((_, _) =>
+    {
+        Interlocked.Increment(ref independentIconRequests);
+        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(pngBytes) });
+    })))
+    {
+        var independentCache = new LocalAchievementCatalogCache(independentIconRoot, httpClient: independentHttp);
+        var incomingIcons = new ParsedProfile("9000002", "Steam Community", "fixture://independent-icons", DateTimeOffset.UtcNow,
+        [
+            new AchievementRecord("ACH_EARNED_CACHED", "Earned cached", "Fixture", null, null,
+                IconUri: "https://cdn.steamstatic.com/steamcommunity/public/images/apps/9000002/earned-new.png",
+                LockedIconUri: "https://cdn.steamstatic.com/steamcommunity/public/images/apps/9000002/grey-new.png"),
+            new AchievementRecord("ACH_GREY_CACHED", "Grey cached", "Fixture", null, null,
+                IconUri: "https://cdn.steamstatic.com/steamcommunity/public/images/apps/9000002/earned-new-2.png",
+                LockedIconUri: "https://cdn.steamstatic.com/steamcommunity/public/images/apps/9000002/grey-new-2.png")
+        ], true, "Fixture game");
+        _ = await independentCache.CacheCatalogAsync("9000002", incomingIcons, source: "steam-community", declaredTotal: 2);
+        var independentlyCachedRows = AppCatalogFileStore.Read(
+            Path.Combine(independentAppDirectory, "catalog.json"), "9000002")!.Achievements;
+        var earnedCached = independentlyCachedRows.Single(item => item.Name == "ACH_EARNED_CACHED");
+        var greyCached = independentlyCachedRows.Single(item => item.Name == "ACH_GREY_CACHED");
+        Check(independentIconRequests == 2
+            && earnedCached.Icon == "images/earned-existing.png"
+            && earnedCached.IconGray is not null && earnedCached.IconGray != earnedCached.Icon
+            && greyCached.Icon is not null && greyCached.Icon != greyCached.IconGray
+            && greyCached.IconGray == "images/grey-existing.png",
+            "valid earned and grey cache files are reused independently while only the missing variants download");
+    }
+
+    var sharedIconRoot = Path.Combine(tempRoot, "shared-earned-grey-cache");
+    var sharedIconRequests = 0;
+    using (var sharedIconHttp = new HttpClient(new TestHttpHandler(async (_, cancellationToken) =>
+    {
+        Interlocked.Increment(ref sharedIconRequests);
+        await Task.Delay(20, cancellationToken);
+        return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(pngBytes) };
+    })))
+    {
+        var sharedCache = new LocalAchievementCatalogCache(sharedIconRoot, httpClient: sharedIconHttp);
+        const string legacySharedUrl = "https://steamcdn-a.akamaihd.net/steamcommunity/public/images/apps/9000003/shared.png";
+        const string currentSharedUrl = "https://shared.fastly.steamstatic.com/community_assets/images/apps/9000003/shared.png";
+        var sharedSourceCatalog = new ParsedProfile("9000003", "Steam Community", "fixture://shared-icons", DateTimeOffset.UtcNow,
+        [
+            new AchievementRecord("ACH_SHARED_ONE", "Shared one", "Fixture", null, null,
+                IconUri: legacySharedUrl, LockedIconUri: currentSharedUrl),
+            new AchievementRecord("ACH_SHARED_TWO", "Shared two", "Fixture", null, null,
+                IconUri: currentSharedUrl, LockedIconUri: legacySharedUrl)
+        ], true, "Fixture game");
+        var sharedCatalog = await sharedCache.CacheCatalogAsync("9000003", sharedSourceCatalog, source: "steam-community", declaredTotal: 2);
+        var sharedRows = AppCatalogFileStore.Read(Path.Combine(sharedIconRoot, "9000003", "catalog.json"), "9000003")!.Achievements;
+        var sharedPaths = sharedRows.SelectMany(item => new[] { item.Icon, item.IconGray })
+            .Where(path => path is not null).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        Check(sharedCatalog is not null && sharedIconRequests == 1 && sharedPaths.Length == 1
+            && sharedRows.All(item => item.Icon == item.IconGray && item.Icon == sharedPaths[0]),
+            "Steam URL aliases shared across earned and grey variants and achievements download once without races");
+    }
+
     var orphanImageCacheRoot = Path.Combine(tempRoot, "orphan-achievement-images");
     var orphanImageDirectory = Path.Combine(orphanImageCacheRoot, "9000001", "images");
     Directory.CreateDirectory(orphanImageDirectory);
@@ -1215,10 +1308,14 @@ try
                 IconUri: "https://steamcdn-a.akamaihd.net/steamcommunity/public/images/apps/9000001/two.png",
                 LockedIconUri: "https://steamcdn-a.akamaihd.net/steamcommunity/public/images/apps/9000001/two-gray.png")
         ], true, "Fixture game");
-        await orphanCache.CacheCatalogAsync("9000001", currentCatalog, source: "steam-community");
+        _ = await orphanCache.CacheCatalogAsync("9000001", currentCatalog, source: "steam-community");
         var remainingImages = Directory.EnumerateFiles(orphanImageDirectory).Where(IsImageFile).ToArray();
-        Check(remainingImages.Length == 2 && orphanRequests == 2,
-            "catalog refresh removes 742 unreferenced old icons and keeps exactly one icon per achievement");
+        var orphanRows = AppCatalogFileStore.Read(Path.Combine(orphanImageCacheRoot, "9000001", "catalog.json"), "9000001")!.Achievements;
+        var referencedIconPaths = orphanRows.SelectMany(item => new[] { item.Icon, item.IconGray })
+            .Where(path => path is not null).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        Check(remainingImages.Length == 4 && orphanRequests == 4 && referencedIconPaths.Length == 4
+            && orphanRows.All(item => item.Icon is not null && item.IconGray is not null && item.Icon != item.IconGray),
+            "two achievements retain all four earned and grey files while cleanup removes 742 unreferenced images");
     }
     var boundedImageCacheRoot = Path.Combine(tempRoot, "bounded-achievement-image-cache");
     var overBudgetImageDirectory = Path.Combine(boundedImageCacheRoot, "730", "images");

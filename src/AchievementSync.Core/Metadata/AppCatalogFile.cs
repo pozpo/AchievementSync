@@ -24,7 +24,7 @@ public sealed record AppCatalogAchievement(
     string? Description,
     string? Icon,
     bool Hidden,
-    // Kept only so catalogs written by older versions still load. New catalogs hold one icon per achievement.
+    // The locked/grey achievement artwork, paired with Icon for the earned artwork.
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? IconGray);
 
 public static class AppCatalogFileStore

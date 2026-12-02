@@ -117,7 +117,7 @@ public sealed class LocalAchievementCatalogCache
                 item.Description,
                 IsUnlocked: null,
                 UnlockTimeUnix: null,
-                IconUri: icon ?? lockedIcon,
+                IconUri: icon,
                 IsHidden: item.Hidden,
                 LockedIconUri: lockedIcon);
         }).ToArray();
@@ -198,13 +198,14 @@ public sealed class LocalAchievementCatalogCache
         Directory.CreateDirectory(imageDirectory);
         var imageCacheBudget = GetImageCacheBudget();
 
-        // One icon per achievement (the earned icon). An icon this catalog already holds on disk is
-        // kept exactly as it is and is never downloaded or copied again; only achievements that have
-        // no usable icon yet fetch one. Identical icons are downloaded once and shared.
+        // Cache earned and locked artwork independently. Existing valid files remain reusable even
+        // when the other variant is missing. Canonical URLs share one pending download across both.
         var entries = normalized.Achievements.Take(MaximumCatalogEntries).ToArray();
         var existingIcons = GetExistingIcons(cachedFile, appDirectory);
         var iconPaths = new string?[entries.Length];
+        var iconGrayPaths = new string?[entries.Length];
         var iconSources = new string?[entries.Length];
+        var iconGraySources = new string?[entries.Length];
         var pendingStores = new Dictionary<string, Task<string?>>(StringComparer.Ordinal);
         using var parallelism = new SemaphoreSlim(4, 4);
         for (var index = 0; index < entries.Length; index++)
@@ -212,22 +213,20 @@ public sealed class LocalAchievementCatalogCache
             var achievement = entries[index];
             if (existingIcons.TryGetValue(achievement.ApiName, out var existingIcon))
             {
-                iconPaths[index] = existingIcon;
-                continue;
+                iconPaths[index] = existingIcon.Earned;
+                iconGrayPaths[index] = existingIcon.Locked;
             }
 
-            var wantedIcon = string.IsNullOrWhiteSpace(achievement.IconUri) ? achievement.LockedIconUri : achievement.IconUri;
-            var canonicalIcon = CanonicalIconSource(appId, wantedIcon);
-            iconSources[index] = canonicalIcon;
-            if (canonicalIcon is not null && !pendingStores.ContainsKey(canonicalIcon))
-                pendingStores[canonicalIcon] = StoreIconLimitedAsync(
-                    appId, canonicalIcon, imageDirectory, imageCacheBudget, parallelism, cancellationToken);
+            QueueIconSource(achievement.IconUri, iconPaths[index], iconSources, index);
+            QueueIconSource(achievement.LockedIconUri, iconGrayPaths[index], iconGraySources, index);
         }
         await Task.WhenAll(pendingStores.Values).ConfigureAwait(false);
         for (var index = 0; index < entries.Length; index++)
         {
             if (iconSources[index] is { } storedSource)
                 iconPaths[index] = await pendingStores[storedSource].ConfigureAwait(false);
+            if (iconGraySources[index] is { } storedGraySource)
+                iconGrayPaths[index] = await pendingStores[storedGraySource].ConfigureAwait(false);
         }
 
         var rows = entries.Select((achievement, index) => new AppCatalogAchievement(
@@ -238,7 +237,7 @@ public sealed class LocalAchievementCatalogCache
             achievement.Description,
             iconPaths[index],
             achievement.IsHidden,
-            null)).ToArray();
+            iconGrayPaths[index])).ToArray();
         if (rows.Length == 0) return null;
 
         // Write catalog.json only when something actually changed. A community refresh still
@@ -277,6 +276,16 @@ public sealed class LocalAchievementCatalogCache
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         imageCacheBudget.RemoveUnreferencedImages(appId, imageDirectory, referencedImages);
         return LoadCatalog(appId);
+
+        void QueueIconSource(string? source, string? existingPath, string?[] sources, int index)
+        {
+            if (existingPath is not null) return;
+            var canonical = CanonicalIconSource(appId, source);
+            sources[index] = canonical;
+            if (canonical is not null && !pendingStores.ContainsKey(canonical))
+                pendingStores[canonical] = StoreIconLimitedAsync(
+                    appId, canonical, imageDirectory, imageCacheBudget, parallelism, cancellationToken);
+        }
     }
 
     private ParsedProfile? FindBestCatalog(string appId, IEnumerable<DiscoveredAchievementFile> sources)
@@ -400,22 +409,26 @@ public sealed class LocalAchievementCatalogCache
         finally { parallelism.Release(); }
     }
 
-    /// <summary>Icons this AppID's catalog.json already points at that exist on disk as valid images, by achievement name.</summary>
-    private static Dictionary<string, string> GetExistingIcons(AppCatalogFile? file, string appDirectory)
+    /// <summary>Earned and locked icons this AppID's catalog.json points at that exist as valid images.</summary>
+    private static Dictionary<string, (string? Earned, string? Locked)> GetExistingIcons(AppCatalogFile? file, string appDirectory)
     {
-        var icons = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var icons = new Dictionary<string, (string? Earned, string? Locked)>(StringComparer.OrdinalIgnoreCase);
         if (file is null) return icons;
         foreach (var row in file.Achievements)
         {
             if (string.IsNullOrWhiteSpace(row.Name) || icons.ContainsKey(row.Name)) continue;
-            foreach (var candidate in new[] { row.Icon, row.IconGray })
+
+            string? ValidPath(string? candidate)
             {
-                if (string.IsNullOrWhiteSpace(candidate)) continue;
+                if (string.IsNullOrWhiteSpace(candidate)) return null;
                 var fullPath = Path.Combine(appDirectory, candidate.Replace('/', Path.DirectorySeparatorChar));
-                if (!IsValidImageFile(fullPath)) continue;
-                icons[row.Name] = candidate;
-                break;
+                return IsValidImageFile(fullPath) ? candidate : null;
             }
+
+            var earned = ValidPath(row.Icon);
+            var locked = ValidPath(row.IconGray);
+            if (earned is not null || locked is not null)
+                icons[row.Name] = (earned, locked);
         }
 
         return icons;

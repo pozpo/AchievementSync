@@ -48,6 +48,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     private readonly HttpClient _githubHttpClient = new() { Timeout = TimeSpan.FromMinutes(5) };
     private readonly GitHubDeviceFlowClient _githubDeviceFlow;
     private readonly GitHubAchievementSyncClient _githubSyncClient;
+    private readonly GitHubRepositorySetupService _githubRepositorySetup;
+    private CancellationTokenSource _githubOperations = new();
+    private readonly SemaphoreSlim _githubRepositorySetupGate = new(1, 1);
     private readonly SteamAppIdResolver _platformSaveAppIdResolver = new(
         (title, token) => SteamDbAppIdLookup.LookupExactAppIdAsync(title, token));
     private readonly SemaphoreSlim _platformSaveAppIdResolverGate = new(1, 1);
@@ -94,7 +97,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     private string _previewStatus = "Connect GitHub, then build a preview. Nothing has been uploaded.";
     private ExportPreviewFileViewModel? _selectedExport;
     private string _githubStatus = string.Empty;
+    private string _githubSetupStatus = "Sign in to set up your personal Achievement Viewer repository.";
+    private string _githubViewerUrl = string.Empty;
     private bool _isGitHubSignedIn;
+    private bool _isGitHubIdentityVerified;
+    private bool _isGitHubRepositoryReady;
     private GitHubSyncPreview? _githubPreview;
     private readonly object _autoSyncGate = new();
     private readonly HashSet<string> _autoSyncPending = new(StringComparer.Ordinal);
@@ -173,7 +180,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     {
         _enableDiagnostics = enableDiagnostics;
         _settings = settings ?? _settingsStore.Load();
-        if (string.IsNullOrWhiteSpace(_settings.GitHubOwner)) _settings.GitHubOwner = "pozpo";
+        _settings.GitHubRepositoryPreferences ??= new Dictionary<string, GitHubRepositoryPreference>(StringComparer.OrdinalIgnoreCase);
         if (string.IsNullOrWhiteSpace(_settings.GitHubRepository)) _settings.GitHubRepository = "achievement-viewer";
         if (string.IsNullOrWhiteSpace(_settings.GitHubBranch)) _settings.GitHubBranch = "user";
         _settings.ConfiguredGameSources ??= [];
@@ -250,6 +257,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         _viewerProgressClient = new ViewerAchievementProgressClient(_viewerCatalogHttp, cacheDirectory: Path.Combine(MetadataRoot, "ViewerProgress"));
         _githubDeviceFlow = new GitHubDeviceFlowClient(_githubHttpClient);
         _githubSyncClient = new GitHubAchievementSyncClient(_githubHttpClient);
+        _githubRepositorySetup = new GitHubRepositorySetupService(_githubHttpClient);
         Locations = new ObservableCollection<LocationOptionViewModel>(
             LocationCatalog.Build(_settings).Select(location => new LocationOptionViewModel(location, OnLocationChanged)));
         Games = new ObservableCollection<GameCardViewModel>();
@@ -261,6 +269,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         RemoveLocationCommand = new RelayCommand(parameter => RemoveLocation(parameter as LocationOptionViewModel));
         SignInToGitHubCommand = new AsyncCommand(SignInToGitHubAsync, () => CanStartGitHubSignIn);
         DisconnectGitHubCommand = new RelayCommand(_ => DisconnectGitHub());
+        SetupGitHubRepositoryCommand = new AsyncCommand(SetupGitHubRepositoryAsync, () => CanSetupGitHubRepository);
         BuildGitHubPreviewCommand = new AsyncCommand(BuildGitHubPreviewAsync, () => CanBuildGitHubPreview);
         PushGitHubPreviewCommand = new AsyncCommand(() => PushGitHubPreviewAsync(), () => CanPushGitHubPreview);
         TestNotificationCommand = new RelayCommand(_ => TestNotificationRequested?.Invoke(this, EventArgs.Empty));
@@ -299,8 +308,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 : "Connect your GitHub account and select your public achievement-viewer repository.";
         RefreshAutoSyncStatus();
         RefreshGitHubAvatar();
-        if (_isGitHubSignedIn && (string.IsNullOrWhiteSpace(_settings.GitHubDisplayName) || string.IsNullOrWhiteSpace(_settings.GitHubAvatarUrl)))
-            _ = RefreshGitHubAccountDetailsAsync();
+        if (_isGitHubSignedIn)
+            _ = VerifySavedGitHubAccountAsync();
     }
 
     private void RefreshGitHubAvatar()
@@ -324,7 +333,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         }
     }
 
-    private async Task RefreshGitHubAccountDetailsAsync()
+    private async Task VerifySavedGitHubAccountAsync()
     {
         var token = await ReadGitHubTokenAsync().ConfigureAwait(false);
         if (token is null) return;
@@ -333,16 +342,27 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             var account = await _githubSyncClient.GetCurrentUserAsync(token).ConfigureAwait(false);
             await Application.Current!.Dispatcher.InvokeAsync(() =>
             {
-                _settings.GitHubDisplayName = string.IsNullOrWhiteSpace(account.DisplayName) ? account.Login : account.DisplayName!;
-                _settings.GitHubAvatarUrl = account.AvatarUrl ?? string.Empty;
-                SaveSettings();
-                OnPropertyChanged(nameof(GitHubDisplayName));
+                ApplyAuthenticatedGitHubAccount(account);
+                IsGitHubSignedIn = true;
+                RefreshGitHubAvatar();
             });
-            RefreshGitHubAvatar();
+            await RunGitHubRepositorySetupAsync(token, _githubOperations.Token).ConfigureAwait(false);
         }
-        catch (Exception exception) when (exception is GitHubApiException or GitHubAuthorizationException or HttpRequestException or TaskCanceledException or InvalidOperationException)
+        catch (GitHubAuthorizationException exception)
         {
-            AppLog.Warning($"The GitHub account details could not be refreshed: {exception.GetType().Name}.");
+            await Application.Current!.Dispatcher.InvokeAsync(() => HandleGitHubAuthorizationFailure(exception));
+        }
+        catch (Exception exception) when (exception is GitHubApiException or HttpRequestException or TaskCanceledException or InvalidOperationException)
+        {
+            AppLog.Warning($"The saved GitHub account could not be verified or set up: {exception.GetType().Name}.");
+            await Application.Current!.Dispatcher.InvokeAsync(() =>
+            {
+                _isGitHubRepositoryReady = false;
+                OnPropertyChanged(nameof(IsGitHubRepositoryReady));
+                GitHubSetupStatus = "Could not verify the GitHub account or repository setup. Retry setup when the network is available.";
+                GitHubStatus = GitHubSetupStatus;
+                CommandManager.InvalidateRequerySuggested();
+            });
         }
     }
 
@@ -354,6 +374,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     public ICommand RemoveLocationCommand { get; }
     public ICommand SignInToGitHubCommand { get; }
     public ICommand DisconnectGitHubCommand { get; }
+    public ICommand SetupGitHubRepositoryCommand { get; }
     public ICommand BuildGitHubPreviewCommand { get; }
     public ICommand PushGitHubPreviewCommand { get; }
     public ICommand OpenGameCommand { get; }
@@ -442,9 +463,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             AutoSyncStatus = "New-unlock sync is on. It pushes AppID files after a genuine unlock.";
     }
 
-    public bool CanSyncAll => IsGitHubSignedIn && !_isSyncAllRunning && !_isBackupRunning && !_isRestoreRunning && !_isPushRunning && !_isPushPreviewRunning;
-    public bool CanBackup => IsGitHubSignedIn && !_isBackupRunning && !_isRestoreRunning && !_isSyncAllRunning && !_isPushRunning && !_isPushPreviewRunning;
-    public bool CanRestore => IsGitHubSignedIn && !_isRestoreRunning && !_isBackupRunning && !_isSyncAllRunning && !_isPushRunning && !_isPushPreviewRunning;
+    public bool CanSyncAll => IsGitHubSignedIn && _isGitHubRepositoryReady && !_isSyncAllRunning && !_isBackupRunning && !_isRestoreRunning && !_isPushRunning && !_isPushPreviewRunning;
+    public bool CanBackup => IsGitHubSignedIn && _isGitHubRepositoryReady && !_isBackupRunning && !_isRestoreRunning && !_isSyncAllRunning && !_isPushRunning && !_isPushPreviewRunning;
+    public bool CanRestore => IsGitHubSignedIn && _isGitHubRepositoryReady && !_isRestoreRunning && !_isBackupRunning && !_isSyncAllRunning && !_isPushRunning && !_isPushPreviewRunning;
     public GameplaySessionTracker GameplayTracker => _gameplayTracker;
     public IReadOnlyList<DiscoveredAchievementFile> WatchableSourceFiles => _sourceFiles;
     public IReadOnlyList<(string Key, string Path)> WatchablePlatformRoots => PlatformSourceEntries
@@ -798,9 +819,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         }
     }
     public bool HasGitHubOAuthClientId => !string.IsNullOrWhiteSpace(GitHubOAuthConfiguration.ClientId);
-    public bool IsGitHubSignedIn { get => _isGitHubSignedIn; private set { if (Set(ref _isGitHubSignedIn, value)) { OnPropertyChanged(nameof(CanStartGitHubSignIn)); OnPropertyChanged(nameof(CanBuildGitHubPreview)); OnPropertyChanged(nameof(CanSyncAll)); OnPropertyChanged(nameof(CanBackup)); OnPropertyChanged(nameof(CanRestore)); OnPropertyChanged(nameof(GitHubAccountText)); OnPropertyChanged(nameof(GitHubLogin)); OnPropertyChanged(nameof(GitHubDisplayName)); OnPropertyChanged(nameof(GitHubAccountVisibility)); OnPropertyChanged(nameof(GitHubAccountHasAvatar)); OnPropertyChanged(nameof(AutoSyncStatusVisibility)); RefreshAutoSyncStatus(); CommandManager.InvalidateRequerySuggested(); } } }
+    public bool IsGitHubSignedIn { get => _isGitHubSignedIn; private set { if (Set(ref _isGitHubSignedIn, value)) { OnPropertyChanged(nameof(CanStartGitHubSignIn)); OnPropertyChanged(nameof(CanSetupGitHubRepository)); OnPropertyChanged(nameof(CanBuildGitHubPreview)); OnPropertyChanged(nameof(CanSyncAll)); OnPropertyChanged(nameof(CanBackup)); OnPropertyChanged(nameof(CanRestore)); OnPropertyChanged(nameof(GitHubAccountText)); OnPropertyChanged(nameof(GitHubLogin)); OnPropertyChanged(nameof(GitHubDisplayName)); OnPropertyChanged(nameof(GitHubAccountVisibility)); OnPropertyChanged(nameof(GitHubAccountHasAvatar)); OnPropertyChanged(nameof(AutoSyncStatusVisibility)); RefreshAutoSyncStatus(); CommandManager.InvalidateRequerySuggested(); } } }
 
-    public bool IsSignInRunning { get => _isSignInRunning; private set { if (Set(ref _isSignInRunning, value)) { OnPropertyChanged(nameof(CanStartGitHubSignIn)); OnPropertyChanged(nameof(CanBuildGitHubPreview)); OnPropertyChanged(nameof(CanPushGitHubPreview)); CommandManager.InvalidateRequerySuggested(); } } }
+    public bool IsSignInRunning { get => _isSignInRunning; private set { if (Set(ref _isSignInRunning, value)) { OnPropertyChanged(nameof(CanStartGitHubSignIn)); OnPropertyChanged(nameof(CanSetupGitHubRepository)); OnPropertyChanged(nameof(CanBuildGitHubPreview)); OnPropertyChanged(nameof(CanPushGitHubPreview)); CommandManager.InvalidateRequerySuggested(); } } }
     public bool IsPushPreviewRunning { get => _isPushPreviewRunning; private set { if (Set(ref _isPushPreviewRunning, value)) { OnPropertyChanged(nameof(CanSyncAll)); OnPropertyChanged(nameof(CanBackup)); OnPropertyChanged(nameof(CanRestore)); OnPropertyChanged(nameof(CanBuildGitHubPreview)); OnPropertyChanged(nameof(CanPushGitHubPreview)); OnPropertyChanged(nameof(CanStartGitHubSignIn)); CommandManager.InvalidateRequerySuggested(); } } }
     public bool IsPushRunning { get => _isPushRunning; private set { if (Set(ref _isPushRunning, value)) { OnPropertyChanged(nameof(CanSyncAll)); OnPropertyChanged(nameof(CanBackup)); OnPropertyChanged(nameof(CanRestore)); OnPropertyChanged(nameof(CanBuildGitHubPreview)); OnPropertyChanged(nameof(CanPushGitHubPreview)); CommandManager.InvalidateRequerySuggested(); } } }
     public bool IsSyncAllRunning { get => _isSyncAllRunning; private set { if (Set(ref _isSyncAllRunning, value)) { OnPropertyChanged(nameof(CanSyncAll)); OnPropertyChanged(nameof(CanBackup)); OnPropertyChanged(nameof(CanRestore)); OnPropertyChanged(nameof(CanBuildGitHubPreview)); OnPropertyChanged(nameof(CanPushGitHubPreview)); CommandManager.InvalidateRequerySuggested(); } } }
@@ -825,9 +846,13 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     public double BackupRemainingBytesText => 0; // placeholder no-op for backward compat if bound
 
     public bool CanStartGitHubSignIn => HasGitHubOAuthClientId && !_isSignInRunning && !IsGitHubSignedIn;
-    public bool CanBuildGitHubPreview => IsGitHubSignedIn && !_isSignInRunning && !_isPushPreviewRunning && !_isPushRunning && !_isSyncAllRunning && !_isBackupRunning && !_isRestoreRunning && !string.IsNullOrWhiteSpace(GitHubOwner) && !string.IsNullOrWhiteSpace(GitHubRepository) && !string.IsNullOrWhiteSpace(GitHubBranch);
+    public bool CanBuildGitHubPreview => IsGitHubSignedIn && _isGitHubRepositoryReady && !_isSignInRunning && !_isPushPreviewRunning && !_isPushRunning && !_isSyncAllRunning && !_isBackupRunning && !_isRestoreRunning && string.Equals(GitHubOwner, _settings.GitHubLogin, StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(GitHubRepository) && !string.IsNullOrWhiteSpace(GitHubBranch);
     public bool CanPushGitHubPreview => _githubPreview is { Changes.Count: > 0 } && IsGitHubSignedIn && !_isPushRunning && !_isPushPreviewRunning && !_isSyncAllRunning && !_isBackupRunning && !_isRestoreRunning;
+    public bool CanSetupGitHubRepository => IsGitHubSignedIn && _isGitHubIdentityVerified && !_isSignInRunning && !_isPushRunning && !_isBackupRunning && !_isRestoreRunning;
     public string GitHubStatus { get => _githubStatus; private set => Set(ref _githubStatus, value); }
+    public string GitHubSetupStatus { get => _githubSetupStatus; private set => Set(ref _githubSetupStatus, value); }
+    public string GitHubViewerUrl { get => _githubViewerUrl; private set => Set(ref _githubViewerUrl, value); }
+    public bool IsGitHubRepositoryReady => _isGitHubRepositoryReady;
     public string GitHubAccountText => IsGitHubSignedIn ? $"Connected as {_settings.GitHubLogin}" : "GitHub account not connected";
     public string GitHubLogin => IsGitHubSignedIn ? _settings.GitHubLogin : string.Empty;
     public string GitHubDisplayName => IsGitHubSignedIn
@@ -849,17 +874,17 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     public string GitHubOwner
     {
         get => _settings.GitHubOwner;
-        set { var cleaned = value?.Trim() ?? string.Empty; if (_settings.GitHubOwner == cleaned) return; _settings.GitHubOwner = cleaned; SaveSettings(); InvalidateGitHubPreview(); OnPropertyChanged(nameof(CanBuildGitHubPreview)); }
+        set { var cleaned = value?.Trim() ?? string.Empty; if (_settings.GitHubOwner == cleaned) return; InvalidateGitHubAccountOperations(); _settings.GitHubOwner = cleaned; _isGitHubRepositoryReady = false; GitHubAccountDestination.SaveCurrent(_settings); SaveSettings(); InvalidateGitHubPreview(); OnPropertyChanged(nameof(CanBuildGitHubPreview)); OnPropertyChanged(nameof(IsGitHubRepositoryReady)); CommandManager.InvalidateRequerySuggested(); }
     }
     public string GitHubRepository
     {
         get => _settings.GitHubRepository;
-        set { var cleaned = value?.Trim() ?? string.Empty; if (_settings.GitHubRepository == cleaned) return; _settings.GitHubRepository = cleaned; SaveSettings(); InvalidateGitHubPreview(); OnPropertyChanged(nameof(CanBuildGitHubPreview)); }
+        set { var cleaned = value?.Trim() ?? string.Empty; if (_settings.GitHubRepository == cleaned) return; InvalidateGitHubAccountOperations(); _settings.GitHubRepository = cleaned; _isGitHubRepositoryReady = false; GitHubAccountDestination.SaveCurrent(_settings); SaveSettings(); InvalidateGitHubPreview(); OnPropertyChanged(nameof(CanBuildGitHubPreview)); OnPropertyChanged(nameof(IsGitHubRepositoryReady)); CommandManager.InvalidateRequerySuggested(); }
     }
     public string GitHubBranch
     {
         get => _settings.GitHubBranch;
-        set { var cleaned = value?.Trim() ?? string.Empty; if (_settings.GitHubBranch == cleaned) return; _settings.GitHubBranch = cleaned; SaveSettings(); InvalidateGitHubPreview(); OnPropertyChanged(nameof(CanBuildGitHubPreview)); }
+        set { var cleaned = value?.Trim() ?? string.Empty; if (_settings.GitHubBranch == cleaned) return; InvalidateGitHubAccountOperations(); _settings.GitHubBranch = cleaned; _isGitHubRepositoryReady = false; GitHubAccountDestination.SaveCurrent(_settings); SaveSettings(); InvalidateGitHubPreview(); OnPropertyChanged(nameof(CanBuildGitHubPreview)); OnPropertyChanged(nameof(IsGitHubRepositoryReady)); CommandManager.InvalidateRequerySuggested(); }
     }
     public bool IsLibraryEmpty { get => _isLibraryEmpty; private set => Set(ref _isLibraryEmpty, value); }
     public bool IsGameResultsEmpty { get => _isGameResultsEmpty; private set => Set(ref _isGameResultsEmpty, value); }
@@ -1337,6 +1362,149 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         }
     }
 
+    private void ApplyAuthenticatedGitHubAccount(GitHubAccount account)
+    {
+        var oldLogin = _settings.GitHubLogin;
+        var oldTarget = $"{_settings.GitHubOwner}/{_settings.GitHubRepository}/{_settings.GitHubBranch}";
+        var accountChanged = GitHubAccountDestination.ApplyVerifiedAccount(_settings, account);
+        var targetChanged = !string.Equals(oldTarget,
+            $"{_settings.GitHubOwner}/{_settings.GitHubRepository}/{_settings.GitHubBranch}", StringComparison.OrdinalIgnoreCase);
+        if (accountChanged || targetChanged)
+        {
+            InvalidateGitHubAccountOperations();
+            InvalidateGitHubPreview("The connected GitHub account or destination changed. Build a new preview before reviewing files.");
+            _isGitHubRepositoryReady = false;
+            GitHubViewerUrl = string.Empty;
+            if (accountChanged)
+            {
+                _settings.AutoSyncAfterUnlock = false;
+                OnPropertyChanged(nameof(AutoSyncAfterUnlock));
+            }
+        }
+
+        _settings.GitHubDisplayName = string.IsNullOrWhiteSpace(account.DisplayName) ? account.Login : account.DisplayName!;
+        _settings.GitHubAvatarUrl = account.AvatarUrl ?? string.Empty;
+        _isGitHubIdentityVerified = true;
+        SaveSettings();
+        OnPropertyChanged(nameof(GitHubOwner));
+        OnPropertyChanged(nameof(GitHubRepository));
+        OnPropertyChanged(nameof(GitHubBranch));
+        OnPropertyChanged(nameof(GitHubLogin));
+        OnPropertyChanged(nameof(GitHubDisplayName));
+        OnPropertyChanged(nameof(GitHubAccountText));
+        OnPropertyChanged(nameof(CanBuildGitHubPreview));
+        OnPropertyChanged(nameof(IsGitHubRepositoryReady));
+        CommandManager.InvalidateRequerySuggested();
+        RefreshAutoSyncStatus();
+        if (!string.Equals(oldLogin, account.Login, StringComparison.OrdinalIgnoreCase))
+            AppLog.Info($"GitHub account identity verified as {account.Login}; destination is account-specific.");
+    }
+
+    private void InvalidateGitHubAccountOperations()
+    {
+        var previous = _githubOperations;
+        _githubOperations = new CancellationTokenSource();
+        try { previous.Cancel(); }
+        catch (ObjectDisposedException) { }
+        previous.Dispose();
+        lock (_autoSyncGate) _autoSyncPending.Clear();
+        _githubPreview = null;
+        ExportFiles.Clear();
+        SelectedExport = null;
+        OnPropertyChanged(nameof(HasPreviewFiles));
+        OnPropertyChanged(nameof(CanPushGitHubPreview));
+        OnPropertyChanged(nameof(CanBuildGitHubPreview));
+        OnPropertyChanged(nameof(CanSyncAll));
+        OnPropertyChanged(nameof(CanBackup));
+        OnPropertyChanged(nameof(CanRestore));
+        CommandManager.InvalidateRequerySuggested();
+    }
+
+    private async Task SetupGitHubRepositoryAsync()
+    {
+        var token = await ReadGitHubTokenAsync();
+        if (token is null) return;
+        await RunGitHubRepositorySetupAsync(token, _githubOperations.Token);
+    }
+
+    private async Task RunGitHubRepositorySetupAsync(string token, CancellationToken cancellationToken)
+    {
+        var setupGateEntered = false;
+        _isGitHubRepositoryReady = false;
+        OnPropertyChanged(nameof(IsGitHubRepositoryReady));
+        GitHubViewerUrl = string.Empty;
+        GitHubSetupStatus = "Checking your personal Achievement Viewer repository…";
+        CommandManager.InvalidateRequerySuggested();
+        try
+        {
+            await _githubRepositorySetupGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            setupGateEntered = true;
+            var progress = new Progress<string>(message =>
+            {
+                var dispatcher = Application.Current?.Dispatcher;
+                if (dispatcher is null || dispatcher.CheckAccess()) GitHubSetupStatus = message;
+                else _ = dispatcher.BeginInvoke(() => GitHubSetupStatus = message);
+            });
+            var result = await _githubRepositorySetup.SetupAsync(
+                token,
+                _settings.GitHubLogin,
+                string.IsNullOrWhiteSpace(_settings.GitHubRepository) ? "achievement-viewer" : _settings.GitHubRepository,
+                string.IsNullOrWhiteSpace(_settings.GitHubBranch) ? "user" : _settings.GitHubBranch,
+                progress,
+                cancellationToken).ConfigureAwait(false);
+            await Application.Current!.Dispatcher.InvokeAsync(() =>
+            {
+                if (result.RequiresBrowserFork)
+                {
+                    if (result.ForkPage is { } forkPage)
+                        Process.Start(new ProcessStartInfo(forkPage.ToString()) { UseShellExecute = true });
+                    GitHubSetupStatus = result.Status;
+                    GitHubStatus = "GitHub sign-in succeeded. Complete the fork in your browser, then choose Set up or repair repository.";
+                    _isGitHubRepositoryReady = false;
+                    return;
+                }
+
+                if (!result.RepositoryReady) return;
+                _settings.GitHubOwner = result.Owner;
+                _settings.GitHubRepository = result.Repository;
+                _settings.GitHubBranch = result.DataBranch;
+                GitHubAccountDestination.SaveCurrent(_settings);
+                SaveSettings();
+                _isGitHubRepositoryReady = true;
+                GitHubViewerUrl = result.ViewerUrl ?? string.Empty;
+                GitHubSetupStatus = result.Status;
+                GitHubStatus = result.Status;
+                OnPropertyChanged(nameof(GitHubOwner));
+                OnPropertyChanged(nameof(GitHubRepository));
+                OnPropertyChanged(nameof(GitHubBranch));
+            });
+            AppLog.Info($"GitHub repository setup finished; ready={result.RepositoryReady}; pages={result.PagesEnabled}; branchCreated={result.DataBranchCreated}.");
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            GitHubSetupStatus = "Repository setup was cancelled because the GitHub account or destination changed.";
+        }
+        catch (GitHubAuthorizationException exception)
+        {
+            HandleGitHubAuthorizationFailure(exception);
+        }
+        catch (Exception exception) when (exception is GitHubApiException or ArgumentException or HttpRequestException or TaskCanceledException)
+        {
+            GitHubSetupStatus = exception is GitHubApiException or ArgumentException
+                ? exception.Message
+                : "Repository setup could not reach GitHub. Retry when the network is available.";
+            GitHubStatus = GitHubSetupStatus;
+            AppLog.Failure("GitHub repository setup", exception);
+        }
+        finally
+        {
+            if (setupGateEntered) _githubRepositorySetupGate.Release();
+            OnPropertyChanged(nameof(IsGitHubRepositoryReady));
+            OnPropertyChanged(nameof(CanBuildGitHubPreview));
+            CommandManager.InvalidateRequerySuggested();
+        }
+    }
+
     private async Task SignInToGitHubAsync()
     {
         if (!HasGitHubOAuthClientId)
@@ -1357,7 +1525,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
             Process.Start(new ProcessStartInfo(session.VerificationUri.ToString()) { UseShellExecute = true });
             var choice = MessageBox.Show(
-                $"Enter this one-time code on GitHub:\n\n{session.UserCode}\n\nOAuth needs GitHub's repo permission to upload files. That permission can access private repositories too; AchievementSync will write only to the public repository selected here. For narrower access, connect a fine-grained token instead.\n\nThe code expires in about {Math.Max(1, session.ExpiresInSeconds / 60)} minutes. Continue waiting for authorization?",
+                $"Enter this one-time code on GitHub:\n\n{session.UserCode}\n\nAchievementSync requests public_repo access. This allows it to create and update public repositories but does not grant access to private repository contents. GitHub Pages setup may still need to be completed once in repository Settings → Pages.\n\nThe code expires in about {Math.Max(1, session.ExpiresInSeconds / 60)} minutes. Continue waiting for authorization?",
                 "Connect AchievementSync to GitHub",
                 MessageBoxButton.OKCancel,
                 MessageBoxImage.Information);
@@ -1372,24 +1540,13 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             var token = await _githubDeviceFlow.PollForTokenAsync(GitHubOAuthConfiguration.ClientId, session);
             var account = await _githubSyncClient.GetCurrentUserAsync(token.AccessToken);
             if (!account.HasRepositoryWriteAccess)
-                throw new GitHubAuthorizationException("GitHub did not grant the required repo permission for file uploads. Review the authorization request and connect again.");
+                throw new GitHubAuthorizationException("GitHub did not grant public_repo access required to write public achievement and save data. Review the authorization request and connect again.");
             _githubTokenStore.Write(token.ToStoredCredential().Serialize());
-            var previousLogin = _settings.GitHubLogin;
-            _settings.GitHubLogin = account.Login;
-            _settings.GitHubDisplayName = string.IsNullOrWhiteSpace(account.DisplayName) ? account.Login : account.DisplayName!;
-            _settings.GitHubAvatarUrl = account.AvatarUrl ?? string.Empty;
-            if (string.IsNullOrWhiteSpace(_settings.GitHubOwner)) _settings.GitHubOwner = account.Login;
-            if (string.IsNullOrWhiteSpace(_settings.GitHubRepository)) _settings.GitHubRepository = "achievement-viewer";
-            if (string.IsNullOrWhiteSpace(_settings.GitHubBranch)) _settings.GitHubBranch = "user";
-            if (!string.Equals(previousLogin, account.Login, StringComparison.OrdinalIgnoreCase))
-            {
-                _settings.AutoSyncAfterUnlock = false;
-                OnPropertyChanged(nameof(AutoSyncAfterUnlock));
-            }
-            SaveSettings();
+            ApplyAuthenticatedGitHubAccount(account);
             IsGitHubSignedIn = true;
-            GitHubStatus = $"Connected as {account.Login}. OAuth can sync the selected public repository. The repo permission is broader than this target; use a fine-grained token for narrower access.";
+            GitHubStatus = $"Connected as {account.Login}. Setting up your personal Achievement Viewer repository…";
             RefreshGitHubAvatar();
+            await RunGitHubRepositorySetupAsync(token.AccessToken, _githubOperations.Token);
             AppLog.Info("GitHub OAuth sign-in succeeded; credential stored securely.");
         }
         catch (Exception exception)
@@ -1409,6 +1566,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     public async Task ConnectGitHubWithTokenAsync(string token)
     {
         if (_isSignInRunning) return;
+        if (IsGitHubSignedIn)
+        {
+            GitHubStatus = "Disconnect the current GitHub account before switching to another account.";
+            return;
+        }
         var cleaned = token?.Trim() ?? string.Empty;
         if (cleaned.Length is < 20 or > 5000)
         {
@@ -1429,31 +1591,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         try
         {
             var account = await _githubSyncClient.GetCurrentUserAsync(cleaned);
-            var owner = string.IsNullOrWhiteSpace(_settings.GitHubOwner) ? account.Login : _settings.GitHubOwner.Trim();
-            var repositoryName = string.IsNullOrWhiteSpace(_settings.GitHubRepository) ? "achievement-viewer" : _settings.GitHubRepository.Trim();
-            var repository = await _githubSyncClient.GetRepositoryAsync(cleaned, owner, repositoryName);
-            if (repository.IsPrivate)
-                throw new GitHubApiException("AchievementSync syncs public repositories only. Select your public achievement-viewer fork.");
-            if (!repository.CanPush)
-                throw new GitHubApiException("This token can read the repository but cannot push to it. Recreate the fine-grained token with repository access and Contents: read and write permissions.");
-
-            var previousLogin = _settings.GitHubLogin;
             _githubTokenStore.Write(new GitHubStoredCredential(cleaned, "bearer", "contents:read,contents:write", null, null, null).Serialize());
-            _settings.GitHubLogin = account.Login;
-            _settings.GitHubDisplayName = string.IsNullOrWhiteSpace(account.DisplayName) ? account.Login : account.DisplayName!;
-            _settings.GitHubAvatarUrl = account.AvatarUrl ?? string.Empty;
-            _settings.GitHubOwner = owner;
-            _settings.GitHubRepository = repositoryName;
-            if (string.IsNullOrWhiteSpace(_settings.GitHubBranch)) _settings.GitHubBranch = "user";
-            if (!string.Equals(previousLogin, account.Login, StringComparison.OrdinalIgnoreCase))
-            {
-                _settings.AutoSyncAfterUnlock = false;
-                OnPropertyChanged(nameof(AutoSyncAfterUnlock));
-            }
-            SaveSettings();
+            ApplyAuthenticatedGitHubAccount(account);
             IsGitHubSignedIn = true;
-            GitHubStatus = $"Connected as {account.Login}; {repository.FullName} allows pushes. Review the target and preview before syncing.";
+            GitHubStatus = $"Connected as {account.Login}. Checking or creating your public Achievement Viewer repository…";
             RefreshGitHubAvatar();
+            await RunGitHubRepositorySetupAsync(cleaned, _githubOperations.Token);
             AppLog.Info("GitHub fine-grained token authentication succeeded; credential stored securely.");
         }
         catch (Exception exception)
@@ -1475,6 +1618,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         AppLog.Action("GitHub disconnect requested.");
         try
         {
+            GitHubAccountDestination.SaveCurrent(_settings);
+            InvalidateGitHubAccountOperations();
             _githubTokenStore.Delete();
             _settings.GitHubLogin = string.Empty;
             _settings.GitHubDisplayName = string.Empty;
@@ -1482,6 +1627,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             SaveSettings();
             GitHubAvatarImage = null;
             IsGitHubSignedIn = false;
+            _isGitHubIdentityVerified = false;
+            _isGitHubRepositoryReady = false;
+            OnPropertyChanged(nameof(IsGitHubRepositoryReady));
+            GitHubViewerUrl = string.Empty;
+            GitHubSetupStatus = "GitHub account disconnected.";
             InvalidateGitHubPreview("GitHub account disconnected. Connect again before previewing changes.");
             GitHubStatus = "GitHub account disconnected. The credential was removed from Windows Credential Manager.";
             AppLog.Info("GitHub credential disconnected and removed from secure storage.");
@@ -1495,7 +1645,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
     private async Task BuildGitHubPreviewAsync()
     {
-        var token = await ReadGitHubTokenAsync();
+        var operationToken = _githubOperations.Token;
+        var token = await ReadGitHubTokenAsync(operationToken);
         if (token is null) return;
         IsPushPreviewRunning = true;
         AppLog.Action("GitHub achievement preview generation started.");
@@ -1506,7 +1657,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 throw new GitHubApiException("Choose a repository owned by the connected GitHub account.");
 
             var target = new GitHubSyncTarget(GitHubOwner, GitHubRepository, GitHubBranch);
-            var exportPlan = await BuildGitHubAchievementExportsAsync();
+            var exportPlan = await BuildGitHubAchievementExportsAsync(operationToken);
             var planned = exportPlan.Files;
             var failures = exportPlan.Failures;
             if (planned.Count == 0)
@@ -1525,7 +1676,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             }
             if (failures.Count > 0)
                 AppLog.Warning($"GitHub preview skipped {failures.Count} local source item(s).");
-            _githubPreview = await _githubSyncClient.BuildPreviewAsync(token, target, planned);
+            var builtPreview = await _githubSyncClient.BuildPreviewAsync(token, target, planned, operationToken);
+            operationToken.ThrowIfCancellationRequested();
+            _githubPreview = builtPreview;
             AppLog.Info($"GitHub achievement preview completed; plannedFiles={planned.Count}; remoteChanges={_githubPreview.Changes.Count}; newUnlocks={_githubPreview.Changes.Sum(change => change.NewUnlockCount)}.");
             ExportFiles.Clear();
             foreach (var change in _githubPreview.Changes)
@@ -1542,6 +1695,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             GitHubStatus = _githubPreview.Changes.Count == 0
                 ? $"{target.Owner}/{target.Repository} ({target.Branch}) is up to date."
                 : $"Preview ready for {target.Owner}/{target.Repository} ({target.Branch}). Nothing has been uploaded.";
+        }
+        catch (OperationCanceledException) when (operationToken.IsCancellationRequested)
+        {
+            GitHubStatus = "The preview was cancelled because the GitHub account or destination changed.";
         }
         catch (Exception exception)
         {
@@ -1565,7 +1722,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
     private async Task PushGitHubPreviewAsync(bool requireConfirmation = true)
     {
-        var token = await ReadGitHubTokenAsync();
+        var operationToken = _githubOperations.Token;
+        var token = await ReadGitHubTokenAsync(operationToken);
         if (token is null) return;
 
         var preview = _githubPreview;
@@ -1600,7 +1758,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         GitHubStatus = "Uploading the reviewed changes to GitHub…";
         try
         {
-            var result = await _githubSyncClient.PushAsync(token, preview);
+            var result = await _githubSyncClient.PushAsync(token, preview, operationToken);
             SaveSettings();
             RefreshAutoSyncStatus();
             _githubPreview = null;
@@ -1610,6 +1768,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 : "No changes were pushed.";
             PreviewStatus = "Push completed. Build a new preview to check for further changes.";
             AppLog.Info($"Reviewed achievement push finished; pushed={result.Pushed}; files={result.UpdatedFiles}; newUnlocks={result.NewUnlocks}.");
+        }
+        catch (OperationCanceledException) when (operationToken.IsCancellationRequested)
+        {
+            _githubPreview = null;
+            GitHubStatus = "The push was cancelled because the GitHub account or destination changed.";
         }
         catch (Exception exception)
         {
@@ -1628,10 +1791,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         }
     }
 
-    private async Task<string?> ReadGitHubTokenAsync()
+    private async Task<string?> ReadGitHubTokenAsync(CancellationToken cancellationToken = default)
     {
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var credential = GitHubStoredCredential.Parse(_githubTokenStore.Read());
             if (credential is null)
             {
@@ -1650,7 +1814,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
                 try
                 {
-                    var rotated = await _githubDeviceFlow.RefreshAsync(GitHubOAuthConfiguration.ClientId, credential.RefreshToken);
+                    var rotated = await _githubDeviceFlow.RefreshAsync(GitHubOAuthConfiguration.ClientId, credential.RefreshToken, cancellationToken);
                     credential = rotated.ToStoredCredential();
                     _githubTokenStore.Write(credential.Serialize());
                     AppLog.Info("GitHub access token refreshed.");
@@ -1662,16 +1826,34 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 }
             }
 
+            var actualAccount = await _githubSyncClient.GetCurrentUserAsync(credential.AccessToken, cancellationToken).ConfigureAwait(false);
+            if (!_isGitHubIdentityVerified
+                || !string.Equals(actualAccount.Login, _settings.GitHubLogin, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(actualAccount.Login, _settings.GitHubOwner, StringComparison.OrdinalIgnoreCase))
+            {
+                await Application.Current!.Dispatcher.InvokeAsync(() =>
+                {
+                    ApplyAuthenticatedGitHubAccount(actualAccount);
+                    IsGitHubSignedIn = true;
+                    GitHubSetupStatus = "The saved token belongs to a different GitHub identity. Updating and validating that account's repository…";
+                    _ = RunGitHubRepositorySetupAsync(credential.AccessToken, _githubOperations.Token);
+                });
+                return null;
+            }
+
             return credential.AccessToken;
         }
         catch (GitHubAuthorizationException)
         {
             return null;
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return null;
+        }
         catch (Exception exception)
         {
-            IsGitHubSignedIn = false;
-            GitHubStatus = "Could not read or refresh the secure GitHub credential. Check Windows Credential Manager or connect again.";
+            GitHubStatus = "Could not verify the secure GitHub credential with GitHub. Check the network, then retry; no sync was started.";
             AppLog.Failure("Reading or refreshing the secure GitHub credential", exception);
             return null;
         }
@@ -1680,6 +1862,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     private void HandleGitHubAuthorizationFailure(GitHubAuthorizationException exception)
     {
         AppLog.Failure("GitHub authorization", exception);
+        GitHubAccountDestination.SaveCurrent(_settings);
+        InvalidateGitHubAccountOperations();
         try
         {
             _githubTokenStore.Delete();
@@ -1689,6 +1873,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             AppLog.Warning($"Could not remove rejected GitHub credential: {storageException.GetType().Name}.");
         }
         IsGitHubSignedIn = false;
+        _isGitHubIdentityVerified = false;
+        _isGitHubRepositoryReady = false;
         _settings.GitHubLogin = string.Empty;
         SaveSettings();
         _githubPreview = null;
@@ -1696,6 +1882,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         SelectedExport = null;
         OnPropertyChanged(nameof(HasPreviewFiles));
         OnPropertyChanged(nameof(CanPushGitHubPreview));
+        OnPropertyChanged(nameof(IsGitHubRepositoryReady));
+        GitHubViewerUrl = string.Empty;
+        GitHubSetupStatus = "GitHub authorization is no longer active. Connect again before setting up or syncing.";
         PreviewStatus = "GitHub authorization is no longer active. Connect again before previewing changes.";
         GitHubStatus = exception.Message;
     }
@@ -1756,7 +1945,13 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
     private async Task SyncUnlockedGameAsync(string appId)
     {
-        var token = await ReadGitHubTokenAsync();
+        if (!_isGitHubRepositoryReady)
+        {
+            AutoSyncStatus = "Auto-sync is paused until your Achievement Viewer repository setup is complete.";
+            return;
+        }
+        var operationToken = _githubOperations.Token;
+        var token = await ReadGitHubTokenAsync(operationToken);
         if (token is null) { AutoSyncStatus = "Auto-sync is paused until you connect GitHub again."; return; }
 
         const int maxAttempts = 3;
@@ -1774,7 +1969,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 // Same multi-platform exporter as the manual preview and bulk sync, restricted to this stable game identity:
                 // registered platform adapters, <Platform>.platform markers, blacklist markers and
                 // union/never-downgrade merging all apply.
-                var exportPlan = await BuildGitHubAchievementExportsAsync(onlyAppId: appId);
+                var exportPlan = await BuildGitHubAchievementExportsAsync(operationToken, onlyAppId: appId);
                 var planned = exportPlan.Files.Where(file => string.Equals(file.AppId, appId, StringComparison.Ordinal)
                     || (AppIdValidator.IsValid(profile.AppId) && string.Equals(file.AppId, profile.AppId, StringComparison.Ordinal))).ToList();
                 var failures = exportPlan.Failures;
@@ -1785,13 +1980,17 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                     throw new GitHubApiException("Choose a repository owned by the connected GitHub account.");
 
                 var target = new GitHubSyncTarget(GitHubOwner, GitHubRepository, GitHubBranch);
-                var preview = await _githubSyncClient.BuildPreviewAsync(token, target, planned);
+                var preview = await _githubSyncClient.BuildPreviewAsync(token, target, planned, operationToken);
                 if (preview.Changes.Count == 0) { AutoSyncStatus = $"Auto-sync: {profile.Title ?? appId} is already up to date."; return; }
-                var result = await _githubSyncClient.PushAsync(token, preview);
+                var result = await _githubSyncClient.PushAsync(token, preview, operationToken);
                 AutoSyncStatus = $"Auto-sync: pushed {profile.Title ?? appId} ({result.NewUnlocks:N0} new unlock(s)).";
                 AppLog.Info($"Unlock-triggered achievement push succeeded; appId={appId}; files={result.UpdatedFiles}; newUnlocks={result.NewUnlocks}.");
                 AppLog.Info(AutoSyncStatus);
                 InvalidateGitHubPreview($"{profile.Title ?? appId} was just auto-synced, so the repository changed. Build a new preview before reviewing files.");
+                return;
+            }
+            catch (OperationCanceledException) when (operationToken.IsCancellationRequested)
+            {
                 return;
             }
             catch (Exception exception)
@@ -1805,7 +2004,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                     AppLog.Failure($"Unlock-triggered achievement push for AppID {appId}", exception);
                     return;
                 }
-                await Task.Delay(TimeSpan.FromSeconds(2 * attempt));
+                await Task.Delay(TimeSpan.FromSeconds(2 * attempt), operationToken);
             }
         }
     }
@@ -1813,19 +2012,20 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     private async Task SyncAllMetadataAsync()
     {
         if (_isSyncAllRunning) return;
+        var operationToken = _githubOperations.Token;
         IsSyncAllRunning = true;
         AppLog.Action("Bulk achievement sync started.");
         BulkSyncStatus = "Collecting local achievement sources…";
         try
         {
-            var token = await ReadGitHubTokenAsync();
+            var token = await ReadGitHubTokenAsync(operationToken);
             if (token is null) { BulkSyncStatus = "Connect your GitHub account before syncing."; return; }
             if (!string.Equals(GitHubOwner, _settings.GitHubLogin, StringComparison.OrdinalIgnoreCase))
                 throw new GitHubApiException("Choose a repository owned by the connected GitHub account.");
 
             var target = new GitHubSyncTarget(GitHubOwner, GitHubRepository, GitHubBranch);
             BulkSyncStatus = "Waiting for Game Library achievement data…";
-            var exportPlan = await BuildGitHubAchievementExportsAsync();
+            var exportPlan = await BuildGitHubAchievementExportsAsync(operationToken);
             var planned = exportPlan.Files;
             var failures = exportPlan.Failures;
             var gameCount = planned.Count(file => file.RelativePath.EndsWith("/achievements.json", StringComparison.OrdinalIgnoreCase));
@@ -1855,7 +2055,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             }
 
             GitHubStatus = "Syncing achievement files…";
-            var result = await _githubSyncClient.PushBulkAsync(token, target, planned);
+            var result = await _githubSyncClient.PushBulkAsync(token, target, planned, operationToken);
             BulkSyncResults.Clear();
             foreach (var failure in failures)
             {
@@ -1886,6 +2086,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             if (result.CommitUrl is not null) GitHubStatus = $"Achievement files synced to {target.Owner}/{target.Repository} ({target.Branch}). Latest commit: {result.CommitUrl}";
             OnPropertyChanged(nameof(HasBulkSyncReport));
             AppLog.Info($"Bulk achievement sync finished. plannedGames={gameCount}; plannedFiles={planned.Count}; pushed={result.Pushed}; filesPushed={result.AchievementFilesPushed}; unchanged={result.AchievementFilesUnchanged}; failed={result.AchievementFilesFailed + failures.Count}.");
+        }
+        catch (OperationCanceledException) when (operationToken.IsCancellationRequested)
+        {
+            BulkSyncStatus = "Bulk sync stopped because the GitHub account or repository destination changed.";
         }
         catch (Exception exception)
         {
@@ -2377,6 +2581,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         IReadOnlyList<DiscoveredSaveFile>? discoveredSaves)
     {
         if (_isBackupRunning) return false;
+        if (!_isGitHubRepositoryReady)
+        {
+            BackupStatus = "Save backup is paused until your Achievement Viewer repository setup is complete.";
+            return false;
+        }
+        var operationToken = _githubOperations.Token;
         IsBackupRunning = true;
         AppLog.Action(requireConfirmation ? "Manual save backup started." : "Automatic post-session save backup started.");
         _backupFilesProcessed = 0;
@@ -2392,7 +2602,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         BackupStatus = "Discovering save files…";
         try
         {
-            var token = await ReadGitHubTokenAsync();
+            var token = await ReadGitHubTokenAsync(operationToken);
             if (token is null) { BackupStatus = "Connect your GitHub account before backing up."; return false; }
             if (!string.Equals(GitHubOwner, _settings.GitHubLogin, StringComparison.OrdinalIgnoreCase))
                 throw new GitHubApiException("Choose a repository owned by the connected GitHub account.");
@@ -2472,7 +2682,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 OnPropertyChanged(nameof(BackupProgressPercent));
                 OnPropertyChanged(nameof(BackupStage));
             });
-            var result = await _githubSyncClient.PushSaveBackupAsync(token, target, plans, saveBackupProgress);
+            var result = await _githubSyncClient.PushSaveBackupAsync(token, target, plans, saveBackupProgress, operationToken);
             BackupResults.Clear();
             foreach (var line in result.Report)
             {
@@ -2500,6 +2710,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             }
             AppLog.Info($"{operationName} finished; pushed={result.Pushed}; filesPushed={result.FilesPushed}; unchanged={result.FilesUnchanged}; failed={result.FilesFailed}.");
             return result.FilesFailed == 0;
+        }
+        catch (OperationCanceledException) when (operationToken.IsCancellationRequested)
+        {
+            BackupStatus = "Backup stopped because the GitHub account or repository destination changed.";
+            return false;
         }
         catch (Exception exception)
         {
@@ -2541,11 +2756,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     private async Task RestoreSavesAsync()
     {
         if (_isRestoreRunning) return;
+        var operationToken = _githubOperations.Token;
         IsRestoreRunning = true;
         RestoreStatus = "Fetching backups from the repository…";
         try
         {
-            var token = await ReadGitHubTokenAsync();
+            var token = await ReadGitHubTokenAsync(operationToken);
             if (token is null) { RestoreStatus = "Connect your GitHub account before restoring."; return; }
             if (!string.Equals(GitHubOwner, _settings.GitHubLogin, StringComparison.OrdinalIgnoreCase))
                 throw new GitHubApiException("Choose a repository owned by the connected GitHub account.");
@@ -2553,7 +2769,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             var target = new GitHubSyncTarget(GitHubOwner, GitHubRepository, GitHubBranch);
             // A fresh install has no library AppIDs yet. An empty filter deliberately means “enumerate the branch”.
             var plans = await _githubSyncClient.PullSaveBackupAsync(
-                token, target, Array.Empty<string>(), BuildPlatformSourceOptions());
+                token, target, Array.Empty<string>(), BuildPlatformSourceOptions(), operationToken);
             if (plans.Count == 0)
             {
                 RestoreStatus = "No backups were found in the repository.";
@@ -2584,6 +2800,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             var restoredAchievementIds = new HashSet<string>(StringComparer.Ordinal);
             foreach (var plan in plans)
             {
+                operationToken.ThrowIfCancellationRequested();
                 foreach (var issue in plan.Issues)
                 {
                     restoreIssues++;
@@ -2593,13 +2810,15 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 {
                     try
                     {
+                        operationToken.ThrowIfCancellationRequested();
                         if (File.Exists(save.TargetPath))
                         {
                             RestoreResults.Add($"{plan.AppId} — kept existing {save.RepoPath}");
                             continue;
                         }
 
-                        var bytes = await _githubSyncClient.ReadRestoreFileAsync(token, target, plan.HeadSha, save.RepoPath);
+                        var bytes = await _githubSyncClient.ReadRestoreFileAsync(token, target, plan.HeadSha, save.RepoPath, operationToken);
+                        operationToken.ThrowIfCancellationRequested();
                         if (bytes is null) { failedRestore++; RestoreResults.Add($"{plan.AppId} — {save.RepoPath} missing in repository"); continue; }
 
                         if (save.IsAchievementJson)
@@ -2635,6 +2854,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             var restoredNativeSnapshots = new List<PlatformGameSnapshot>();
             foreach (var plan in plans)
             {
+                operationToken.ThrowIfCancellationRequested();
                 if (PlatformGameIdentity.IsValidKey(plan.AppId)
                     && !string.IsNullOrWhiteSpace(plan.NativePlatformRestorationJson)
                     && !string.IsNullOrWhiteSpace(plan.NativeAchievementDefinitionsJson))
@@ -2719,6 +2939,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 await RefreshLibraryProgressFromMetadataAsync();
             OnPropertyChanged(nameof(HasRestoreReport));
             AppLog.Info(RestoreStatus);
+        }
+        catch (OperationCanceledException) when (operationToken.IsCancellationRequested)
+        {
+            RestoreStatus = "Restore stopped because the GitHub account or repository destination changed. Files already written remain in place.";
         }
         catch (Exception exception)
         {
@@ -3784,6 +4008,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
     public void Dispose()
     {
+        InvalidateGitHubAccountOperations();
+        _githubOperations.Dispose();
+        _githubRepositorySetupGate.Dispose();
         _viewerCatalogHttp.Dispose();
         _githubHttpClient.Dispose();
         _metadataSlots.Dispose();

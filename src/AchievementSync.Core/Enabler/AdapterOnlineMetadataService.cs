@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.IO.Compression;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
@@ -28,6 +27,7 @@ public static class AdapterOnlineMetadataService
     private static readonly UTF8Encoding Utf8WithoutBom = new(false);
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
     private static readonly Regex Hex32Regex = new(@"^[0-9a-fA-F]{32}$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Regex SteamAppIdRegex = new(@"^[1-9][0-9]{0,9}$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     private static readonly string[] EpicLocales =
     [
@@ -295,6 +295,113 @@ public static class AdapterOnlineMetadataService
     public static bool LooksLikeEpicNamespace(string? value) =>
         !string.IsNullOrWhiteSpace(value) && Hex32Regex.IsMatch(value.Trim());
 
+    public static bool HasValidSteamAchievementPercentages(string cachePath)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(File.ReadAllBytes(cachePath));
+            return document.RootElement.TryGetProperty("achievements", out var achievements)
+                   && achievements.ValueKind == JsonValueKind.Array
+                   && achievements.GetArrayLength() > 0
+                   && achievements.EnumerateArray().All(item =>
+                       item.TryGetProperty("name", out var name) && name.ValueKind == JsonValueKind.String
+                       && item.TryGetProperty("percent", out var percent) && percent.ValueKind == JsonValueKind.Number
+                       && percent.GetDouble() is >= 0 and <= 100);
+        }
+        catch { return false; }
+    }
+
+    /// <summary>Fetches Steam's public global achievement percentages and caches only exact
+    /// achievement-name matches against the selected generated catalog.</summary>
+    public static async Task<EnablerGeneratorRefreshResult> RefreshSteamAchievementPercentagesAsync(
+        string appId, string achievementsJsonPath, string cachePath, CancellationToken cancellationToken = default)
+    {
+        if (!SteamAppIdRegex.IsMatch(appId))
+            return new EnablerGeneratorRefreshResult(false, false, "A numeric Steam AppID is required for global achievement percentages.");
+        if (!File.Exists(achievementsJsonPath))
+            return new EnablerGeneratorRefreshResult(false, false, "No generated achievement catalog was found for percentage matching.");
+
+        JsonDocument localCatalog;
+        try { localCatalog = JsonDocument.Parse(await File.ReadAllBytesAsync(achievementsJsonPath, cancellationToken).ConfigureAwait(false)); }
+        catch (Exception exception) when (exception is IOException or JsonException or UnauthorizedAccessException)
+        {
+            return new EnablerGeneratorRefreshResult(false, false, "The generated achievement catalog could not be read for percentage matching.");
+        }
+
+        using (localCatalog)
+        {
+            if (localCatalog.RootElement.ValueKind != JsonValueKind.Array)
+                return new EnablerGeneratorRefreshResult(false, false, "The generated achievement catalog is not an array.");
+
+            try
+            {
+                var url = $"https://api.steampowered.com/ISteamUserStats/GetGlobalAchievementPercentagesForApp/v0002/?gameid={Uri.EscapeDataString(appId)}";
+                using var response = await Http.GetAsync(url, cancellationToken).ConfigureAwait(false);
+                response.EnsureSuccessStatusCode();
+                using var remote = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false));
+                if (!remote.RootElement.TryGetProperty("achievementpercentages", out var percentagesRoot)
+                    || !percentagesRoot.TryGetProperty("achievements", out var remoteAchievements)
+                    || remoteAchievements.ValueKind != JsonValueKind.Array)
+                    throw new InvalidDataException("Steam returned no global achievement percentages.");
+
+                var byName = new Dictionary<string, double>(StringComparer.Ordinal);
+                foreach (var entry in remoteAchievements.EnumerateArray())
+                {
+                    if (!entry.TryGetProperty("name", out var name) || name.ValueKind != JsonValueKind.String
+                        || string.IsNullOrWhiteSpace(name.GetString())
+                        || !entry.TryGetProperty("percent", out var percent)) continue;
+                    double value;
+                    if (percent.ValueKind == JsonValueKind.Number) value = percent.GetDouble();
+                    else if (percent.ValueKind == JsonValueKind.String
+                             && double.TryParse(percent.GetString(), System.Globalization.NumberStyles.Float,
+                                 System.Globalization.CultureInfo.InvariantCulture, out var parsed)) value = parsed;
+                    else continue;
+                    if (double.IsFinite(value) && value is >= 0 and <= 100) byName[name.GetString()!] = value;
+                }
+
+                var matched = new JsonArray();
+                foreach (var achievement in localCatalog.RootElement.EnumerateArray())
+                {
+                    if (!achievement.TryGetProperty("name", out var name) || name.ValueKind != JsonValueKind.String
+                        || !byName.TryGetValue(name.GetString() ?? string.Empty, out var value)) continue;
+                    matched.Add(new JsonObject { ["name"] = name.GetString(), ["percent"] = value });
+                }
+                if (matched.Count == 0)
+                    return new EnablerGeneratorRefreshResult(true, false,
+                        HasValidSteamAchievementPercentages(cachePath)
+                            ? "Steam returned percentages, but none matched this catalog; the existing valid percentage cache will be reused."
+                            : "Steam returned percentages, but none matched this catalog; no percentages were added.");
+
+                var payload = new JsonObject
+                {
+                    ["appid"] = appId,
+                    ["source"] = "steam-global-achievement-percentages",
+                    ["updatedAt"] = DateTimeOffset.UtcNow.ToString("O", System.Globalization.CultureInfo.InvariantCulture),
+                    ["achievements"] = matched
+                };
+                var json = JsonSerializer.SerializeToUtf8Bytes(payload, JsonOptions);
+                Directory.CreateDirectory(Path.GetDirectoryName(cachePath)!);
+                var temporary = cachePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    await File.WriteAllBytesAsync(temporary, json, cancellationToken).ConfigureAwait(false);
+                    File.Move(temporary, cachePath, overwrite: true);
+                }
+                finally { if (File.Exists(temporary)) File.Delete(temporary); }
+                return new EnablerGeneratorRefreshResult(true, true,
+                    $"Cached global Steam percentages for {matched.Count} exact achievement-name match(es).");
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception exception) when (exception is HttpRequestException or IOException or InvalidDataException or JsonException or TaskCanceledException)
+            {
+                return new EnablerGeneratorRefreshResult(true, false,
+                    HasValidSteamAchievementPercentages(cachePath)
+                        ? "Steam global percentages are unavailable right now; the existing valid cache will be reused."
+                        : $"Steam global percentages are unavailable ({exception.GetType().Name}); emulator setup can continue without them.");
+            }
+        }
+    }
+
     // -----------------------------------------------------------------------
     // GOG UniverseLAN (compat table + matching release resolution)
     // -----------------------------------------------------------------------
@@ -327,73 +434,11 @@ public static class AdapterOnlineMetadataService
                 $"Compatible UniverseLAN build already available for Galaxy SDK {requiredSdkVersion}.");
         }
 
-        // Try downloading the compatible release from GitHub
-        var targetReleaseTag = FindReleaseForSdkVersion(table, requiredSdkVersion);
-        try
-        {
-            var releasesJson = await Http.GetStringAsync(
-                "https://api.github.com/repos/grasmanek94/UniverseLAN/releases?per_page=20",
-                cancellationToken).ConfigureAwait(false);
-
-            if (JsonNode.Parse(releasesJson) is JsonArray releasesArr)
-            {
-                JsonObject? chosenRelease = null;
-                if (!string.IsNullOrWhiteSpace(targetReleaseTag))
-                {
-                    chosenRelease = releasesArr.OfType<JsonObject>().FirstOrDefault(r =>
-                    {
-                        var tag = r["tag_name"]?.ToString() ?? r["name"]?.ToString() ?? string.Empty;
-                        return tag.Contains(targetReleaseTag, StringComparison.OrdinalIgnoreCase);
-                    });
-                }
-                chosenRelease ??= releasesArr.OfType<JsonObject>().FirstOrDefault();
-
-                if (chosenRelease?["assets"] is JsonArray assets)
-                {
-                    var tagName = chosenRelease["tag_name"]?.ToString() ?? chosenRelease["name"]?.ToString() ?? "release";
-                    var tagDir = Path.Combine(UniverseLanReleasesRoot, SanitizePathSegment(tagName));
-                    Directory.CreateDirectory(tagDir);
-
-                    foreach (var asset in assets.OfType<JsonObject>())
-                    {
-                        var assetName = asset["name"]?.ToString();
-                        var dlUrl = asset["browser_download_url"]?.ToString();
-                        if (string.IsNullOrWhiteSpace(assetName) || string.IsNullOrWhiteSpace(dlUrl) ||
-                            !assetName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
-                            continue;
-
-                        var extractDir = Path.Combine(tagDir, Path.GetFileNameWithoutExtension(assetName));
-                        if (Directory.Exists(extractDir) && Directory.EnumerateFiles(extractDir, "Galaxy*.dll", SearchOption.AllDirectories).Any())
-                            continue;
-
-                        var zipBytes = await Http.GetByteArrayAsync(dlUrl, cancellationToken).ConfigureAwait(false);
-                        var zipTmp = Path.Combine(tagDir, assetName + ".tmp");
-                        await File.WriteAllBytesAsync(zipTmp, zipBytes, cancellationToken).ConfigureAwait(false);
-                        try
-                        {
-                            if (Directory.Exists(extractDir)) Directory.Delete(extractDir, recursive: true);
-                            ZipFile.ExtractToDirectory(zipTmp, extractDir);
-                        }
-                        finally
-                        {
-                            if (File.Exists(zipTmp)) File.Delete(zipTmp);
-                        }
-                    }
-
-                    var matchedAfter = FindMatchingUniverseLanFolder(requiredSdkVersion, is64Bit, out _);
-                    if (matchedAfter is not null)
-                    {
-                        return new EnablerGeneratorRefreshResult(true, true,
-                            $"Downloaded matching UniverseLAN release ({tagName}) for Galaxy SDK {requiredSdkVersion}.");
-                    }
-                }
-            }
-        }
-        catch (OperationCanceledException) { throw; }
-        catch { }
-
+        var compatibleRelease = FindReleaseForSdkVersion(table, requiredSdkVersion);
         return new EnablerGeneratorRefreshResult(true, false,
-            $"No matching UniverseLAN release was found for Galaxy SDK {requiredSdkVersion}.");
+            compatibleRelease is null
+                ? $"No compatible bundled or previously cached UniverseLAN build is available for Galaxy SDK {requiredSdkVersion}. The original Galaxy DLL will be left unchanged."
+                : $"UniverseLAN build {compatibleRelease} is compatible with Galaxy SDK {requiredSdkVersion}, but that runtime is not bundled or cached. The original Galaxy DLL will be left unchanged.");
     }
 
     private static async Task<List<GogCompatRow>> FetchAndCacheCompatTableAsync(CancellationToken cancellationToken)
@@ -484,8 +529,7 @@ public static class AdapterOnlineMetadataService
         if (candidates.Count == 0) return null;
         if (string.IsNullOrWhiteSpace(sdkVersion))
         {
-            matchMethod = "default bundled runtime";
-            return EmbeddedUniverseLanRuntime.RootPath;
+            return null;
         }
 
         var compat = ReadCachedCompatTable();

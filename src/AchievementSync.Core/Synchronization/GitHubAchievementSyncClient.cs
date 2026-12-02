@@ -14,7 +14,7 @@ namespace AchievementSync.Core.Synchronization;
 public sealed class GitHubAchievementSyncClient
 {
     private static readonly Uri ApiBase = new("https://api.github.com/");
-    public const string GitHubWriteCredentialRequirement = "GitHub writes require OAuth with the repo scope or a fine-grained personal access token with Contents: read and write. Connect an account in Sync Activity.";
+    public const string GitHubWriteCredentialRequirement = "GitHub writes require OAuth with public_repo access or a fine-grained personal access token with Contents: read and write. Connect an account in Sync Activity.";
     private readonly HttpClient _httpClient;
 
     public GitHubAchievementSyncClient(HttpClient httpClient) => _httpClient = httpClient;
@@ -41,6 +41,19 @@ public sealed class GitHubAchievementSyncClient
             GitHubDeviceFlowClient.OptionalString(json.RootElement, "name"),
             GitHubDeviceFlowClient.OptionalString(json.RootElement, "avatar_url"),
             scopes);
+    }
+
+    /// <summary>Verifies the credential identity before a repository can be used as personal data.</summary>
+    public async Task<GitHubAccount> VerifyTargetOwnerAsync(
+        string token,
+        GitHubSyncTarget target,
+        CancellationToken cancellationToken = default)
+    {
+        ValidateTarget(target);
+        var account = await GetCurrentUserAsync(token, cancellationToken).ConfigureAwait(false);
+        if (!string.Equals(target.Owner, account.Login, StringComparison.OrdinalIgnoreCase))
+            throw new GitHubApiException("The repository owner must match the authenticated GitHub account. Select your own repository before continuing.");
+        return account;
     }
 
     public async Task<GitHubRepository> GetRepositoryAsync(
@@ -71,6 +84,7 @@ public sealed class GitHubAchievementSyncClient
         CancellationToken cancellationToken = default)
     {
         ValidateTarget(target);
+        await VerifyTargetOwnerAsync(token, target, cancellationToken).ConfigureAwait(false);
         var repository = await GetRepositoryAsync(token, target.Owner, target.Repository, cancellationToken);
         if (!string.Equals(repository.FullName, $"{target.Owner}/{target.Repository}", StringComparison.OrdinalIgnoreCase))
             throw new GitHubApiException("GitHub redirected the repository name. Verify the owner and repository again.");
@@ -142,6 +156,7 @@ public sealed class GitHubAchievementSyncClient
         CancellationToken cancellationToken = default)
     {
         ValidateTarget(preview.Target);
+        await VerifyTargetOwnerAsync(token, preview.Target, cancellationToken).ConfigureAwait(false);
         if (preview.Changes.Count == 0) return new GitHubPushResult(false, null, 0, 0);
         if (UsesContentsApi(token))
             return await PushWithContentsApiAsync(token, preview, cancellationToken).ConfigureAwait(false);
@@ -449,6 +464,7 @@ public sealed class GitHubAchievementSyncClient
         CancellationToken cancellationToken = default)
     {
         ValidateTarget(target);
+        await VerifyTargetOwnerAsync(token, target, cancellationToken).ConfigureAwait(false);
         if (UsesContentsApi(token))
             return await PushBulkWithContentsApiAsync(token, target, achievementFiles, cancellationToken).ConfigureAwait(false);
         EnsureGitBlobWriteToken(token);
@@ -736,6 +752,7 @@ public sealed class GitHubAchievementSyncClient
         CancellationToken cancellationToken = default)
     {
         ValidateTarget(target);
+        await VerifyTargetOwnerAsync(token, target, cancellationToken).ConfigureAwait(false);
         if (UsesContentsApi(token))
             return await PushSaveBackupWithContentsApiAsync(token, target, plans, progress, cancellationToken).ConfigureAwait(false);
         EnsureGitBlobWriteToken(token);
@@ -1197,6 +1214,7 @@ public sealed class GitHubAchievementSyncClient
         CancellationToken cancellationToken = default)
     {
         ValidateTarget(target);
+        await VerifyTargetOwnerAsync(token, target, cancellationToken).ConfigureAwait(false);
         using var referenceResponse = await SendAsync(HttpMethod.Get, RefPath(target), token, null, cancellationToken).ConfigureAwait(false);
         using var reference = await GitHubDeviceFlowClient.ReadJsonAsync(referenceResponse, cancellationToken).ConfigureAwait(false);
         var headSha = GitHubDeviceFlowClient.RequiredString(reference.RootElement.GetProperty("object"), "sha");
@@ -1386,6 +1404,8 @@ public sealed class GitHubAchievementSyncClient
         string repoPath,
         CancellationToken cancellationToken = default)
     {
+        ValidateTarget(target);
+        await VerifyTargetOwnerAsync(token, target, cancellationToken).ConfigureAwait(false);
         var path = $"repos/{Escape(target.Owner)}/{Escape(target.Repository)}/contents/{repoPath}?ref={Uri.EscapeDataString(headSha)}";
         using var response = await SendAsync(HttpMethod.Get, path, token, null, cancellationToken, allowNotFound: true).ConfigureAwait(false);
         if (response.StatusCode == HttpStatusCode.NotFound) return null;
@@ -1615,7 +1635,7 @@ public sealed class GitHubAchievementSyncClient
                         $"GitHub rejected the saved sign-in during {method.Method} {endpoint} (HTTP 401). Connect again and retry.{requestReference}");
 
                 throw new GitHubApiException(
-                    $"GitHub rejected repository access during {method.Method} {endpoint} (HTTP 401). The saved credential was kept. Confirm OAuth granted the repo scope or the fine-grained token has Contents: read and write access to the selected repository.{requestReference}");
+                    $"GitHub rejected repository access during {method.Method} {endpoint} (HTTP 401). The saved credential was kept. Confirm OAuth granted public_repo access or the fine-grained token has Contents: read and write access to the selected repository.{requestReference}");
             }
             if (status == 403)
                 throw new GitHubApiException("GitHub denied this request. Check that your account can write public repositories and that the selected repository is public.");
@@ -1789,7 +1809,7 @@ public sealed class GitHubAchievementSyncClient
 public sealed record GitHubAccount(string Login, string? DisplayName, string? AvatarUrl, IReadOnlySet<string> OAuthScopes)
 {
     public bool HasPublicRepositoryAccess => OAuthScopes.Contains("public_repo") || OAuthScopes.Contains("repo");
-    public bool HasRepositoryWriteAccess => OAuthScopes.Contains("repo");
+    public bool HasRepositoryWriteAccess => HasPublicRepositoryAccess;
 }
 public sealed record GitHubRepository(string FullName, string DefaultBranch, bool CanPush, bool IsPrivate);
 public sealed record GitHubSyncTarget(string Owner, string Repository, string Branch);

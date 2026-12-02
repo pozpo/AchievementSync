@@ -29,6 +29,8 @@ public sealed partial class AchievementEnablerControl : WpfUserControl, System.C
     private string _steamUsername = string.Empty;
     private string _steamAccountStatus = string.Empty;
     private bool _hasSteamCredentials;
+    private bool _programmaticTargetSelection;
+    private bool _targetSelectionConfirmed;
 
     public AchievementEnablerControl() : this(new AchievementEnablerService()) { }
 
@@ -174,6 +176,7 @@ public sealed partial class AchievementEnablerControl : WpfUserControl, System.C
             if (_gamePath == value) return;
             _gamePath = value;
             _detection = null;
+            _targetSelectionConfirmed = false;
             ClearPlan();
             OnPropertyChanged(nameof(GamePath));
             RefreshDiscoveredExecutablesFromPath(value);
@@ -272,9 +275,12 @@ public sealed partial class AchievementEnablerControl : WpfUserControl, System.C
         {
             if (_selectedTarget == value) return;
             _selectedTarget = value;
+            if (!_programmaticTargetSelection && _detection?.RequiresTargetSelection == true)
+                _targetSelectionConfirmed = true;
             ClearPlan();
             OnPropertyChanged(nameof(SelectedTarget));
             OnPropertyChanged(nameof(ShowSteamStubHelperOption));
+            OnPropertyChanged(nameof(RequiresTargetConfirmation));
             UpdateBindings();
         }
     }
@@ -293,6 +299,7 @@ public sealed partial class AchievementEnablerControl : WpfUserControl, System.C
     public IReadOnlyList<string> PlanBlockers => _plan?.Blockers ?? [];
     public bool HasPlanDetails => HasPlanWarnings || HasPlanNotes || HasPlanBlockers;
     public bool CanApplyPlan => HasPlan && !HasPlanBlockers && _plan!.Items.Count > 0;
+    public bool RequiresTargetConfirmation => _detection?.RequiresTargetSelection == true && !_targetSelectionConfirmed;
     public bool ShowSteamStubHelperOption => SelectedTarget == EnablerTarget.SteamColdClient;
     public IReadOnlyList<PlanItemViewModel> PlanItems { get; private set; } = [];
 
@@ -371,11 +378,20 @@ public sealed partial class AchievementEnablerControl : WpfUserControl, System.C
                 _detection = _detection with { SteamAppId = SteamAppId.Trim() };
             }
 
-            // Removed automatic crack/target suggestion — the user chooses the emulator target manually.
-            EvidenceText.Text = string.Join("\n", _detection.Evidence);
+            _targetSelectionConfirmed = !_detection.RequiresTargetSelection;
+            _programmaticTargetSelection = true;
+            SelectedTarget = _detection.SuggestedTarget;
+            _programmaticTargetSelection = false;
+            var advancedEvidence = _detection.Evidence.ToList();
+            advancedEvidence.Add($"Game root: {_detection.GameDirectory}");
+            if (!string.IsNullOrWhiteSpace(_detection.LoaderDirectory))
+                advancedEvidence.Add($"Loader folder: {_detection.LoaderDirectory}");
+            EvidenceText.Text = string.Join("\n", advancedEvidence);
             _plan = null;
             PlanItems = [];
-            ActivityStatus = "Detection complete. Review the executable, AppID, and evidence, choose a target, then generate a plan.";
+            ActivityStatus = _detection.RequiresTargetSelection
+                ? "Detection found more than one platform. Open the emulator list and choose the target before generating a plan."
+                : "Detection complete. Review the detected emulator, executable, and game ID, then generate a plan.";
             UpdateBindings();
         }
         catch (Exception ex)
@@ -444,7 +460,8 @@ public sealed partial class AchievementEnablerControl : WpfUserControl, System.C
 
             operation.Token.ThrowIfCancellationRequested();
             var includeSteamStubHelpers = SteamStubHelperCheckBox.IsChecked == true;
-            _plan = await Task.Run(() => _service.BuildPlan(detection, target, gameId, includeSteamStubHelpers), operation.Token);
+            _plan = await Task.Run(() => _service.BuildPlan(detection, target, gameId, includeSteamStubHelpers,
+                targetSelectionConfirmed: _targetSelectionConfirmed), operation.Token);
             operation.Token.ThrowIfCancellationRequested();
             PlanItems = _plan.Items.Select(item => new PlanItemViewModel(item)).ToArray();
             AppLog.Info($"Achievement Enabler plan generated; target={target}; appId={_plan.MetadataGameId ?? "unresolved"}; operations={_plan.Items.Count}; warnings={_plan.Warnings.Count}; blockers={_plan.Blockers.Count}.");
@@ -501,32 +518,60 @@ public sealed partial class AchievementEnablerControl : WpfUserControl, System.C
         if (MessageBox.Show(confirmationMessage, "Review file changes", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
             return;
 
-        ApplyButton.IsEnabled = false;
+        var plan = _plan;
+        using var operation = new CancellationTokenSource();
+        _operationCancellation = operation;
+        SetBusy(true, "Applying the reviewed plan. You can cancel to roll completed changes back…");
         AppLog.Action($"Achievement Enabler plan apply started; operations={_plan.Items.Count}; target={_plan.Target}; appId={_plan.MetadataGameId ?? "unresolved"}.");
         ApplyButton.Content = "Applying…";
         try
         {
-            var result = await Task.Run(() => _service.Apply(_plan)).ConfigureAwait(true);
-            AppLog.Info($"Achievement Enabler plan apply succeeded; filesWritten={result.FilesWritten}; filesSkipped={result.FilesSkipped}.");
+            var progress = new Progress<string>(status => ActivityStatus = status);
+            var result = await Task.Run(() => _service.Apply(plan, operation.Token, progress)).ConfigureAwait(true);
+            AppLog.Info($"Achievement Enabler plan apply completed; status={result.Status}; filesWritten={result.FilesWritten}; filesSkipped={result.FilesSkipped}; filesFailed={result.FilesFailed}.");
             foreach (var detail in result.Messages) AppLog.Info("Achievement Enabler apply detail: " + AppLog.SafeText(detail));
-            var message = result.FilesWritten > 0
-                ? $"Applied {result.FilesWritten} file(s). {result.FilesSkipped} skipped."
-                : "No files were written.";
+            var statusMessage = result.Status switch
+            {
+                EnablerApplyStatus.Succeeded => $"Completed successfully. Applied {result.FilesWritten} operation(s).",
+                EnablerApplyStatus.CompletedWithWarnings => $"Completed with warnings. Applied {result.FilesWritten} operation(s); {result.FilesSkipped} skipped.",
+                EnablerApplyStatus.PartiallyApplied => "Partially applied. Automatic rollback could not restore every change; use the recovery files listed below.",
+                EnablerApplyStatus.RolledBack => "Changes were rolled back. Review the recovery messages below before retrying.",
+                _ => "Apply failed before any game changes were kept."
+            };
+            var message = statusMessage;
             if (result.Messages.Count > 0) message += "\n\n" + string.Join("\n", result.Messages);
-            MessageBox.Show(message, "Achievement Enabler", MessageBoxButton.OK, MessageBoxImage.Information);
-            ClearPlan();
-            UpdateBindings();
-            ActivityStatus = "Plan applied successfully. You can generate a new plan for another game.";
+            var icon = result.Status is EnablerApplyStatus.PartiallyApplied or EnablerApplyStatus.RolledBack or EnablerApplyStatus.Failed
+                ? MessageBoxImage.Warning
+                : MessageBoxImage.Information;
+            MessageBox.Show(message, "Achievement Enabler apply result", MessageBoxButton.OK, icon);
+            if (result.Status is EnablerApplyStatus.Succeeded or EnablerApplyStatus.CompletedWithWarnings)
+            {
+                ClearPlan();
+                UpdateBindings();
+                ActivityStatus = result.Status == EnablerApplyStatus.Succeeded
+                    ? "Plan applied successfully. You can generate a new plan for another game."
+                    : "Plan applied with warnings. Review the result, then generate a new plan when ready.";
+            }
+            else
+            {
+                ActivityStatus = statusMessage;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            ActivityStatus = "Apply canceled before any changes were made.";
+            MessageBox.Show(ActivityStatus, "Achievement Enabler", MessageBoxButton.OK, MessageBoxImage.Information);
         }
         catch (Exception ex)
         {
             AppLog.Failure("Achievement Enabler plan apply", ex);
-            MessageBox.Show($"Apply failed: {ex.Message}", "Achievement Enabler", MessageBoxButton.OK, MessageBoxImage.Error);
+            MessageBox.Show($"Apply could not start or complete: {ex.Message}\n\nReview any timestamped .achievementsync-backup files in the listed destination folders before retrying.", "Achievement Enabler apply failed", MessageBoxButton.OK, MessageBoxImage.Error);
         }
         finally
         {
-            ApplyButton.IsEnabled = true;
+            if (ReferenceEquals(_operationCancellation, operation)) _operationCancellation = null;
             ApplyButton.Content = "Apply plan";
+            SetBusy(false, ActivityStatus);
         }
     }
 
@@ -541,6 +586,15 @@ public sealed partial class AchievementEnablerControl : WpfUserControl, System.C
         ClearPlan();
         UpdateBindings();
         ActivityStatus = "Choose a game folder containing steam_api64.dll and/or steam_api.dll.";
+    }
+
+    private void ConfirmTarget_Click(object sender, RoutedEventArgs e)
+    {
+        if (_detection?.RequiresTargetSelection != true) return;
+        _targetSelectionConfirmed = true;
+        OnPropertyChanged(nameof(RequiresTargetConfirmation));
+        ActivityStatus = "Emulator choice confirmed. Review the evidence and generate a plan.";
+        UpdateBindings();
     }
 
     private void UpdateBindings()
@@ -558,6 +612,7 @@ public sealed partial class AchievementEnablerControl : WpfUserControl, System.C
         OnPropertyChanged(nameof(PlanBlockers));
         OnPropertyChanged(nameof(HasPlanDetails));
         OnPropertyChanged(nameof(CanApplyPlan));
+        OnPropertyChanged(nameof(RequiresTargetConfirmation));
         OnPropertyChanged(nameof(ShowSteamStubHelperOption));
         OnPropertyChanged(nameof(PlanItems));
     }

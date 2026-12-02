@@ -114,6 +114,7 @@
                                     <ComboBox.ItemTemplate><DataTemplate><TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis"/></DataTemplate></ComboBox.ItemTemplate>
                                 </ComboBox>
                             </StackPanel>
+                            <Button Grid.Column="1" Content="Confirm choice" Style="{StaticResource QuietButton}" Padding="12,8" Click="ConfirmTarget_Click" Visibility="{Binding RequiresTargetConfirmation, Converter={StaticResource BoolToVisibility}}" ToolTip="Detection found multiple platform markers. Confirm the emulator you selected before planning."/>
                         </Grid>
 
                         <CheckBox x:Name="RefreshGeneratorCheckBox" Grid.Row="5" IsChecked="True" Foreground="{StaticResource MutedBrush}" Margin="0,6,0,6" ToolTip="Refreshes metadata/schemas/compatibility data for the selected target emulator before planning.">

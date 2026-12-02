@@ -532,6 +532,8 @@
                                         <TextBlock Text="GITHUB ACCOUNT" Style="{StaticResource Modern.Text.Overline}"/>
                                         <TextBlock Text="{Binding GitHubAccountText}" FontSize="14" FontWeight="SemiBold" Margin="0,6,0,0" TextTrimming="CharacterEllipsis"/>
                                         <TextBlock Text="{Binding GitHubStatus}" Style="{StaticResource Modern.Text.Caption}" Foreground="{StaticResource Modern.TextSecondaryBrush}" Margin="0,5,0,0" MaxWidth="215"/>
+                                        <TextBlock Text="{Binding GitHubSetupStatus}" Style="{StaticResource Modern.Text.Micro}" Margin="0,7,0,0" MaxWidth="215" TextWrapping="Wrap"/>
+                                        <TextBlock Text="{Binding GitHubViewerUrl}" Style="{StaticResource Modern.Text.Micro}" Margin="0,5,0,0" MaxWidth="215" TextWrapping="Wrap"/>
                                     </StackPanel>
 
                                     <Grid Grid.Column="1" Grid.Row="0" VerticalAlignment="Top" Margin="0,0,18,6">
@@ -550,7 +552,8 @@
                                         <TextBlock Text="FINE-GRAINED PERSONAL ACCESS TOKEN" Style="{StaticResource Modern.Text.Overline}" Margin="2,0,0,5"/>
                                         <PasswordBox x:Name="GitHubTokenBox" Style="{StaticResource Modern.SecretBox}" ToolTip="Fine-grained GitHub token selected for this public repository with Contents: read and write; verified and stored in Windows Credential Manager"/>
                                         <Button Content="Connect with token" Click="ConnectGitHubWithToken_Click" Style="{StaticResource Modern.SecondaryButton}" Padding="10,8" Margin="0,8,0,0"/>
-                                        <Button Content="Sign in with OAuth" Command="{Binding SignInToGitHubCommand}" IsEnabled="{Binding CanStartGitHubSignIn}" Style="{StaticResource Modern.PrimaryButton}" Padding="10,8" Margin="0,6,0,0" ToolTip="GitHub OAuth requests repo permission so AchievementSync can upload files. This scope can access private repositories too; the app only writes to the selected public repository. Use a fine-grained token for narrower access."/>
+                                        <Button Content="Sign in with GitHub" Command="{Binding SignInToGitHubCommand}" IsEnabled="{Binding CanStartGitHubSignIn}" Style="{StaticResource Modern.PrimaryButton}" Padding="10,8" Margin="0,6,0,0" ToolTip="Requests public_repo access to create and update your public Achievement Viewer repository. Private repository contents are not requested."/>
+                                        <Button Content="Set up or repair Achievement Viewer" Command="{Binding SetupGitHubRepositoryCommand}" IsEnabled="{Binding CanSetupGitHubRepository}" Style="{StaticResource Modern.SecondaryButton}" Padding="10,8" Margin="0,6,0,0" ToolTip="Checks the signed-in account, reuses a compatible repository or creates your fork, preserves the user branch, and checks GitHub Pages."/>
                                         <Grid Margin="0,6,0,0">
                                             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
                                             <Button Content="Disconnect" Command="{Binding DisconnectGitHubCommand}" IsEnabled="{Binding IsGitHubSignedIn}" Style="{StaticResource Modern.SecondaryButton}" Padding="8,8" Margin="0,0,3,0" ToolTip="Remove the saved GitHub credential from Windows Credential Manager."/>

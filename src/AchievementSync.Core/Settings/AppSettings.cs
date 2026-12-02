@@ -8,10 +8,12 @@ public sealed class AppSettings
     public Dictionary<string, bool> EnabledLocations { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public List<CustomLocationPreference> CustomLocations { get; set; } = [];
     public Dictionary<string, string> ManualGameNames { get; set; } = new(StringComparer.OrdinalIgnoreCase);
-    public string GitHubOwner { get; set; } = "pozpo";
+    // Empty until an authenticated GitHub identity is verified. Never default to a developer account.
+    public string GitHubOwner { get; set; } = string.Empty;
     public string GitHubRepository { get; set; } = "achievement-viewer";
     public string GitHubBranch { get; set; } = "user";
     public string GitHubLogin { get; set; } = string.Empty;
+    public Dictionary<string, GitHubRepositoryPreference> GitHubRepositoryPreferences { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public string GitHubDisplayName { get; set; } = string.Empty;
     public string GitHubAvatarUrl { get; set; } = string.Empty;
     public bool AchievementNotificationsEnabled { get; set; } = true;
@@ -50,6 +52,13 @@ public sealed class AppSettings
     public string LegacyGogAccessToken { get; set; } = string.Empty;
     // Achievement Enabler adapter archive root.
     public string EnablerAdaptersRoot { get; set; } = string.Empty;
+}
+
+public sealed class GitHubRepositoryPreference
+{
+    public string Owner { get; set; } = string.Empty;
+    public string Repository { get; set; } = "achievement-viewer";
+    public string Branch { get; set; } = "user";
 }
 
 public sealed class CustomLocationPreference

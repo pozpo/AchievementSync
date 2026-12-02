@@ -26,7 +26,10 @@ public sealed record EnablerDetection(
     string? Executable,
     string? SteamAppId,
     EnablerTarget SuggestedTarget,
-    IReadOnlyList<string> Evidence);
+    IReadOnlyList<string> Evidence,
+    string? LoaderDirectory = null,
+    IReadOnlyList<EnablerTarget>? DetectedTargets = null,
+    bool RequiresTargetSelection = false);
 
 public sealed record EnablerPlanItem(
     string Kind,
@@ -44,7 +47,21 @@ public sealed record EnablerPlan(
     IReadOnlyList<string> Notes,
     IReadOnlyList<string> Blockers);
 
-public sealed record EnablerApplyResult(int FilesWritten, int FilesSkipped, IReadOnlyList<string> Messages);
+public enum EnablerApplyStatus
+{
+    Succeeded,
+    CompletedWithWarnings,
+    PartiallyApplied,
+    Failed,
+    RolledBack
+}
+
+public sealed record EnablerApplyResult(
+    int FilesWritten,
+    int FilesSkipped,
+    IReadOnlyList<string> Messages,
+    EnablerApplyStatus Status = EnablerApplyStatus.Succeeded,
+    int FilesFailed = 0);
 public sealed record EnablerGeneratorRefreshResult(bool Attempted, bool Succeeded, string Message);
 
 /// <summary>Native, PowerShell-free Achievement Enabler. Detects how a game is distributed, then
@@ -56,15 +73,25 @@ public sealed class AchievementEnablerService
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
     private static readonly Regex NumericSteamId = new(@"^[1-9][0-9]{0,9}$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
     private static readonly Regex SafeGameId = new(@"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> ApplyLocks = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, CancellationTokenSource> JokerWatchers = new(StringComparer.OrdinalIgnoreCase);
     private readonly string _adaptersRoot;
     private readonly string _metadataRoot;
+    private readonly string _universeLanDataRoot;
+    private readonly string _localAppDataRoot;
+    private readonly string _applicationDataRoot;
+    private readonly string _desktopDirectory;
 
-    public AchievementEnablerService(string? adaptersRoot = null, string? metadataRoot = null)
+    public AchievementEnablerService(string? adaptersRoot = null, string? metadataRoot = null, string? universeLanDataRoot = null,
+        string? localAppDataRoot = null, string? applicationDataRoot = null, string? desktopDirectory = null)
     {
         _adaptersRoot = ResolveAdaptersRoot(adaptersRoot);
+        _localAppDataRoot = Path.GetFullPath(localAppDataRoot ?? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
+        _applicationDataRoot = Path.GetFullPath(applicationDataRoot ?? Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData));
+        _desktopDirectory = Path.GetFullPath(desktopDirectory ?? Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory));
         _metadataRoot = Path.GetFullPath(metadataRoot ?? Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "AchievementSync", "metadata"));
+            _localAppDataRoot, "AchievementSync", "metadata"));
+        _universeLanDataRoot = Path.GetFullPath(universeLanDataRoot ?? Path.Combine(_localAppDataRoot, "UniverseLAN"));
     }
 
     public string AdaptersRoot => _adaptersRoot;
@@ -97,55 +124,106 @@ public sealed class AchievementEnablerService
 
         var evidence = new List<string>();
 
-        // Check if steam_api64.dll or steam_api.dll exists directly or in a child directory
-        var dllFolder = FindSteamApiFolder(directory);
-        if (dllFolder is not null && !string.Equals(dllFolder, directory, StringComparison.OrdinalIgnoreCase))
-        {
-            evidence.Add($"Steam API DLL found in '{Path.GetRelativePath(directory, dllFolder)}'. Target folder set to DLL location.");
-            directory = dllFolder;
-        }
-
-        var files = SafeListFiles(directory);
+        // Scan once, retaining the selected root even when a loader DLL lives below it.
+        var allFiles = SafeEnumerateFiles(originalRoot);
+        var files = allFiles.Select(Path.GetFileName).Where(name => name is not null).Select(name => name!).ToList();
         bool Has(string name) => files.Contains(name, StringComparer.OrdinalIgnoreCase);
+        bool HasAny(params string[] names) => names.Any(Has);
+        var steamApiFiles = allFiles.Where(file => Path.GetFileName(file).Equals("steam_api.dll", StringComparison.OrdinalIgnoreCase)
+            || Path.GetFileName(file).Equals("steam_api64.dll", StringComparison.OrdinalIgnoreCase)).ToArray();
+        var hasSteam = steamApiFiles.Length > 0;
+        var hasR2 = HasAny("upc_r2_loader.dll", "upc_r2_loader64.dll", "uplay_r2_loader.dll", "uplay_r2_loader64.dll");
+        var hasR1 = HasAny("upc_r1_loader.dll", "upc_r1_loader64.dll", "uplay_r1_loader.dll", "uplay_r1_loader64.dll", "upc_r1.dll", "UbisoftGameLauncher64_Load.dll");
+        var galaxyFiles = allFiles.Where(file => Path.GetFileName(file).Equals("Galaxy.dll", StringComparison.OrdinalIgnoreCase)
+            || Path.GetFileName(file).Equals("Galaxy64.dll", StringComparison.OrdinalIgnoreCase)).ToArray();
+        var rootPrefix = Path.GetFullPath(originalRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        var gogInfoFiles = allFiles.Where(file => file.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(Path.GetDirectoryName(file), originalRoot, StringComparison.OrdinalIgnoreCase)
+                && Path.GetFileName(file).StartsWith("goggame-", StringComparison.OrdinalIgnoreCase)
+                && Path.GetFileName(file).EndsWith(".info", StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+        var hasGog = gogInfoFiles.Length > 0 && galaxyFiles.Length > 0;
+        var hasEpicStore = Directory.Exists(Path.Combine(originalRoot, ".egstore"));
+        var hasEpicSdk = HasAny("EOSSDK-Win64-Shipping.dll", "EOSSDK-Win32-Shipping.dll");
+        var hasEpic = hasEpicStore || hasEpicSdk;
+        var hasEa = File.Exists(Path.Combine(originalRoot, "__Installer", "installerdata.xml"))
+            || File.Exists(Path.Combine(originalRoot, "installerdata.xml"));
+        var hasLumaPlay = HasAny("LumaPlay_x64.exe", "LumaPlay_x86.exe")
+            || Directory.Exists(Path.Combine(originalRoot, "LumaPlayFiles"));
 
-        var target = EnablerTarget.SteamEmulator;
-        if (Has("LumaPlay_x64.exe") || Has("LumaPlay_x86.exe") || Directory.Exists(Path.Combine(directory, "LumaPlayFiles")))
-        {
-            target = EnablerTarget.UplayLumaPlay;
-            evidence.Add("LumaPlay Ubisoft emulator marker found.");
-        }
-        else if (Has("upc_r2_loader.dll") || Has("upc_r2_loader64.dll") || Has("uplay_r2_loader.dll") || Has("uplay_r2_loader64.dll"))
-        {
-            target = EnablerTarget.UplayR2;
-            evidence.Add("Ubisoft UPC R2 loader found.");
-        }
-        else if (Has("upc_r1_loader.dll") || Has("upc_r1_loader64.dll") || Has("upc_r1.dll")
-            || Has("uplay_r1_loader.dll") || Has("uplay_r1_loader64.dll") || Has("UbisoftGameLauncher64_Load.dll"))
-        {
-            target = EnablerTarget.UplayR1;
-            evidence.Add("Ubisoft UPC R1 loader found.");
-        }
-        else if (Has("galaxy64.dll") || Has("galaxy.dll") || files.Any(name => name.StartsWith("goggame-", StringComparison.OrdinalIgnoreCase)))
+        var detectedTargets = new List<EnablerTarget>();
+        if (hasLumaPlay) detectedTargets.Add(EnablerTarget.UplayLumaPlay);
+        if (hasR2) detectedTargets.Add(EnablerTarget.UplayR2);
+        if (hasR1) detectedTargets.Add(EnablerTarget.UplayR1);
+        if (hasGog) detectedTargets.Add(EnablerTarget.GogUniverseLan);
+        if (hasEpic) detectedTargets.Add(EnablerTarget.EpicEmulator);
+        if (hasEa) detectedTargets.Add(EnablerTarget.EaOrigin);
+        if (hasSteam) detectedTargets.Add(EnablerTarget.SteamEmulator);
+
+        // GOG's root goggame-*.info manifest separates GOG installs from Galaxy
+        // SDK DLLs shipped by Steam/Epic games for cross-play.
+        var strongTargets = new List<EnablerTarget>();
+        if (hasR1) strongTargets.Add(EnablerTarget.UplayR1);
+        if (hasR2) strongTargets.Add(EnablerTarget.UplayR2);
+        if (hasEa) strongTargets.Add(EnablerTarget.EaOrigin);
+        if (hasEpicStore) strongTargets.Add(EnablerTarget.EpicEmulator);
+        if (hasLumaPlay) strongTargets.Add(EnablerTarget.UplayLumaPlay);
+        var requiresTargetSelection = !hasGog && detectedTargets.Distinct().Count() > 1;
+
+        EnablerTarget target;
+        if (hasGog)
         {
             target = EnablerTarget.GogUniverseLan;
-            evidence.Add("GOG Galaxy library found.");
+            evidence.Add($"GOG installation manifest ({Path.GetFileName(gogInfoFiles[0])}) and Galaxy library were found.");
+            if (hasSteam || hasEpic) evidence.Add("Steam/Epic libraries were also found; the GOG manifest identifies this as a GOG installation.");
         }
-        else if (Has("EOSSDK-Win64-Shipping.dll") || Has("EOSSDK-Win32-Shipping.dll") || Directory.Exists(Path.Combine(directory, ".egstore")))
+        else if (requiresTargetSelection)
         {
-            target = EnablerTarget.EpicEmulator;
-            evidence.Add("Epic Games Store marker found.");
+            target = strongTargets.FirstOrDefault();
+            if (target == default && !strongTargets.Contains(default)) target = detectedTargets[0];
+            evidence.Add("Multiple platform markers were found. Choose the applicable emulator before planning: "
+                + string.Join(", ", detectedTargets.Distinct().Select(TargetDisplayName)) + ".");
         }
-        else if ((Directory.Exists(Path.Combine(directory, "__Installer")) && File.Exists(Path.Combine(directory, "__Installer", "installerdata.xml")))
-                 || File.Exists(Path.Combine(directory, "installerdata.xml")))
+        else if (hasR2)
+        {
+            target = EnablerTarget.UplayR2;
+            evidence.Add("Ubisoft Connect R2 loader found.");
+        }
+        else if (hasR1)
+        {
+            target = EnablerTarget.UplayR1;
+            evidence.Add("Ubisoft Connect R1 loader found.");
+        }
+        else if (hasLumaPlay)
+        {
+            target = EnablerTarget.UplayLumaPlay;
+            evidence.Add("Existing LumaPlay files found.");
+        }
+        else if (hasEa)
         {
             target = EnablerTarget.EaOrigin;
-            evidence.Add("EA/Origin installer marker found.");
+            evidence.Add("EA/Origin installerdata.xml marker found in the selected game root.");
+        }
+        else if (hasSteam)
+        {
+            target = EnablerTarget.SteamEmulator;
+            evidence.Add(hasEpic
+                ? "Steam API library found. An EOS SDK library is also present; Steam is selected unless you choose Epic manually."
+                : "Steam API library found; regular Steam emulator is selected.");
+        }
+        else if (hasEpic)
+        {
+            target = EnablerTarget.EpicEmulator;
+            evidence.Add(hasEpicStore ? "Epic Games .egstore metadata found." : "Epic EOS SDK library found.");
         }
         else
         {
             target = EnablerTarget.SteamEmulator;
-            evidence.Add("Steam game detected; regular Steam emulator (Goldberg steam_api replacement + generated catalog) is selected.");
+            evidence.Add("No platform-specific marker was found; Steam regular emulator is the default option.");
         }
+
+        if (steamApiFiles.Select(Path.GetDirectoryName).Distinct(StringComparer.OrdinalIgnoreCase).Skip(1).Any())
+            evidence.Add("Steam API libraries are present in multiple folders; the executable selection will determine placement.");
 
         // Auto-discover game executable if a folder was selected (needed by ColdClient, Epic, GOG, EA)
         if (executable is null)
@@ -164,17 +242,30 @@ public sealed class AchievementEnablerService
             evidence.Add($"Selected game executable: '{Path.GetFileName(executable)}'.");
         }
 
+        var loaderDirectory = originalRoot;
+        var exeDirectory = executable is null ? null : Path.GetDirectoryName(executable);
+        var detectedLoader = target switch
+        {
+            EnablerTarget.SteamEmulator => steamApiFiles.FirstOrDefault(file => string.Equals(Path.GetDirectoryName(file), exeDirectory, StringComparison.OrdinalIgnoreCase))
+                ?? (steamApiFiles.Length == 1 ? steamApiFiles[0] : null),
+            EnablerTarget.UplayR1 => FindExistingLoader(originalRoot, executable, ["upc_r1_loader.dll", "upc_r1_loader64.dll", "uplay_r1_loader.dll", "uplay_r1_loader64.dll", "upc_r1.dll", "UbisoftGameLauncher64_Load.dll"], out _),
+            EnablerTarget.UplayR2 => FindExistingLoader(originalRoot, executable, ["upc_r2_loader.dll", "upc_r2_loader64.dll", "uplay_r2_loader.dll", "uplay_r2_loader64.dll"], out _),
+            EnablerTarget.GogUniverseLan => FindExistingLoader(originalRoot, executable, ["Galaxy.dll", "Galaxy64.dll"], out _),
+            EnablerTarget.EpicEmulator => FindExistingLoader(originalRoot, executable, ["EOSSDK-Win64-Shipping.dll", "EOSSDK-Win32-Shipping.dll"], out _),
+            _ => null
+        };
+        if (detectedLoader is not null) loaderDirectory = Path.GetDirectoryName(detectedLoader)!;
+
         string? steamAppId = null;
         if (target == EnablerTarget.GogUniverseLan)
         {
-            steamAppId = FindGogAppId(originalRoot) ?? FindGogAppId(directory);
+            steamAppId = FindGogAppId(originalRoot);
             if (steamAppId is not null)
                 evidence.Add($"GOG App ID resolved from goggame-*.info: {steamAppId}.");
         }
         else if (target == EnablerTarget.EpicEmulator)
         {
-            steamAppId = AdapterOnlineMetadataService.FindLocalEpicNamespace(originalRoot)
-                         ?? AdapterOnlineMetadataService.FindLocalEpicNamespace(directory);
+            steamAppId = AdapterOnlineMetadataService.FindLocalEpicNamespace(originalRoot);
             if (steamAppId is not null)
             {
                 evidence.Add($"Epic namespace resolved from .egstore manifest: {steamAppId}.");
@@ -195,7 +286,7 @@ public sealed class AchievementEnablerService
         }
         else if (target == EnablerTarget.EaOrigin)
         {
-            var xmlPath = ResolveInstallerDataPath(directory) ?? ResolveInstallerDataPath(originalRoot);
+            var xmlPath = ResolveInstallerDataPath(originalRoot);
             var (xmlTitle, _, xmlContentId, _, _) = ParseInstallerDataSummary(xmlPath);
             var lookupTitle = !string.IsNullOrWhiteSpace(xmlTitle) ? xmlTitle : InferGameTitle(originalRoot, executable);
             var cachedOrOnline = await AdapterOnlineMetadataService.LookupEaCatalogAsync(lookupTitle, xmlContentId).ConfigureAwait(false);
@@ -220,11 +311,9 @@ public sealed class AchievementEnablerService
         }
 
         // Uplay→Steam AppID mapping: if a Uplay loader was detected, try to resolve the Steam AppID.
-        if (steamAppId is null && (Has("upc_r2_loader.dll") || Has("upc_r2_loader64.dll") || Has("uplay_r2_loader.dll") || Has("uplay_r2_loader64.dll")
-            || Has("upc_r1_loader.dll") || Has("upc_r1_loader64.dll") || Has("upc_r1.dll")
-            || Has("uplay_r1_loader.dll") || Has("uplay_r1_loader64.dll") || Has("UbisoftGameLauncher64_Load.dll")))
+        if (steamAppId is null && (hasR1 || hasR2))
         {
-            var uplayId = ReadUplayAppId(directory);
+            var uplayId = ReadUplayAppId(originalRoot);
             if (uplayId is not null)
             {
                 steamAppId = UplaySteamMapper.LookupSteamAppId(uplayId);
@@ -238,7 +327,8 @@ public sealed class AchievementEnablerService
         if (Has("steam_api64.dll")) evidence.Add("64-bit Steam API library found (steam_api64.dll).");
         if (Has("steam_api.dll")) evidence.Add("32-bit Steam API library found (steam_api.dll).");
 
-        return new EnablerDetection(directory, executable, steamAppId, target, evidence);
+        return new EnablerDetection(originalRoot, executable, steamAppId, target, evidence,
+            loaderDirectory, detectedTargets.Distinct().ToArray(), requiresTargetSelection);
     }
 
     public IReadOnlyList<string> FindCandidateExecutables(string rootDirectory, EnablerTarget? target = null)
@@ -388,7 +478,7 @@ public sealed class AchievementEnablerService
     }
 
     public EnablerPlan BuildPlan(EnablerDetection detection, EnablerTarget? target = null, string? gameIdOverride = null,
-        bool includeSteamStubHelpers = false)
+        bool includeSteamStubHelpers = false, bool targetSelectionConfirmed = false)
     {
         var chosen = target ?? detection.SuggestedTarget;
         var items = new List<EnablerPlanItem>();
@@ -398,6 +488,8 @@ public sealed class AchievementEnablerService
         var normalizedDirectory = Path.GetFullPath(detection.GameDirectory);
         if (!Directory.Exists(normalizedDirectory)) throw new DirectoryNotFoundException(normalizedDirectory);
         detection = detection with { GameDirectory = normalizedDirectory };
+        if (detection.RequiresTargetSelection && !targetSelectionConfirmed)
+            blockers.Add("Detection found multiple platform markers. Open the emulator list and choose the target explicitly before generating a plan.");
         var gameId = string.IsNullOrWhiteSpace(gameIdOverride) ? null : gameIdOverride.Trim();
         if (gameId is null)
         {
@@ -442,6 +534,16 @@ public sealed class AchievementEnablerService
                 break;
         }
 
+        if (chosen is EnablerTarget.SteamEmulator or EnablerTarget.SteamColdClient or EnablerTarget.SteamColdLoaderWithRegularEmulator
+            or EnablerTarget.UplayR1 or EnablerTarget.UplayR2)
+        {
+            AddCachedSteamPercentages(chosen, gameId, detection.GameDirectory, items, notes, warnings);
+            AddAchievementWatcherSchemaExport(detection.GameDirectory, gameId, items, notes, warnings);
+        }
+
+        if (chosen != EnablerTarget.UplayLumaPlay)
+            AddJokerverseConfigWatcher(detection, chosen, gameId, items, notes, warnings);
+
         var plan = new EnablerPlan(detection, chosen, gameId, items, warnings, notes, blockers);
         var overwriteCount = items
             .Where(item => !item.Kind.Equals("delete", StringComparison.OrdinalIgnoreCase))
@@ -454,128 +556,614 @@ public sealed class AchievementEnablerService
         return plan;
     }
 
-    public EnablerApplyResult Apply(EnablerPlan plan)
+    private void AddCachedSteamPercentages(EnablerTarget target, string? gameId, string gameDirectory,
+        List<EnablerPlanItem> items, List<string> notes, List<string> warnings)
+    {
+        if (string.IsNullOrWhiteSpace(gameId) || !NumericSteamId.IsMatch(gameId))
+        {
+            warnings.Add("Global Steam achievement percentages were skipped because no numeric cross-listed Steam AppID is available.");
+            return;
+        }
+
+        var cachePath = Path.Combine(_metadataRoot, gameId, "achievementpercentages.json");
+        if (!AdapterOnlineMetadataService.HasValidSteamAchievementPercentages(cachePath))
+        {
+            warnings.Add($"Global Steam percentages are unavailable for AppID {gameId}. Enable metadata refresh while online, or keep using the emulator without percentage data.");
+            return;
+        }
+
+        var matchedCount = 0;
+        for (var index = 0; index < items.Count; index++)
+        {
+            var item = items[index];
+            if (!string.Equals(Path.GetFileName(item.Destination), "achievements.json", StringComparison.OrdinalIgnoreCase)) continue;
+            byte[]? original = item.Content;
+            if (original is null && item.Source is not null && File.Exists(item.Source))
+            {
+                try { original = File.ReadAllBytes(item.Source); }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
+            }
+            if (original is null) continue;
+            var enriched = InjectCachedPercentages(original, cachePath, out var count);
+            if (enriched is null || count == 0) continue;
+            matchedCount += count;
+            items[index] = new EnablerPlanItem("write", item.Destination, null, enriched,
+                item.Description + " with cached global unlock percentages");
+        }
+
+        if (matchedCount == 0 && target is (EnablerTarget.UplayR1 or EnablerTarget.UplayR2)
+            && TryReadPercentageMap(cachePath, out var cachedValues))
+            matchedCount = cachedValues.Count;
+
+        if (matchedCount == 0)
+        {
+            warnings.Add($"Cached Steam percentages for AppID {gameId} did not match any generated achievement identifiers; no percentage metadata was added.");
+            return;
+        }
+
+        var catalogDestination = items.FirstOrDefault(item =>
+            string.Equals(Path.GetFileName(item.Destination), "achievements.json", StringComparison.OrdinalIgnoreCase))?.Destination;
+        var destinationFolder = catalogDestination is null
+            ? gameDirectory
+            : Path.GetDirectoryName(catalogDestination) ?? gameDirectory;
+        var percentageDestination = Path.Combine(destinationFolder, "achievementpercentages.json");
+        if (!items.Any(item => string.Equals(Path.GetFullPath(item.Destination), Path.GetFullPath(percentageDestination), StringComparison.OrdinalIgnoreCase)))
+        {
+            items.Add(CopyItem(percentageDestination, cachePath,
+                $"Steam global achievement percentages ({gameId}, exact identifier matches)"));
+        }
+        notes.Add($"Injected cached global unlock percentages into {matchedCount} matching achievement record(s) and added the percentage summary file.");
+    }
+
+    private static byte[]? InjectCachedPercentages(byte[] original, string cachePath, out int matchedCount)
+    {
+        matchedCount = 0;
+        try
+        {
+            if (JsonNode.Parse(original) is not JsonArray catalog || !TryReadPercentageMap(cachePath, out var values)) return null;
+            foreach (var item in catalog.OfType<JsonObject>())
+            {
+                var name = item["name"]?.ToString();
+                if (string.IsNullOrWhiteSpace(name) || !values.TryGetValue(name, out var percentage)) continue;
+                item["unlock_percentage"] = percentage;
+                matchedCount++;
+            }
+            return matchedCount == 0 ? null : JsonSerializer.SerializeToUtf8Bytes(catalog, JsonOptions);
+        }
+        catch (Exception exception) when (exception is JsonException or InvalidOperationException or IOException)
+        {
+            matchedCount = 0;
+            return null;
+        }
+    }
+
+    private static bool TryReadPercentageMap(string cachePath, out Dictionary<string, double> values)
+    {
+        values = new Dictionary<string, double>(StringComparer.Ordinal);
+        try
+        {
+            using var document = JsonDocument.Parse(File.ReadAllBytes(cachePath));
+            if (!document.RootElement.TryGetProperty("achievements", out var achievements)
+                || achievements.ValueKind != JsonValueKind.Array) return false;
+            foreach (var item in achievements.EnumerateArray())
+            {
+                if (!item.TryGetProperty("name", out var name) || name.ValueKind != JsonValueKind.String
+                    || !item.TryGetProperty("percent", out var percent) || percent.ValueKind != JsonValueKind.Number) continue;
+                var value = percent.GetDouble();
+                if (double.IsFinite(value) && value is >= 0 and <= 100) values[name.GetString()!] = value;
+            }
+            return values.Count > 0;
+        }
+        catch (Exception exception) when (exception is IOException or JsonException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private void AddAchievementWatcherSchemaExport(string gameDirectory, string? appId,
+        List<EnablerPlanItem> items, List<string> notes, List<string> warnings)
+    {
+        if (string.IsNullOrWhiteSpace(appId) || !NumericSteamId.IsMatch(appId)) return;
+        var targetRoot = Path.Combine(_applicationDataRoot, "Achievement Watcher", "steam_cache", "schema");
+        if (!Directory.Exists(targetRoot))
+        {
+            warnings.Add("Achievement Watcher schema export was skipped because its steam_cache schema folder is not installed. Emulator setup is unaffected.");
+            return;
+        }
+        var output = FindSteamOutput(gameDirectory, appId);
+        var sourceRoot = output is null ? null : Path.Combine(output, "Achievement Watcher", "steam_cache", "schema");
+        if (sourceRoot is null || !Directory.Exists(sourceRoot))
+        {
+            warnings.Add($"No Achievement Watcher schema export was generated for AppID {appId}. Refresh the Steam generator metadata if you use Achievement Watcher.");
+            return;
+        }
+
+        var exported = 0;
+        foreach (var localeDirectory in Directory.EnumerateDirectories(targetRoot, "*", SearchOption.TopDirectoryOnly))
+        {
+            var locale = Path.GetFileName(localeDirectory);
+            var sourceLocale = Path.Combine(sourceRoot, locale);
+            if (!Directory.Exists(sourceLocale)) sourceLocale = Path.Combine(sourceRoot, "english");
+            if (!Directory.Exists(sourceLocale)) continue;
+            foreach (var source in Directory.EnumerateFiles(sourceLocale, "*.db", SearchOption.TopDirectoryOnly))
+            {
+                if (!Path.GetFileName(source).Contains(appId, StringComparison.OrdinalIgnoreCase)) continue;
+                items.Add(CopyItem(Path.Combine(localeDirectory, Path.GetFileName(source)), source,
+                    $"Achievement Watcher {locale} schema for AppID {appId}"));
+                exported++;
+            }
+        }
+
+        if (exported == 0)
+            warnings.Add($"The generator produced no AppID-specific Achievement Watcher schema files for {appId}; existing schema files were left unchanged.");
+        else
+            notes.Add($"Prepared {exported} Achievement Watcher schema file(s) across the installed language folders. Only this AppID's schema files are included.");
+    }
+
+    private void AddJokerverseConfigWatcher(EnablerDetection detection, EnablerTarget target, string? gameId,
+        List<EnablerPlanItem> items, List<string> notes, List<string> warnings)
+    {
+        var appId = target == EnablerTarget.GogUniverseLan
+            ? FindGogAppId(detection.GameDirectory) ?? gameId
+            : gameId;
+        if (string.IsNullOrWhiteSpace(appId) || !SafeGameId.IsMatch(appId)) return;
+        var appRoot = Path.Combine(_applicationDataRoot, "Achievements");
+        if (!Directory.Exists(appRoot))
+        {
+            warnings.Add("The Jokerverse Achievements app was not detected in the user profile. Its configuration integration was skipped; emulator setup is unaffected.");
+            return;
+        }
+        var executable = detection.Executable;
+        if (string.IsNullOrWhiteSpace(executable) || !File.Exists(executable))
+        {
+            warnings.Add("Jokerverse configuration integration was skipped because no game executable was selected.");
+            return;
+        }
+        var arguments = target is EnablerTarget.SteamEmulator or EnablerTarget.SteamColdClient
+            or EnablerTarget.SteamColdLoaderWithRegularEmulator or EnablerTarget.UplayR1 or EnablerTarget.UplayR2
+                ? GetSteamLaunchArguments(detection.GameDirectory, gameId, notes)
+                : string.Empty;
+        var payload = new JokerWatchPayload(appId, Path.GetFullPath(executable), Path.GetFileName(executable), arguments,
+            !string.IsNullOrWhiteSpace(arguments));
+        var configDirectory = Path.Combine(appRoot, "configs");
+        items.Add(new EnablerPlanItem("joker-watch", configDirectory, null,
+            JsonSerializer.SerializeToUtf8Bytes(payload, JsonOptions),
+            $"Watch Jokerverse for AppID {appId} and patch this game's executable settings for up to three minutes"));
+        notes.Add("A bounded background watcher will update only Jokerverse configurations whose appid exactly matches this game. It checks for up to three minutes and then exits.");
+    }
+
+    public EnablerApplyResult Apply(EnablerPlan plan, CancellationToken cancellationToken = default, IProgress<string>? progress = null)
     {
         if (plan.Blockers.Count > 0)
             throw new InvalidOperationException("This plan cannot be applied until its required files or settings are available: " + string.Join("; ", plan.Blockers));
 
-        var written = 0;
-        var skipped = 0;
-        var messages = new List<string>();
-        var allowedSourceRoots = GetAllowedCopySourceRoots(plan);
-        string? lastPatchedEaExe = null;
+        var lockKey = Path.GetFullPath(plan.Detection.GameDirectory);
+        var gameLock = ApplyLocks.GetOrAdd(lockKey, _ => new SemaphoreSlim(1, 1));
+        try { gameLock.Wait(cancellationToken); }
+        catch (OperationCanceledException)
+        {
+            return new EnablerApplyResult(0, 0, ["Application canceled before any file operation began."], EnablerApplyStatus.RolledBack);
+        }
+        try
+        {
+            var written = 0;
+            var skipped = 0;
+            var messages = new List<string>();
+            var undo = new List<Action>();
+            var allowedSourceRoots = GetAllowedCopySourceRoots(plan);
+            string? lastPatchedEaExe = null;
+            Exception? failure = null;
 
-        foreach (var item in plan.Items)
+            foreach (var item in plan.Items)
+            {
+                try
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    progress?.Report($"Applying: {item.Description}");
+                    ValidateItemPath(plan, item, allowedSourceRoots);
+
+                    if (item.Kind.Equals("joker-watch", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var watcher = JsonSerializer.Deserialize<JokerWatchPayload>(item.Content ?? [])
+                            ?? throw new InvalidDataException("The Jokerverse watcher settings are invalid.");
+                        StartJokerverseConfigWatcher(item.Destination, watcher);
+                        messages.Add($"Started a bounded Jokerverse configuration watcher for AppID {watcher.AppId}; it will stop after three minutes.");
+                        written++;
+                        continue;
+                    }
+
+                    if (item.Kind.Equals("shortcut", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var shortcut = JsonSerializer.Deserialize<ShortcutPayload>(item.Content ?? [])
+                            ?? throw new InvalidDataException("The desktop shortcut configuration is invalid.");
+                        var root = AllowedRootFor(plan, item.Destination);
+                        Directory.CreateDirectory(Path.GetDirectoryName(item.Destination)!);
+                        EnsureNoChildReparsePoint(root, item.Destination);
+                        var temporary = Path.Combine(Path.GetDirectoryName(item.Destination)!,
+                            Path.GetFileNameWithoutExtension(item.Destination) + ".achievementsync-tmp-" + Guid.NewGuid().ToString("N") + ".lnk");
+                        string? backup;
+                        try
+                        {
+                            CreateShellShortcut(temporary, shortcut);
+                            if (!File.Exists(temporary) || new FileInfo(temporary).Length == 0)
+                                throw new IOException("Windows did not create a valid shortcut file.");
+                            backup = BackupExistingFile(item.Destination);
+                            AtomicReplacePrepared(temporary, item.Destination);
+                        }
+                        finally
+                        {
+                            if (File.Exists(temporary)) File.Delete(temporary);
+                        }
+                        TrackRestore(undo, item.Destination, backup);
+                        if (backup is not null) messages.Add($"Previous shortcut backed up: {Path.GetFileName(backup)}");
+                        messages.Add($"Desktop shortcut created: {Path.GetFileName(item.Destination)}");
+                        written++;
+                        continue;
+                    }
+
+                    if (item.Kind.Equals("delete", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!File.Exists(item.Destination))
+                        {
+                            skipped++;
+                            messages.Add($"Already absent: {Path.GetFileName(item.Destination)}");
+                            continue;
+                        }
+                        var backup = BackupExistingFile(item.Destination)
+                            ?? throw new IOException($"Could not back up {Path.GetFileName(item.Destination)} before deletion.");
+                        File.Delete(item.Destination);
+                        undo.Add(() => File.Copy(backup, item.Destination, overwrite: true));
+                        messages.Add($"Removed {Path.GetFileName(item.Destination)} after saving a backup at {Path.GetFileName(backup)}.");
+                        written++;
+                        continue;
+                    }
+
+                    if (item.Kind.Equals("patch-ea-exe", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var destination = Path.GetFullPath(item.Destination);
+                        var bakPath = destination + ".BAK";
+                        if (File.Exists(destination) && OriginExePatcher.InspectExecutable(destination).ImportsAnadius)
+                        {
+                            skipped++;
+                            lastPatchedEaExe = destination;
+                            messages.Add($"Already patched: {Path.GetFileName(destination)}");
+                            continue;
+                        }
+
+                        var sourcePath = File.Exists(bakPath) ? bakPath : (item.Source ?? destination);
+                        if (!File.Exists(sourcePath))
+                            throw new FileNotFoundException("The original EA executable is missing; no patch was applied.", sourcePath);
+
+                        var patchedBytes = OriginExePatcher.PatchExecutable(sourcePath, plan.Detection.GameDirectory);
+                        var parent = Path.GetDirectoryName(destination)!;
+                        var temporary = Path.Combine(parent, Path.GetFileName(destination) + ".achievementsync-tmp-" + Guid.NewGuid().ToString("N"));
+                        string? backup = null;
+                        var hadDestination = File.Exists(destination);
+                        try
+                        {
+                            EnsureNoChildReparsePoint(AllowedRootFor(plan, destination), temporary);
+                            awaitWriteBytes(temporary, patchedBytes);
+                            if (!OriginExePatcher.InspectExecutable(temporary).ImportsAnadius)
+                                throw new InvalidDataException("The patched executable did not pass import validation.");
+                            if (hadDestination)
+                            {
+                                if (!File.Exists(bakPath))
+                                {
+                                    File.Copy(destination, bakPath, overwrite: false);
+                                    messages.Add($"Original executable backed up to {Path.GetFileName(bakPath)}.");
+                                }
+                                backup = BackupExistingFile(destination);
+                            }
+                            AtomicReplacePrepared(temporary, destination);
+                        }
+                        finally
+                        {
+                            if (File.Exists(temporary)) File.Delete(temporary);
+                        }
+
+                        var restoreBackup = backup;
+                        undo.Add(() =>
+                        {
+                            if (restoreBackup is not null && File.Exists(restoreBackup)) File.Copy(restoreBackup, destination, overwrite: true);
+                            else if (File.Exists(destination)) File.Delete(destination);
+                        });
+                        lastPatchedEaExe = destination;
+                        messages.Add($"Patched and validated EA executable: {Path.GetFileName(destination)}");
+                        written++;
+                        continue;
+                    }
+
+                    if (item.Kind.Equals("rename", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (item.Source is null || !File.Exists(item.Source))
+                            throw new FileNotFoundException("The file to back up by rename is missing.", item.Source);
+                        if (File.Exists(item.Destination))
+                            throw new IOException($"The backup destination already exists: {Path.GetFileName(item.Destination)}");
+                        Directory.CreateDirectory(Path.GetDirectoryName(item.Destination)!);
+                        File.Move(item.Source, item.Destination);
+                        undo.Add(() =>
+                        {
+                            if (File.Exists(item.Destination) && !File.Exists(item.Source)) File.Move(item.Destination, item.Source);
+                        });
+                        messages.Add($"Backed up {Path.GetFileName(item.Source)} as {Path.GetFileName(item.Destination)}.");
+                        written++;
+                        continue;
+                    }
+
+                    if (item.Kind.Equals("copy", StringComparison.OrdinalIgnoreCase)
+                        || item.Kind.Equals("lumaplay-wrapper", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (item.Source is null || !File.Exists(item.Source)
+                            || !allowedSourceRoots.Any(root => IsPathWithin(root, item.Source)))
+                            throw new FileNotFoundException($"The bundled or generated payload for {Path.GetFileName(item.Destination)} is missing.", item.Source);
+
+                        ValidateGeneratedContent(item.Destination, File.ReadAllBytes(item.Source));
+                        var backup = WritePreparedFile(item.Destination, item.Source, null, AllowedRootFor(plan, item.Destination));
+                        TrackRestore(undo, item.Destination, backup);
+                        if (backup is not null) messages.Add($"Backup saved: {Path.GetFileName(backup)}");
+                        written++;
+                        continue;
+                    }
+
+                    if (item.Content is null)
+                        throw new InvalidDataException($"The plan has no content for {Path.GetFileName(item.Destination)}.");
+                    var contentToWrite = item.Content;
+                    if (lastPatchedEaExe is not null &&
+                        Path.GetFileName(item.Destination).Equals("anadius.cfg", StringComparison.OrdinalIgnoreCase) &&
+                        File.Exists(lastPatchedEaExe))
+                    {
+                        var cfgText = Utf8WithoutBom.GetString(contentToWrite);
+                        if (cfgText.Contains("\"DENUVO_EXE_HASH\"", StringComparison.Ordinal))
+                        {
+                            var exeSha1 = ComputeFileSha1Hex(lastPatchedEaExe);
+                            if (!string.IsNullOrEmpty(exeSha1))
+                            {
+                                cfgText = cfgText.Replace("\"DENUVO_EXE_HASH\"", $"\"{exeSha1}\"", StringComparison.Ordinal);
+                                contentToWrite = Utf8WithoutBom.GetBytes(cfgText);
+                            }
+                        }
+                    }
+                    ValidateGeneratedContent(item.Destination, contentToWrite);
+                    var savedBackup = WritePreparedFile(item.Destination, null, contentToWrite, AllowedRootFor(plan, item.Destination));
+                    TrackRestore(undo, item.Destination, savedBackup);
+                    if (savedBackup is not null) messages.Add($"Backup saved: {Path.GetFileName(savedBackup)}");
+                    written++;
+                }
+                catch (Exception exception)
+                {
+                    failure = exception;
+                    messages.Add($"{Path.GetFileName(item.Destination)} failed ({exception.GetType().Name}: {exception.Message}).");
+                    break;
+                }
+            }
+
+            if (failure is null)
+            {
+                var status = plan.Warnings.Count > 0 || skipped > 0
+                    ? EnablerApplyStatus.CompletedWithWarnings
+                    : EnablerApplyStatus.Succeeded;
+                return new EnablerApplyResult(written, skipped, messages, status);
+            }
+
+            var rollbackFailures = new List<string>();
+            for (var i = undo.Count - 1; i >= 0; i--)
+            {
+                try { undo[i](); }
+                catch (Exception rollbackException)
+                {
+                    rollbackFailures.Add(rollbackException.Message);
+                    messages.Add("Rollback failed: " + rollbackException.Message);
+                }
+            }
+
+            var statusAfterFailure = rollbackFailures.Count > 0
+                ? EnablerApplyStatus.PartiallyApplied
+                : failure is OperationCanceledException || written > 0
+                    ? EnablerApplyStatus.RolledBack
+                    : EnablerApplyStatus.Failed;
+            if (failure is OperationCanceledException)
+                messages.Add(rollbackFailures.Count == 0 ? "Application canceled; completed changes were rolled back." : "Application canceled; some changes could not be restored.");
+            else
+                messages.Add(rollbackFailures.Count == 0 ? "Application stopped; completed changes were rolled back." : "Application stopped; inspect the recovery files and restore the listed backups manually.");
+            return new EnablerApplyResult(written, skipped, messages, statusAfterFailure, 1);
+        }
+        finally
+        {
+            gameLock.Release();
+        }
+
+        static void awaitWriteBytes(string path, byte[] bytes)
+        {
+            using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 16 * 1024, FileOptions.WriteThrough);
+            output.Write(bytes);
+            output.Flush(flushToDisk: true);
+        }
+    }
+
+    private static void TrackRestore(List<Action> undo, string destination, string? backup)
+    {
+        undo.Add(() =>
+        {
+            if (backup is not null && File.Exists(backup)) File.Copy(backup, destination, overwrite: true);
+            else if (File.Exists(destination)) File.Delete(destination);
+        });
+    }
+
+    private string GetSteamLaunchArguments(string gameRoot, string? appId, List<string> notes)
+    {
+        if (string.IsNullOrWhiteSpace(appId) || !NumericSteamId.IsMatch(appId))
+        {
+            notes.Add("Steam launch arguments were unavailable because no numeric Steam AppID was resolved; using the standard Steam platform argument.");
+            return "-pc-platform=Steam";
+        }
+
+        var systemDrive = Path.GetPathRoot(Environment.SystemDirectory);
+        var candidates = new[]
+        {
+            Path.Combine(gameRoot, appId + "_manifest.txt"),
+            Path.Combine(gameRoot, "steamcmd", appId + "_manifest.txt"),
+            string.IsNullOrWhiteSpace(systemDrive) ? string.Empty : Path.Combine(systemDrive, "steamcmd", appId + "_manifest.txt")
+        };
+        foreach (var manifest in candidates.Where(File.Exists).Distinct(StringComparer.OrdinalIgnoreCase))
         {
             try
             {
-                ValidateItemPath(plan, item, allowedSourceRoots);
-
-                if (item.Kind.Equals("delete", StringComparison.OrdinalIgnoreCase))
+                var bytes = File.ReadAllBytes(manifest);
+                var text = bytes.Length >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe
+                    ? Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2)
+                    : bytes.Length >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf
+                        ? Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3)
+                        : Encoding.UTF8.GetString(bytes);
+                var parsed = SteamLaunchOptionsParser.ParseDefaultWindowsArguments(text);
+                if (parsed is not null && !string.IsNullOrWhiteSpace(parsed))
                 {
-                    if (!File.Exists(item.Destination))
-                    {
-                        skipped++;
-                        continue;
-                    }
-                    File.Delete(item.Destination);
-                    messages.Add($"Removed unneeded file: {Path.GetFileName(item.Destination)}");
-                    written++;
-                    continue;
+                    notes.Add($"Steam launch arguments were read from {manifest}.");
+                    return parsed;
                 }
-
-                if (item.Kind.Equals("patch-ea-exe", StringComparison.OrdinalIgnoreCase))
+                if (parsed is not null)
                 {
-                    var sourcePath = item.Source ?? item.Destination;
-                    if (!File.Exists(sourcePath))
-                    {
-                        skipped++;
-                        messages.Add($"Skipped EA executable patch ({Path.GetFileName(item.Destination)}): source not found.");
-                        continue;
-                    }
-
-                    var bakPath = item.Destination + ".BAK";
-                    if (!File.Exists(bakPath) && File.Exists(item.Destination))
-                    {
-                        File.Move(item.Destination, bakPath);
-                        messages.Add($"Backed up original executable → {Path.GetFileName(bakPath)}");
-                        sourcePath = bakPath;
-                    }
-
-                    var patchedBytes = OriginExePatcher.PatchExecutable(sourcePath, plan.Detection.GameDirectory);
-                    WritePreparedFile(item.Destination, null, patchedBytes, AllowedRootFor(plan, item.Destination));
-                    lastPatchedEaExe = item.Destination;
-                    messages.Add($"Patched EA executable with .anadius import: {Path.GetFileName(item.Destination)}");
-                    written++;
-                    continue;
+                    notes.Add($"Steam launch metadata at {manifest} contains no Windows launch arguments; using the standard Steam platform argument.");
+                    return "-pc-platform=Steam";
                 }
-
-                if (item.Kind.Equals("rename", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (item.Source is null || !File.Exists(item.Source))
-                    {
-                        skipped++;
-                        messages.Add($"Skipped rename of {Path.GetFileName(item.Source ?? "?")}: file not found.");
-                        continue;
-                    }
-                    if (File.Exists(item.Destination))
-                    {
-                        skipped++;
-                        messages.Add($"Skipped rename: {Path.GetFileName(item.Destination)} already exists.");
-                        continue;
-                    }
-                    Directory.CreateDirectory(Path.GetDirectoryName(item.Destination)!);
-                    File.Move(item.Source, item.Destination);
-                    messages.Add($"Renamed {Path.GetFileName(item.Source)} → {Path.GetFileName(item.Destination)}");
-                    written++;
-                    continue;
-                }
-
-                if (item.Kind.Equals("copy", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (item.Source is null || !File.Exists(item.Source)
-                        || !allowedSourceRoots.Any(root => IsPathWithin(root, item.Source)))
-                    {
-                        skipped++;
-                        messages.Add($"Skipped {Path.GetFileName(item.Destination)}: payload not present.");
-                        continue;
-                    }
-
-                    var backup = WritePreparedFile(item.Destination, item.Source, null, AllowedRootFor(plan, item.Destination));
-                    if (backup is not null) messages.Add($"Backup saved: {Path.GetFileName(backup)}");
-                    written++;
-                    continue;
-                }
-
-                if (item.Content is null) { skipped++; continue; }
-                var contentToWrite = item.Content;
-                if (lastPatchedEaExe is not null &&
-                    Path.GetFileName(item.Destination).Equals("anadius.cfg", StringComparison.OrdinalIgnoreCase) &&
-                    File.Exists(lastPatchedEaExe))
-                {
-                    var cfgText = Utf8WithoutBom.GetString(contentToWrite);
-                    if (cfgText.Contains("\"DENUVO_EXE_HASH\"", StringComparison.Ordinal))
-                    {
-                        var exeSha1 = ComputeFileSha1Hex(lastPatchedEaExe);
-                        if (!string.IsNullOrEmpty(exeSha1))
-                        {
-                            cfgText = cfgText.Replace("\"DENUVO_EXE_HASH\"", $"\"{exeSha1}\"", StringComparison.Ordinal);
-                            contentToWrite = Utf8WithoutBom.GetBytes(cfgText);
-                        }
-                    }
-                }
-                var savedBackup = WritePreparedFile(item.Destination, null, contentToWrite, AllowedRootFor(plan, item.Destination));
-                if (savedBackup is not null) messages.Add($"Backup saved: {Path.GetFileName(savedBackup)}");
-                written++;
             }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Security.SecurityException or ArgumentException or InvalidOperationException)
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException)
             {
-                skipped++;
-                messages.Add($"{Path.GetFileName(item.Destination)} could not be written ({exception.GetType().Name}: {exception.Message}).");
+                notes.Add($"Steam launch metadata at {manifest} could not be read ({exception.GetType().Name}); using the standard Steam platform argument.");
             }
         }
 
-        return new EnablerApplyResult(written, skipped, messages);
+        notes.Add($"No Steam launch manifest was found for AppID {appId}; using the original launch fallback argument -pc-platform=Steam.");
+        return "-pc-platform=Steam";
+    }
+
+    private static void ValidateGeneratedContent(string destination, byte[] content)
+    {
+        var extension = Path.GetExtension(destination);
+        if (extension.Equals(".json", StringComparison.OrdinalIgnoreCase))
+        {
+            using var _ = JsonDocument.Parse(content);
+            return;
+        }
+
+        if (extension.Equals(".ini", StringComparison.OrdinalIgnoreCase))
+        {
+            var text = Utf8WithoutBom.GetString(content);
+            if (string.IsNullOrWhiteSpace(text)) throw new InvalidDataException($"Generated INI file '{Path.GetFileName(destination)}' is empty.");
+            foreach (var line in text.Split(["\r\n", "\n"], StringSplitOptions.None))
+            {
+                var trimmed = line.Trim();
+                if (trimmed.StartsWith('[') && (!trimmed.EndsWith(']') || trimmed.Length < 3))
+                    throw new InvalidDataException($"Generated INI file '{Path.GetFileName(destination)}' contains an invalid section header.");
+            }
+        }
+    }
+
+    private static void RequireRuntimeFiles(string runtimeRoot, params string[] relativePaths)
+    {
+        var missing = relativePaths.Where(relativePath =>
+        {
+            var path = Path.Combine(runtimeRoot, relativePath);
+            return !File.Exists(path) || new FileInfo(path).Length == 0;
+        }).ToArray();
+        if (missing.Length > 0)
+            throw new InvalidOperationException($"The bundled runtime at '{runtimeRoot}' is incomplete: {string.Join(", ", missing)} is missing or empty.");
+    }
+
+    private static void AtomicReplacePrepared(string temporary, string destination)
+    {
+        if (File.Exists(destination))
+        {
+            try { File.Replace(temporary, destination, destinationBackupFileName: null, ignoreMetadataErrors: true); }
+            catch (PlatformNotSupportedException) { File.Move(temporary, destination, overwrite: true); }
+        }
+        else
+        {
+            File.Move(temporary, destination);
+        }
+    }
+
+    private static void CreateShellShortcut(string destination, ShortcutPayload payload)
+    {
+        if (!OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException("Native Windows desktop shortcuts are available only on Windows.");
+        var shellType = Type.GetTypeFromProgID("WScript.Shell")
+            ?? throw new InvalidOperationException("Windows Script Host shortcut support is unavailable.");
+        dynamic shell = Activator.CreateInstance(shellType)!;
+        dynamic shortcut = shell.CreateShortcut(destination);
+        shortcut.TargetPath = payload.TargetPath;
+        shortcut.Arguments = payload.Arguments;
+        shortcut.WorkingDirectory = payload.WorkingDirectory;
+        shortcut.IconLocation = payload.IconPath;
+        shortcut.WindowStyle = 1;
+        shortcut.Save();
+    }
+
+    private static void StartJokerverseConfigWatcher(string configsDirectory, JokerWatchPayload payload)
+    {
+        var key = Path.GetFullPath(configsDirectory) + "|" + payload.AppId;
+        var cancellation = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        JokerWatchers.AddOrUpdate(key, cancellation, (_, previous) =>
+        {
+            previous.Cancel();
+            return cancellation;
+        });
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var root = Path.GetDirectoryName(Path.GetFullPath(configsDirectory))!;
+                var timer = Stopwatch.StartNew();
+                while (!cancellation.IsCancellationRequested && timer.Elapsed < TimeSpan.FromMinutes(3))
+                {
+                    if (Directory.Exists(configsDirectory))
+                    {
+                        try
+                        {
+                            foreach (var path in Directory.EnumerateFiles(configsDirectory, "*.json", SearchOption.TopDirectoryOnly))
+                            {
+                                cancellation.Token.ThrowIfCancellationRequested();
+                                try
+                                {
+                                    var info = new FileInfo(path);
+                                    if (info.Length is <= 0 or > 4 * 1024 * 1024) continue;
+                                    EnsureNoChildReparsePoint(root, path);
+                                    var bytes = File.ReadAllBytes(path);
+                                    if (JsonNode.Parse(bytes) is not JsonObject config) continue;
+                                    var appId = config.FirstOrDefault(pair => pair.Key.Equals("appid", StringComparison.OrdinalIgnoreCase)).Value?.ToString();
+                                    if (!string.Equals(appId, payload.AppId, StringComparison.Ordinal)) continue;
+
+                                    var changed = SetJsonProperty(config, "executable", payload.Executable);
+                                    changed |= SetJsonProperty(config, "process_name", payload.ProcessName);
+                                    if (payload.PatchArguments) changed |= SetJsonProperty(config, "arguments", payload.Arguments);
+                                    if (!changed) continue;
+                                    WritePreparedFile(path, null, JsonSerializer.SerializeToUtf8Bytes(config, JsonOptions), root);
+                                }
+                                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException) { }
+                            }
+                        }
+                        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Security.SecurityException) { }
+                    }
+                    try { await Task.Delay(TimeSpan.FromSeconds(2), cancellation.Token).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { break; }
+                }
+            }
+            catch (OperationCanceledException) { }
+            finally
+            {
+                cancellation.Dispose();
+                if (JokerWatchers.TryGetValue(key, out var current) && ReferenceEquals(current, cancellation))
+                    JokerWatchers.TryRemove(key, out _);
+            }
+        });
+    }
+
+    private static bool SetJsonProperty(JsonObject obj, string propertyName, string value)
+    {
+        var actualName = obj.Select(pair => pair.Key)
+            .FirstOrDefault(key => key.Equals(propertyName, StringComparison.OrdinalIgnoreCase)) ?? propertyName;
+        if (string.Equals(obj[actualName]?.ToString(), value, StringComparison.Ordinal)) return false;
+        obj[actualName] = value;
+        return true;
     }
 
     /// <summary>
@@ -664,8 +1252,22 @@ public sealed class AchievementEnablerService
                 catch { }
             }
 
+            var percentageMessage = string.Empty;
+            var achievementCatalog = FindSteamAchievementsFile(string.Empty, appId);
+            if (achievementCatalog is not null)
+            {
+                var cachePath = Path.Combine(_metadataRoot, appId, "achievementpercentages.json");
+                var percentageRefresh = await AdapterOnlineMetadataService.RefreshSteamAchievementPercentagesAsync(
+                    appId, achievementCatalog, cachePath, cancellationToken).ConfigureAwait(false);
+                percentageMessage = " " + percentageRefresh.Message;
+            }
+            else
+            {
+                percentageMessage = " Global Steam percentages were not fetched because the generated achievement catalog is missing.";
+            }
+
             return new EnablerGeneratorRefreshResult(true, true,
-                "Fresh AppID metadata is ready. The generator's sign-in files were left in their original folder.");
+                "Fresh AppID metadata is ready. The generator's sign-in files were left in their original folder." + percentageMessage);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -683,7 +1285,39 @@ public sealed class AchievementEnablerService
     private void BuildSteamRegularPlan(EnablerDetection detection, string? gameId, List<EnablerPlanItem> items,
         List<string> notes, List<string> blockers)
     {
-        var directory = detection.GameDirectory;
+        var architecture = ReadExecutableIs64Bit(detection.Executable);
+        var deploymentTargets = new List<(string Name, string Path)>();
+        var candidateNames = architecture switch
+        {
+            true => new[] { "steam_api64.dll" },
+            false => new[] { "steam_api.dll" },
+            _ => new[] { "steam_api64.dll", "steam_api.dll" }
+        };
+        foreach (var name in candidateNames)
+        {
+            var existing = FindExistingLoader(detection.GameDirectory, detection.Executable, [name], out var ambiguous);
+            if (ambiguous)
+            {
+                blockers.Add($"More than one {name} was found. Select the game executable that uses it before planning.");
+                continue;
+            }
+            if (existing is not null) deploymentTargets.Add((name, existing));
+        }
+        if (deploymentTargets.Count == 0)
+        {
+            if (architecture is null)
+                blockers.Add("No Steam API DLL or readable game executable architecture was found. Select a valid game executable before planning.");
+            else
+            {
+                var name = architecture.Value ? "steam_api64.dll" : "steam_api.dll";
+                var executableDirectory = detection.Executable is null ? detection.GameDirectory : Path.GetDirectoryName(detection.Executable)!;
+                deploymentTargets.Add((name, Path.Combine(executableDirectory, name)));
+            }
+        }
+
+        var directory = deploymentTargets.FirstOrDefault().Path is { Length: > 0 } selectedApi
+            ? Path.GetDirectoryName(selectedApi) ?? detection.GameDirectory
+            : detection.Executable is null ? detection.GameDirectory : Path.GetDirectoryName(detection.Executable)!;
         var settings = Path.Combine(directory, "steam_settings");
 
         // Ensure embedded regular emulator runtime is ready
@@ -700,12 +1334,14 @@ public sealed class AchievementEnablerService
         // Replace steam_api64.dll and steam_api.dll with Goldberg emulator
         if (bundledRuntime is not null)
         {
-            var steamApi64Source = Path.Combine(bundledRuntime, "steam_api64.dll");
-            var steamApi32Source = Path.Combine(bundledRuntime, "steam_api.dll");
-            if (File.Exists(steamApi64Source))
-                items.Add(CopyItem(Path.Combine(directory, "steam_api64.dll"), steamApi64Source, "Goldberg Steam emulator (64-bit)"));
-            if (File.Exists(steamApi32Source))
-                items.Add(CopyItem(Path.Combine(directory, "steam_api.dll"), steamApi32Source, "Goldberg Steam emulator (32-bit)"));
+            foreach (var (name, destination) in deploymentTargets)
+            {
+                var source = Path.Combine(bundledRuntime, name);
+                if (File.Exists(source) && new FileInfo(source).Length > 0)
+                    items.Add(CopyItem(destination, source, $"Goldberg Steam emulator ({(name.Contains("64", StringComparison.Ordinal) ? "64-bit" : "32-bit")})"));
+                else
+                    blockers.Add($"The bundled Steam emulator resource '{name}' is missing or empty.");
+            }
         }
         else
         {
@@ -742,11 +1378,24 @@ public sealed class AchievementEnablerService
             blockers.Add("No Steam AppID was detected. Set the numeric AppID in the wizard before generating a plan.");
         }
 
-        items.Add(TextItem(Path.Combine(settings, "configs.user.ini"),
-            "[user::general]\r\naccount_name=AchievementSync\r\nlanguage=english\r\n",
-            "Steam emulator user configuration"));
+        var userConfig = Path.Combine(settings, "configs.user.ini");
+        if (!File.Exists(userConfig))
+            items.Add(TextItem(userConfig, "[user::general]\r\naccount_name=AchievementSync\r\nlanguage=english\r\n",
+                "Steam emulator user configuration"));
+        else
+            notes.Add("Existing steam_settings\\configs.user.ini was preserved.");
 
-        notes.Add("The regular Steam emulator replaces the game's steam_api64.dll/steam_api.dll with Goldberg's build and uses steam_settings/ for configuration and catalog files.");
+        if (!string.IsNullOrWhiteSpace(detection.Executable))
+        {
+            var launchArguments = GetSteamLaunchArguments(detection.GameDirectory, gameId, notes);
+            items.Add(CreateShortcutPlanItem(EnablerTarget.SteamEmulator,
+                Path.GetFileNameWithoutExtension(detection.Executable), detection.Executable,
+                Path.GetDirectoryName(detection.Executable)!, launchArguments, detection.Executable));
+        }
+        else
+            notes.Add("Select a game executable to create a desktop shortcut.");
+
+        notes.Add($"The regular Steam emulator replaces the selected game's {string.Join(" and ", deploymentTargets.Select(target => target.Name))} in '{directory}' and uses its steam_settings folder.");
     }
 
     private void BuildSteamColdLoaderWithRegularEmulatorPlan(EnablerDetection detection, string? gameId, List<EnablerPlanItem> items,
@@ -757,14 +1406,20 @@ public sealed class AchievementEnablerService
             blockers.Add("The bundled ColdLoader and version.dll proxy are x64 only. Select a 64-bit game executable for this target.");
             return;
         }
-        var directory = detection.GameDirectory;
+        var directory = detection.Executable is not null
+            ? Path.GetDirectoryName(detection.Executable) ?? detection.GameDirectory
+            : detection.GameDirectory;
         var settings = Path.Combine(directory, "steam_settings");
 
         AddColdLoaderPayloadItems(detection, gameId, items, blockers, combinedWithRegular: true);
 
         // Ensure embedded Regular Emulator runtime is ready (for steam_api64.dll/steam_api.dll replacement)
         string? regularRuntime = null;
-        try { regularRuntime = EmbeddedRegularEmulatorRuntime.EnsureReady(); }
+        try
+        {
+            regularRuntime = EmbeddedRegularEmulatorRuntime.EnsureReady();
+            RequireRuntimeFiles(regularRuntime, "steam_api64.dll", "steam_api.dll");
+        }
         catch (InvalidOperationException exception) { blockers.Add(exception.Message); }
 
         if (regularRuntime is not null)
@@ -798,9 +1453,20 @@ public sealed class AchievementEnablerService
 
         AddSteamCatalogItems(detection.GameDirectory, settings, gameId, items, notes, blockers);
 
-        items.Add(TextItem(Path.Combine(settings, "configs.user.ini"),
-            "[user::general]\r\naccount_name=AchievementSync\r\nlanguage=english\r\n",
-            "Steam emulator user configuration"));
+        var userConfig = Path.Combine(settings, "configs.user.ini");
+        if (!File.Exists(userConfig))
+            items.Add(TextItem(userConfig, "[user::general]\r\naccount_name=AchievementSync\r\nlanguage=english\r\n",
+                "Steam emulator user configuration"));
+        else
+            notes.Add("Existing steam_settings\\configs.user.ini was preserved.");
+
+        if (!string.IsNullOrWhiteSpace(detection.Executable))
+        {
+            var launchArguments = GetSteamLaunchArguments(detection.GameDirectory, gameId, notes);
+            items.Add(CreateShortcutPlanItem(EnablerTarget.SteamColdLoaderWithRegularEmulator,
+                Path.GetFileNameWithoutExtension(detection.Executable), detection.Executable,
+                Path.GetDirectoryName(detection.Executable)!, launchArguments, detection.Executable));
+        }
 
         warnings.Add("The bundled version.dll proxy loads coldloader.dll when the game loads version.dll. If this game does not load version.dll, the ColdLoader hook will not start automatically.");
         notes.Add(
@@ -815,11 +1481,20 @@ public sealed class AchievementEnablerService
             : detection.GameDirectory;
 
         string? coldLoaderRuntime = null;
-        try { coldLoaderRuntime = EmbeddedColdLoaderRuntime.EnsureReady(); }
+        try
+        {
+            coldLoaderRuntime = EmbeddedColdLoaderRuntime.EnsureReady();
+            RequireRuntimeFiles(coldLoaderRuntime, "coldloader.dll", "version.dll", "coldloader.ini");
+        }
         catch (InvalidOperationException exception) { blockers.Add(exception.Message); }
 
         string? coldClientRuntime = null;
-        try { coldClientRuntime = EmbeddedColdClientRuntime.EnsureReady(); }
+        try
+        {
+            coldClientRuntime = EmbeddedColdClientRuntime.EnsureReady();
+            RequireRuntimeFiles(coldClientRuntime, "steamclient_loader_x64.exe", "steamclient_loader_x86.exe",
+                "steamclient.dll", "steamclient64.dll", "GameOverlayRenderer.dll", "GameOverlayRenderer64.dll");
+        }
         catch (InvalidOperationException exception) { blockers.Add(exception.Message); }
 
         if (coldLoaderRuntime is not null)
@@ -987,6 +1662,8 @@ public sealed class AchievementEnablerService
                 var ini = File.ReadAllText(loaderIni);
                 ini = SetIniValue(ini, "Exe", relativeExe);
                 if (!string.IsNullOrWhiteSpace(gameId)) ini = SetIniValue(ini, "AppId", gameId);
+                var launchArguments = GetSteamLaunchArguments(detection.GameDirectory, gameId, notes);
+                ini = SetIniValue(ini, "ExeCommandLine", launchArguments);
                 ini = SetIniValue(ini, "DllsToInjectFolder", includeSteamStubHelpers ? "extra_dlls" : string.Empty);
                 items.Add(TextItem(Path.Combine(coldClient, "ColdClientLoader.ini"), ini,
                     $"ColdClient launcher config pointing to '{Path.GetFileName(detection.Executable)}'"));
@@ -998,6 +1675,9 @@ public sealed class AchievementEnablerService
                     "if errorlevel 1 exit /b %errorlevel%\r\n" +
                     $"\"%~dp0{recommendedLoader}\"\r\n";
                 items.Add(TextItem(launcherPath, launcherContent, "ColdClient launcher with Steam userdata linking"));
+                items.Add(CreateShortcutPlanItem(EnablerTarget.SteamColdClient,
+                    Path.GetFileNameWithoutExtension(detection.Executable), launcherPath, coldClient,
+                    iconPath: detection.Executable));
                 notes.Add($"Launch the game via '{launcherPath}' (links Steam userdata, then starts the {recommendedLoader} configured for '{relativeExe}').");
             }
 
@@ -1095,6 +1775,10 @@ public sealed class AchievementEnablerService
         try
         {
             bundledRuntime = isR2 ? EmbeddedUplayR2Runtime.EnsureReady() : EmbeddedUplayR1Runtime.EnsureReady();
+            var suffix = isR2 ? "r2" : "r1";
+            RequireRuntimeFiles(bundledRuntime,
+                $"upc_{suffix}.ini", $"upc_{suffix}_loader.dll", $"upc_{suffix}_loader64.dll",
+                $"uplay_{suffix}.ini", $"uplay_{suffix}_loader.dll", $"uplay_{suffix}_loader64.dll");
         }
         catch (Exception ex)
         {
@@ -1136,7 +1820,8 @@ public sealed class AchievementEnablerService
         var loaderSource = Path.Combine(bundledRuntime, replacementDllName);
         var iniSource = Path.Combine(bundledRuntime, iniName);
 
-        if (!File.Exists(loaderSource) || !File.Exists(iniSource))
+        if (!File.Exists(loaderSource) || new FileInfo(loaderSource).Length == 0
+            || !File.Exists(iniSource) || new FileInfo(iniSource).Length == 0)
         {
             blockers.Add($"The bundled {variantName} payload is missing {replacementDllName} or {iniName}.");
             return;
@@ -1155,7 +1840,8 @@ public sealed class AchievementEnablerService
         if (!string.IsNullOrWhiteSpace(gameId))
         {
             var achievementFile = FindSteamAchievementsFile(detection.GameDirectory, gameId);
-            var schema = achievementFile is null ? null : BuildUplaySchema(achievementFile, out achievementPrefix);
+            var percentagesPath = Path.Combine(_metadataRoot, gameId, "achievementpercentages.json");
+            var schema = achievementFile is null ? null : BuildUplaySchema(achievementFile, percentagesPath, out achievementPrefix);
             if (schema is not null)
             {
                 items.Add(new EnablerPlanItem("write", rootSchemaPath, null, schema, "Uplay achievements schema generated from Steam catalog definitions"));
@@ -1192,7 +1878,7 @@ public sealed class AchievementEnablerService
             catch { }
         }
 
-        var savePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "GSE Saves", gameId ?? "unknown");
+        var savePath = Path.Combine(_applicationDataRoot, "GSE Saves", gameId ?? "unknown");
         iniText = SetIniValue(iniText, "Achievements", "1");
         iniText = SetIniValue(iniText, "SaveType", "2");
         iniText = SetIniValue(iniText, "AchSaveType", "1");
@@ -1200,6 +1886,13 @@ public sealed class AchievementEnablerService
         iniText = SetIniValue(iniText, "AchSavePath", savePath);
         iniText = SetIniValue(iniText, "AchKeyPrefix", achievementPrefix);
         items.Add(TextItem(Path.Combine(destination, iniName), iniText, $"Matching Ubisoft INI ({iniName}) with achievements enabled and save/schema paths set"));
+
+        if (!string.IsNullOrWhiteSpace(detection.Executable))
+            items.Add(CreateShortcutPlanItem(target, Path.GetFileNameWithoutExtension(detection.Executable), detection.Executable,
+                Path.GetDirectoryName(detection.Executable)!, arguments: GetSteamLaunchArguments(detection.GameDirectory, gameId, notes),
+                iconPath: detection.Executable));
+        else
+            warnings.Add($"No executable was selected, so the {variantName} desktop shortcut cannot be created.");
 
         notes.Add($"{variantName} emulator configured in '{destination}'. Save data and earned achievements will be stored in '{savePath}'.");
     }
@@ -1211,6 +1904,11 @@ public sealed class AchievementEnablerService
         try
         {
             lumaRuntime = EmbeddedLumaPlayRuntime.EnsureReady();
+            RequireRuntimeFiles(lumaRuntime, "LumaPlay_x64.exe", "LumaPlay_x86.exe",
+                Path.Combine("LumaPlayFiles", "LumaPlay.ini"),
+                Path.Combine("LumaPlayFiles", "LumaPlay_x64.dll"),
+                Path.Combine("LumaPlayFiles", "LumaPlay_x86.dll"),
+                Path.Combine("LumaPlayFiles", "LumaPlaySounds", "AchievementUnlocked.wav"));
         }
         catch (Exception ex)
         {
@@ -1303,6 +2001,10 @@ public sealed class AchievementEnablerService
 
         items.Add(TextItem(Path.Combine(lumaFilesDest, "LumaPlay.ini"), iniText,
             "LumaPlay configuration (LumaPlayFiles/LumaPlay.ini) with GameExe and [Achievements]"));
+        var lumaLauncher = Path.Combine(destination, exeName);
+        if (executable is not null)
+            items.Add(CreateShortcutPlanItem(EnablerTarget.UplayLumaPlay, Path.GetFileNameWithoutExtension(executable),
+                lumaLauncher, destination, GetSteamLaunchArguments(detection.GameDirectory, gameId, notes), executable));
         notes.Add($"LumaPlay 2.2.6 ({(is64Bit ? "x64" : "x86")}) configured in '{destination}'. Launch the game via '{exeName}'. Enable the LumaPlay Watcher in Platforms/Settings to monitor HKCU\\SOFTWARE\\LumaPlay.");
     }
 
@@ -1381,6 +2083,7 @@ public sealed class AchievementEnablerService
         try
         {
             epicRuntime = EmbeddedEpicRuntime.EnsureReady();
+            RequireRuntimeFiles(epicRuntime, "EOSSDK-Win64-Shipping.dll", "EOSSDK-Win32-Shipping.dll", "NemirtingasEpicEmu.json");
         }
         catch (Exception ex)
         {
@@ -1411,7 +2114,7 @@ public sealed class AchievementEnablerService
         var sourceDllName = isWin32 ? "EOSSDK-Win32-Shipping.dll" : "EOSSDK-Win64-Shipping.dll";
         var sourceDllPath = Path.Combine(epicRuntime, sourceDllName);
 
-        if (!File.Exists(sourceDllPath))
+        if (!File.Exists(sourceDllPath) || new FileInfo(sourceDllPath).Length == 0)
         {
             blockers.Add($"Bundled Nemirtingas EOSSDK DLL '{sourceDllName}' not found in runtime.");
             return;
@@ -1425,12 +2128,20 @@ public sealed class AchievementEnablerService
 
         var settingsDir = Path.Combine(destination, "nepice_settings");
         var templateJsonPath = Path.Combine(epicRuntime, "NemirtingasEpicEmu.json");
-        var namespaceOrAppId = !string.IsNullOrWhiteSpace(gameId)
+        var namespaceOrAppId = AdapterOnlineMetadataService.FindLocalEpicNamespace(detection.GameDirectory);
+        if (string.IsNullOrWhiteSpace(namespaceOrAppId) && !NumericSteamId.IsMatch(gameId ?? string.Empty))
+            namespaceOrAppId = gameId;
+        if (!AdapterOnlineMetadataService.LooksLikeEpicNamespace(namespaceOrAppId))
+        {
+            blockers.Add("A valid 32-character Epic product namespace was not found. Select the game folder with its .egstore manifest or enter the confirmed namespace before planning; no placeholder config will be generated.");
+            return;
+        }
+        var crossListedSteamAppId = NumericSteamId.IsMatch(gameId ?? string.Empty)
             ? gameId
-            : AdapterOnlineMetadataService.FindLocalEpicNamespace(detection.GameDirectory) ?? "00000000000000000000000000000000";
+            : NumericSteamId.IsMatch(detection.SteamAppId ?? string.Empty) ? detection.SteamAppId : null;
 
         var epicUserId = "17380c2a51230d05a341a2319657af57";
-        if (File.Exists(templateJsonPath))
+        if (File.Exists(templateJsonPath) && new FileInfo(templateJsonPath).Length > 0)
         {
             try
             {
@@ -1472,9 +2183,9 @@ public sealed class AchievementEnablerService
         }
 
         // 2. Fallback: cross-listed Steam achievements schema if available
-        if (!copiedEpicAchievements && !string.IsNullOrWhiteSpace(gameId))
+        if (!copiedEpicAchievements && !string.IsNullOrWhiteSpace(crossListedSteamAppId))
         {
-            var steamAchFile = FindSteamAchievementsFile(detection.GameDirectory, gameId);
+            var steamAchFile = FindSteamAchievementsFile(detection.GameDirectory, crossListedSteamAppId);
             if (steamAchFile is not null)
             {
                 var epicDbBytes = BuildEpicAchievementsDb(steamAchFile);
@@ -1485,7 +2196,7 @@ public sealed class AchievementEnablerService
                     notes.Add("Epic achievements database (achievements_db.json) generated from cross-listed Steam catalog.");
                 }
 
-                var steamOutput = FindSteamOutput(detection.GameDirectory, gameId);
+                var steamOutput = FindSteamOutput(detection.GameDirectory, crossListedSteamAppId);
                 var imgDir = steamOutput is null ? null : Path.Combine(steamOutput, "steam_settings", "img");
                 if (imgDir is not null && Directory.Exists(imgDir))
                 {
@@ -1511,15 +2222,14 @@ public sealed class AchievementEnablerService
             var launchBatPath = Path.Combine(exeDir, $"Launch {safeGameName}.bat");
             var launchBatContent = $"@echo off\r\ncd /d \"%~dp0\"\r\nstart /b \"{rawGameName}\" \"{exeLeaf}\" -AUTH_LOGIN=unused -AUTH_PASSWORD=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd -AUTH_TYPE=exchangecode -epicapp={namespaceOrAppId} -epicenv=Prod -EpicPortal -epicusername=\"Player\" -epicuserid=4340353b292a150000e7d9b5a47b6343 -epicsandboxid={namespaceOrAppId} -epiclocale=en\r\n";
             items.Add(TextItem(launchBatPath, launchBatContent, $"Epic exchange-code launcher script (Launch {safeGameName}.bat)"));
+            items.Add(CreateShortcutPlanItem(EnablerTarget.EpicEmulator, rawGameName, launchBatPath, exeDir, iconPath: executable));
         }
         else
         {
             warnings.Add("No game executable selected: Launch *.bat (required for -AUTH_TYPE=exchangecode -epicapp / -epicsandboxid) was not created. Select Game executable and regenerate the plan.");
         }
 
-        var nemirSaveDir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            "NemirtingasEpicEmu", epicUserId, namespaceOrAppId);
+        var nemirSaveDir = Path.Combine(_applicationDataRoot, "NemirtingasEpicEmu", epicUserId, namespaceOrAppId!);
         notes.Add($"Nemirtingas Epic Emulator (_no_network) configured with namespace '{namespaceOrAppId}' in '{settingsDir}'. Emulator saves unlocks under '{nemirSaveDir}'.");
     }
 
@@ -1530,6 +2240,11 @@ public sealed class AchievementEnablerService
         try
         {
             bundledRuntime = EmbeddedUniverseLanRuntime.EnsureReady();
+            RequireRuntimeFiles(bundledRuntime, "Galaxy.dll", "Galaxy64.dll", "UniverseLANServer.exe", "UniverseLANServer64.exe", "UniverseLAN.ini",
+                Path.Combine("UniverseLANData", "Achievements.ini"), Path.Combine("UniverseLANData", "Config.ini"),
+                Path.Combine("UniverseLANData", "DLC.ini"), Path.Combine("UniverseLANData", "Stats.ini"),
+                Path.Combine("UniverseLANData", "UserData.ini"), Path.Combine("UniverseLANData", "Avatars", "files", "me.png"),
+                Path.Combine("UniverseLANServerData", "Config.ini"), Path.Combine("UniverseLANServerData", "Avatars", "me.png"));
         }
         catch (Exception ex)
         {
@@ -1560,8 +2275,19 @@ public sealed class AchievementEnablerService
         var replacementDllName = is64Bit ? "Galaxy64.dll" : "Galaxy.dll";
         var serverExeName = is64Bit ? "UniverseLANServer64.exe" : "UniverseLANServer.exe";
 
-        // Galaxy SDK version compatibility check (deploy_universelan.ps1)
-        string? gameSdkVersion = File.Exists(galaxyDll) ? ReadDllVersionString(galaxyDll) : null;
+        // UniverseLAN must not replace the original library unless the SDK version can be
+        // identified and a compatible bundled or cached runtime has been located.
+        if (!File.Exists(galaxyDll))
+        {
+            blockers.Add($"The game has no Galaxy SDK library at the selected loader location. Select the game executable or provide the original Galaxy.dll / Galaxy64.dll before configuring UniverseLAN.");
+            return;
+        }
+        string? gameSdkVersion = ReadDllVersionString(galaxyDll);
+        if (string.IsNullOrWhiteSpace(gameSdkVersion))
+        {
+            blockers.Add($"The SDK version in {Path.GetFileName(galaxyDll)} could not be read. The original Galaxy DLL will be left untouched because compatibility cannot be confirmed.");
+            return;
+        }
         string gogSourceFolder = bundledRuntime;
         if (!string.IsNullOrWhiteSpace(gameSdkVersion))
         {
@@ -1576,19 +2302,15 @@ public sealed class AchievementEnablerService
                 var bundledSdkVersion = ReadDllVersionString(Path.Combine(bundledRuntime, replacementDllName)) ?? "1.99.0.0";
                 blockers.Add(
                     $"No compatible UniverseLAN build matched the game's {replacementDllName} SDK version '{gameSdkVersion}' (bundled version is '{bundledSdkVersion}'). " +
-                    "Leaving original DLL untouched to avoid crashing the game. Enable 'Refresh' above to download a matching UniverseLAN release from GitHub, or place it under %LOCALAPPDATA%\\AchievementSync\\tools\\universallan\\releases\\.");
+                    "The original Galaxy DLL will be left untouched. Install a compatible UniverseLAN runtime through an AchievementSync update or use a previously cached compatible runtime.");
                 return;
             }
         }
-        else if (File.Exists(galaxyDll))
-        {
-            notes.Add($"Could not read FileVersion from existing {replacementDllName}; deploying bundled UniverseLAN ({ReadDllVersionString(Path.Combine(bundledRuntime, replacementDllName)) ?? "1.99.0.0"}).");
-        }
-
         var sourceDllPath = Path.Combine(gogSourceFolder, replacementDllName);
         var sourceServerPath = Path.Combine(gogSourceFolder, serverExeName);
 
-        if (!File.Exists(sourceDllPath) || !File.Exists(sourceServerPath))
+        if (!File.Exists(sourceDllPath) || new FileInfo(sourceDllPath).Length == 0
+            || !File.Exists(sourceServerPath) || new FileInfo(sourceServerPath).Length == 0)
         {
             blockers.Add($"UniverseLAN files '{replacementDllName}' or '{serverExeName}' not found in '{gogSourceFolder}'.");
             return;
@@ -1602,18 +2324,10 @@ public sealed class AchievementEnablerService
         items.Add(CopyItem(Path.Combine(destination, serverExeName), sourceServerPath, $"UniverseLAN server executable ({serverExeName})"));
 
         // Architecture cleanup (deploy_universelan.ps1): remove unneeded opposite-bitness binaries if present
-        var unneededFiles = is64Bit
-            ? new[] { "Galaxy.dll", "UniverseLANServer.exe" }
-            : new[] { "Galaxy64.dll", "UniverseLANServer64.exe" };
-        foreach (var unneeded in unneededFiles)
-        {
-            var unneededPath = Path.Combine(destination, unneeded);
-            if (File.Exists(unneededPath))
-                items.Add(new EnablerPlanItem("delete", unneededPath, null, null, $"Remove unneeded opposite-architecture file ({unneeded})"));
-        }
+        // Keep opposite-architecture original files. They may be used by another executable
+        // in a mixed-bitness install and are not needed to make the selected game work.
 
-        var localAppDataUniverseLan = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "UniverseLAN");
+        var localAppDataUniverseLan = _universeLanDataRoot;
         var iniDest = Path.Combine(localAppDataUniverseLan, "UniverseLAN.ini");
         var iniSource = File.Exists(Path.Combine(gogSourceFolder, "UniverseLAN.ini"))
             ? Path.Combine(gogSourceFolder, "UniverseLAN.ini")
@@ -1687,11 +2401,13 @@ public sealed class AchievementEnablerService
             var exeDir = Path.GetDirectoryName(executable)!;
             var serverExeDest = Path.Combine(destination, serverExeName);
             var psLauncherPath = Path.Combine(exeDir, "_ae_gog_launch.ps1");
+            var launchArguments = GetSteamLaunchArguments(detection.GameDirectory, gameId, notes);
+            var safeArguments = launchArguments.Replace("'", "''", StringComparison.Ordinal);
             var psLauncherContent =
                 "$ErrorActionPreference = 'SilentlyContinue'\r\n" +
                 $"$serverProc = Start-Process -FilePath '{serverExeDest.Replace("'", "''")}' -WorkingDirectory '{destination.Replace("'", "''")}' -PassThru\r\n" +
                 "Start-Sleep -Milliseconds 100\r\n" +
-                $"$gameProc = Start-Process -FilePath '{executable.Replace("'", "''")}' -WorkingDirectory '{exeDir.Replace("'", "''")}' -PassThru\r\n" +
+                $"$gameProc = Start-Process -FilePath '{executable.Replace("'", "''")}' -WorkingDirectory '{exeDir.Replace("'", "''")}' -ArgumentList '{safeArguments}' -PassThru\r\n" +
                 "while ((-not $serverProc.HasExited) -and (-not $gameProc.HasExited)) {\r\n" +
                 "    Start-Sleep -Milliseconds 500\r\n" +
                 "}\r\n" +
@@ -1702,6 +2418,8 @@ public sealed class AchievementEnablerService
             var batPath = Path.Combine(exeDir, "Launch with UniverseLAN.bat");
             var batContent = "@echo off\r\npowershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \"%~dp0_ae_gog_launch.ps1\"\r\n";
             items.Add(TextItem(batPath, batContent, "GOG UniverseLAN paired launcher (starts UniverseLANServer + game together)"));
+            items.Add(CreateShortcutPlanItem(EnablerTarget.GogUniverseLan,
+                Path.GetFileNameWithoutExtension(executable), batPath, exeDir, iconPath: executable));
         }
         else
         {
@@ -1718,6 +2436,7 @@ public sealed class AchievementEnablerService
         try
         {
             eaRuntime = EmbeddedEaOriginRuntime.EnsureReady();
+            RequireRuntimeFiles(eaRuntime, "anadius64.dll", "anadius32.dll", "data.yaml");
         }
         catch (Exception ex)
         {
@@ -1736,7 +2455,17 @@ public sealed class AchievementEnablerService
         var installerDataPath = ResolveInstallerDataPath(detection.GameDirectory) ?? string.Empty;
 
         var inspection = OriginExePatcher.InspectExecutable(executable);
-        var is64 = inspection.IsValidPe ? inspection.Is64Bit : (ReadExecutableIs64Bit(executable) ?? true);
+        if (!inspection.IsValidPe)
+        {
+            blockers.Add($"The selected EA executable could not be inspected as a valid Windows PE file ({inspection.StatusMessage}). The emulator DLL and import cannot be installed safely.");
+            return;
+        }
+        if (!inspection.ImportsAnadius && !inspection.CanPatch)
+        {
+            blockers.Add($"The selected EA executable cannot be patched safely ({inspection.StatusMessage}). No DLL or configuration will be applied.");
+            return;
+        }
+        var is64 = inspection.Is64Bit;
         if (File.Exists(installerDataPath))
         {
             var xmlBitness = ReadInstallerDataBitness(installerDataPath, Path.GetFileName(executable));
@@ -1746,7 +2475,7 @@ public sealed class AchievementEnablerService
         var dllName = is64 ? "anadius64.dll" : "anadius32.dll";
         var sourceDllPath = Path.Combine(eaRuntime, dllName);
 
-        if (!File.Exists(sourceDllPath))
+        if (!File.Exists(sourceDllPath) || new FileInfo(sourceDllPath).Length == 0)
         {
             blockers.Add($"Bundled anadius emulator DLL '{dllName}' not found in runtime.");
             return;
@@ -1778,10 +2507,7 @@ public sealed class AchievementEnablerService
                 warnings.Add(inspection.StatusMessage);
             }
         }
-        else
-        {
-            notes.Add(inspection.StatusMessage);
-        }
+        else notes.Add(inspection.StatusMessage);
 
         // Preserve original anadius.cfg on first modification (mirrors origin_helper.py)
         var existingCfgPath = Path.Combine(destination, "anadius.cfg");
@@ -1794,10 +2520,17 @@ public sealed class AchievementEnablerService
         var cfgText = GenerateAnadiusCfg(detection.GameDirectory, destination, installerDataPath, resolvedSteamId, executable, out var effectiveSteamId);
         items.Add(TextItem(existingCfgPath, cfgText, "anadius EA/Origin emulator configuration (anadius.cfg)"));
 
+        if (cfgText.Contains("DenuvoDllHash", StringComparison.OrdinalIgnoreCase)
+            && !Regex.IsMatch(cfgText, @"(?im)^\s*""DenuvoToken""\s+""(?!\s|PASTE_)[^""]+"""))
+            warnings.Add("This EA game uses Denuvo. AchievementSync preserved any existing Denuvo token but will not invent one; the emulator may need a valid token supplied by the game's supported configuration source.");
+        if (!cfgText.Contains("AchievementsSet", StringComparison.OrdinalIgnoreCase))
+            warnings.Add("No EA achievement set ID was available from installerdata.xml or cached EA metadata, so the generated configuration leaves that field unset.");
+
         var effectiveIdForSave = !string.IsNullOrWhiteSpace(effectiveSteamId) ? effectiveSteamId : "0";
         var saveFolder = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "anadius", "LSX emu", "achievement_watcher", effectiveIdForSave);
+            _localAppDataRoot, "anadius", "LSX emu", "achievement_watcher", effectiveIdForSave);
+        items.Add(CreateShortcutPlanItem(EnablerTarget.EaOrigin, Path.GetFileNameWithoutExtension(executable),
+            executable, destination, iconPath: executable));
         notes.Add($"anadius EA/Origin emulator deployed to '{destination}' ({dllName} + anadius.cfg). Save folder: '{saveFolder}'.");
     }
 
@@ -1953,7 +2686,7 @@ public sealed class AchievementEnablerService
         var contentName = !string.IsNullOrWhiteSpace(catalog?.DisplayName) ? catalog.DisplayName : gameName;
         var achievementsSet = !string.IsNullOrWhiteSpace(catalog?.AchievementsSetId)
             ? catalog.AchievementsSetId
-            : (!string.IsNullOrWhiteSpace(contentId) && contentId != "0" ? contentId : "PASTE_ACHIEVEMENT_SET_ID_HERE");
+            : (!string.IsNullOrWhiteSpace(contentId) && contentId != "0" ? contentId : null);
 
         effectiveSteamId = !string.IsNullOrWhiteSpace(steamAppId) ? steamAppId : catalog?.SteamAppId;
 
@@ -2026,7 +2759,8 @@ public sealed class AchievementEnablerService
             var newAchBlock = new StringBuilder();
             newAchBlock.AppendLine("    \"Achievements\"");
             newAchBlock.AppendLine("    {");
-            newAchBlock.AppendLine($"        \"AchievementsSet\"  \"{achievementsSet}\"");
+            if (!string.IsNullOrWhiteSpace(achievementsSet))
+                newAchBlock.AppendLine($"        \"AchievementsSet\"  \"{achievementsSet}\"");
             if (achievementLines.Length > 0)
             {
                 newAchBlock.Append(achievementLines);
@@ -2060,7 +2794,6 @@ public sealed class AchievementEnablerService
         sb.AppendLine($"        \"ContentId\"  \"{contentId}\"");
         if (hasDenuvo)
         {
-            sb.AppendLine("        \"DenuvoToken\"  \"PASTE_A_VALID_DENUVO_TOKEN_HERE\"");
             sb.AppendLine($"        \"DenuvoExeHash\"  \"{exeHash}\"");
             sb.AppendLine($"        \"DenuvoDllHash\"  \"{dllHash}\"");
         }
@@ -2092,20 +2825,10 @@ public sealed class AchievementEnablerService
         sb.AppendLine("        }");
         sb.AppendLine("    }");
         sb.AppendLine();
-        sb.AppendLine("    \"Entitlements\"");
-        sb.AppendLine("    {");
-        sb.AppendLine("        \"PUT_ORIGIN_DLC_ID_HERE\"");
-        sb.AppendLine("        {");
-        sb.AppendLine("            \"Group\"  \"GAME_GROUP_NAME\"");
-        sb.AppendLine("            \"Version\"  \"0\"");
-        sb.AppendLine("            \"Type\"  \"DEFAULT\"");
-        sb.AppendLine("            \"EntitlementTag\"  \"THIS_IS_WHAT_MAKES_THE_DLCS_WORK\"");
-        sb.AppendLine("        }");
-        sb.AppendLine("    }");
-        sb.AppendLine();
         sb.AppendLine("    \"Achievements\"");
         sb.AppendLine("    {");
-        sb.AppendLine($"        \"AchievementsSet\"  \"{achievementsSet}\"");
+        if (!string.IsNullOrWhiteSpace(achievementsSet))
+            sb.AppendLine($"        \"AchievementsSet\"  \"{achievementsSet}\"");
         if (achievementLines.Length > 0)
         {
             sb.Append(achievementLines);
@@ -2212,6 +2935,62 @@ public sealed class AchievementEnablerService
     private static EnablerPlanItem TextItem(string destination, string text, string description) =>
         new("write", destination, null, Utf8WithoutBom.GetBytes(text), description);
 
+    private EnablerPlanItem CreateShortcutPlanItem(EnablerTarget target, string gameName, string targetPath,
+        string workingDirectory, string? arguments = null, string? iconPath = null)
+    {
+        var shortTarget = target switch
+        {
+            EnablerTarget.SteamEmulator => "Steam Goldberg",
+            EnablerTarget.SteamColdClient => "Steam ColdClient",
+            EnablerTarget.SteamColdLoaderWithRegularEmulator => "Steam ColdLoader",
+            EnablerTarget.UplayR1 => "Ubisoft R1",
+            EnablerTarget.UplayR2 => "Ubisoft R2",
+            EnablerTarget.UplayLumaPlay => "LumaPlay",
+            EnablerTarget.EpicEmulator => "Epic Nemirtingas",
+            EnablerTarget.GogUniverseLan => "GOG UniverseLAN",
+            EnablerTarget.EaOrigin => "EA Origin",
+            _ => target.ToString()
+        };
+        var safeGameName = SanitizeFileName(gameName);
+        var stem = $"{safeGameName} - {shortTarget}";
+        var destination = Path.Combine(_desktopDirectory, stem + ".lnk");
+        var suffix = 2;
+        while (File.Exists(destination) && !string.Equals(ReadShortcutTarget(destination), Path.GetFullPath(targetPath), StringComparison.OrdinalIgnoreCase))
+            destination = Path.Combine(_desktopDirectory, $"{stem} ({suffix++}).lnk");
+
+        var payload = new ShortcutPayload(
+            Path.GetFullPath(targetPath), arguments ?? string.Empty, Path.GetFullPath(workingDirectory),
+            !string.IsNullOrWhiteSpace(iconPath) ? Path.GetFullPath(iconPath) : Path.GetFullPath(targetPath));
+        return new EnablerPlanItem("shortcut", destination, null,
+            JsonSerializer.SerializeToUtf8Bytes(payload, JsonOptions),
+            $"Create desktop shortcut for {gameName} using {shortTarget}");
+    }
+
+    private static string SanitizeFileName(string name)
+    {
+        var invalid = Path.GetInvalidFileNameChars();
+        var safe = new string(name.Select(character => invalid.Contains(character) ? '_' : character).ToArray()).Trim();
+        return string.IsNullOrWhiteSpace(safe) ? "Game" : safe;
+    }
+
+    private static string? ReadShortcutTarget(string shortcutPath)
+    {
+        if (!OperatingSystem.IsWindows() || !File.Exists(shortcutPath)) return null;
+        try
+        {
+            var shellType = Type.GetTypeFromProgID("WScript.Shell");
+            if (shellType is null) return null;
+            dynamic shell = Activator.CreateInstance(shellType)!;
+            dynamic shortcut = shell.CreateShortcut(shortcutPath);
+            string? path = shortcut.TargetPath as string;
+            return string.IsNullOrWhiteSpace(path) ? null : Path.GetFullPath(path);
+        }
+        catch { return null; }
+    }
+
+    private sealed record ShortcutPayload(string TargetPath, string Arguments, string WorkingDirectory, string IconPath);
+    private sealed record JokerWatchPayload(string AppId, string Executable, string ProcessName, string Arguments, bool PatchArguments);
+
     private static EnablerPlanItem CopyItem(string destination, string source, string description) =>
         new("copy", destination, source, null, description);
 
@@ -2252,7 +3031,7 @@ public sealed class AchievementEnablerService
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Security.SecurityException) { }
         }
 
-        var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        var appData = _applicationDataRoot;
         var outputDirectories = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             Path.Combine(gameDirectory, "generate_emu_config", "output", gameId),
@@ -2282,8 +3061,8 @@ public sealed class AchievementEnablerService
     private HashSet<string> FindGeneratorRoots()
     {
         try { EmbeddedGeneratorRuntime.EnsureReady(); } catch { }
-        var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var appData = _applicationDataRoot;
+        var localAppData = _localAppDataRoot;
         var roots = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             EmbeddedGeneratorRuntime.RootPath,
@@ -2321,13 +3100,14 @@ public sealed class AchievementEnablerService
         return File.Exists(candidate) ? candidate : null;
     }
 
-    private static byte[]? BuildUplaySchema(string achievementFile, out string prefix)
+    private static byte[]? BuildUplaySchema(string achievementFile, string percentagesPath, out string prefix)
     {
         prefix = string.Empty;
         try
         {
             using var document = JsonDocument.Parse(File.ReadAllBytes(achievementFile));
             if (document.RootElement.ValueKind != JsonValueKind.Array) return null;
+            var percentagesAvailable = TryReadPercentageMap(percentagesPath, out var percentages);
             var schema = new JsonObject();
             foreach (var achievement in document.RootElement.EnumerateArray())
             {
@@ -2338,12 +3118,15 @@ public sealed class AchievementEnablerService
                 if (string.IsNullOrEmpty(prefix)) prefix = match.Groups[1].Value + "_";
                 if (!int.TryParse(match.Groups[2].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var numericId)) continue;
                 var key = prefix + numericId.ToString(CultureInfo.InvariantCulture);
-                schema[key] = new JsonObject
+                var schemaEntry = new JsonObject
                 {
                     ["displayName"] = ReadLocalizedText(achievement, "displayName"),
                     ["description"] = ReadLocalizedText(achievement, "description"),
                     ["earned"] = 0
                 };
+                if (percentagesAvailable && percentages.TryGetValue(name, out var percentage))
+                    schemaEntry["unlock_percentage"] = percentage;
+                schema[key] = schemaEntry;
             }
             return schema.Count == 0 ? null : JsonSerializer.SerializeToUtf8Bytes(schema, JsonOptions);
         }
@@ -2701,7 +3484,7 @@ public sealed class AchievementEnablerService
             }
 
             var backup = BackupExistingFile(fullDestination);
-            File.Move(temporary, fullDestination, overwrite: true);
+            AtomicReplacePrepared(temporary, fullDestination);
             return backup;
         }
         finally
@@ -2722,6 +3505,7 @@ public sealed class AchievementEnablerService
         var roots = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             _adaptersRoot,
+            _metadataRoot,
             plan.Detection.GameDirectory,
             // Embedded runtime extraction directories under %LOCALAPPDATA%\AchievementSync\tools.
             // Plan items copy bundled emulator binaries and templates into the selected game folder,
@@ -2774,6 +3558,45 @@ public sealed class AchievementEnablerService
             EnsureNoChildReparsePoint(destRoot, item.Destination);
             return;
         }
+        if (item.Kind.Equals("rename", StringComparison.OrdinalIgnoreCase))
+        {
+            if (string.IsNullOrWhiteSpace(item.Source))
+                throw new InvalidOperationException("The plan contains a rename without a source file.");
+            var renameSourceRoot = AllowedRootFor(plan, item.Source);
+            EnsureNoChildReparsePoint(renameSourceRoot, item.Source);
+            EnsureNoChildReparsePoint(destRoot, item.Destination);
+            return;
+        }
+        if (item.Kind.Equals("shortcut", StringComparison.OrdinalIgnoreCase))
+        {
+            if (item.Content is null) throw new InvalidOperationException("The plan contains a shortcut without settings.");
+            var payload = JsonSerializer.Deserialize<ShortcutPayload>(item.Content)
+                ?? throw new InvalidDataException("The shortcut settings are invalid.");
+            var gameRoot = Path.GetFullPath(plan.Detection.GameDirectory);
+            if (!IsPathWithin(gameRoot, payload.TargetPath)
+                || !IsPathWithin(gameRoot, payload.WorkingDirectory)
+                || !IsPathWithin(gameRoot, payload.IconPath))
+                throw new InvalidOperationException("The shortcut points outside the selected game folder.");
+            var targetWillBeCreated = plan.Items.Any(candidate =>
+                !ReferenceEquals(candidate, item)
+                && string.Equals(Path.GetFullPath(candidate.Destination), Path.GetFullPath(payload.TargetPath), StringComparison.OrdinalIgnoreCase)
+                && candidate.Kind is "write" or "copy" or "shortcut" or "lumaplay-wrapper");
+            if (!File.Exists(payload.TargetPath) && !targetWillBeCreated)
+                throw new FileNotFoundException("The shortcut target does not exist.", payload.TargetPath);
+            EnsureNoChildReparsePoint(destRoot, item.Destination);
+            return;
+        }
+        if (item.Kind.Equals("joker-watch", StringComparison.OrdinalIgnoreCase))
+        {
+            if (item.Content is null) throw new InvalidOperationException("The plan contains a Jokerverse watcher without settings.");
+            var watcher = JsonSerializer.Deserialize<JokerWatchPayload>(item.Content)
+                ?? throw new InvalidDataException("The Jokerverse watcher settings are invalid.");
+            if (!SafeGameId.IsMatch(watcher.AppId) || !IsPathWithin(plan.Detection.GameDirectory, watcher.Executable)
+                || !File.Exists(watcher.Executable))
+                throw new InvalidOperationException("The Jokerverse watcher points to an invalid AppID or an executable outside the selected game folder.");
+            EnsureNoChildReparsePoint(destRoot, item.Destination);
+            return;
+        }
         if (!item.Kind.Equals("copy", StringComparison.OrdinalIgnoreCase)
             && !item.Kind.Equals("lumaplay-wrapper", StringComparison.OrdinalIgnoreCase)) return;
         if (item.Source is null) throw new InvalidOperationException("The plan contains a copy without a source file.");
@@ -2783,10 +3606,12 @@ public sealed class AchievementEnablerService
         EnsureNoChildReparsePoint(sourceRoot, item.Source);
     }
 
-    private static string AllowedRootFor(EnablerPlan plan, string destination)
+    private string AllowedRootFor(EnablerPlan plan, string destination)
     {
         var gameRoot = Path.GetFullPath(plan.Detection.GameDirectory);
         if (IsPathWithin(gameRoot, destination)) return gameRoot;
+
+        if (IsPathWithin(_desktopDirectory, destination)) return _desktopDirectory;
 
         if (!string.IsNullOrWhiteSpace(plan.Detection.Executable) &&
             Path.GetDirectoryName(Path.GetFullPath(plan.Detection.Executable)) is { } exeDir &&
@@ -2796,8 +3621,12 @@ public sealed class AchievementEnablerService
         }
 
         // UniverseLAN configuration and save data are placed under %LOCALAPPDATA%\UniverseLAN
-        var universeLanRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "UniverseLAN");
-        if (IsPathWithin(universeLanRoot, destination)) return universeLanRoot;
+        if (IsPathWithin(_universeLanDataRoot, destination)) return _universeLanDataRoot;
+
+        var jokerverseRoot = Path.Combine(_applicationDataRoot, "Achievements");
+        if (IsPathWithin(jokerverseRoot, destination)) return jokerverseRoot;
+        var watcherRoot = Path.Combine(_applicationDataRoot, "Achievement Watcher", "steam_cache", "schema");
+        if (IsPathWithin(watcherRoot, destination)) return watcherRoot;
 
         throw new InvalidOperationException("The plan contains a destination outside the selected game or emulator folder.");
     }
@@ -2814,6 +3643,8 @@ public sealed class AchievementEnablerService
     {
         var fullRoot = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         var fullDestination = Path.GetFullPath(destination);
+        if (Directory.Exists(fullRoot) && (File.GetAttributes(fullRoot) & FileAttributes.ReparsePoint) != 0)
+            throw new InvalidOperationException("The allowed root folder is a symbolic link or junction.");
         var parent = Path.GetDirectoryName(fullDestination) ?? throw new InvalidOperationException("The destination has no parent folder.");
         if (!IsPathWithin(fullRoot, parent))
             throw new InvalidOperationException("The destination parent is outside the allowed folder.");
@@ -2829,6 +3660,8 @@ public sealed class AchievementEnablerService
                     throw new InvalidOperationException("A destination folder is a symbolic link or junction.");
             }
         }
+        if (File.Exists(fullDestination) && (File.GetAttributes(fullDestination) & FileAttributes.ReparsePoint) != 0)
+            throw new InvalidOperationException("The destination file is a symbolic link or junction.");
     }
 
     private static string? BackupExistingFile(string destination)
@@ -2850,6 +3683,7 @@ public sealed class AchievementEnablerService
         EnablerTarget.SteamColdClient => "Steam ColdClient (standalone launcher + generated catalog)",
         EnablerTarget.UplayR2 => "Ubisoft Connect R2 emulator",
         EnablerTarget.UplayR1 => "Ubisoft Connect R1 emulator",
+        EnablerTarget.UplayLumaPlay => "Ubisoft LumaPlay",
         EnablerTarget.EpicEmulator => "Epic Games (Nemirtingas emulator)",
         EnablerTarget.GogUniverseLan => "GOG (UniverseLAN)",
         EnablerTarget.EaOrigin => "EA / Origin emulator",

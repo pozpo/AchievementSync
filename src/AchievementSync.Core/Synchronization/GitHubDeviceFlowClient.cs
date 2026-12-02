@@ -24,7 +24,9 @@ public sealed class GitHubDeviceFlowClient
         using var request = CreateFormRequest(DeviceCodeEndpoint, new Dictionary<string, string>
         {
             ["client_id"] = clientId,
-            ["scope"] = "repo"
+            // The sync target is always a public repository. The broad `repo` scope also grants
+            // access to private repositories and is not needed for achievement and save writes.
+            ["scope"] = "public_repo"
         });
         using var response = await _httpClient.SendAsync(request, cancellationToken);
         using var json = await ReadJsonAsync(response, cancellationToken);

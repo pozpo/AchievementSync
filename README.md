@@ -19,7 +19,7 @@
 
 **AchievementSync** discovers your local achievement files across emulators and game launchers, pops up customizable unlock toasts and playtime banners, backs up your game saves, and syncs your Steam AppID progress directly to your own public **Achievement Viewer** web hub.
 
-> **Start here first!** Before syncing to GitHub, follow **[Roschach96’s Achievement Viewer guide](https://github.com/Roschach96/achievement-viewer)** to fork and create your own public web hub (see [Step 1](#1-create-your-achievement-viewer-hub-required-for-sync)). AchievementSync uploads your progress to that hub — it does not host the website for you.
+> **Start here first!** Open **Sync activity**, choose **Sign in with GitHub**, and authorize AchievementSync with your own GitHub account. The app checks for your public `achievement-viewer` repository, creates a fork when needed, and prepares the `user` data branch. If GitHub does not allow a step automatically, the app opens the official [Achievement Viewer fork page](https://github.com/Roschach96/achievement-viewer/fork) and explains how to continue.
 
 ---
 
@@ -39,39 +39,29 @@
 
 ## 🚀 Quick Start
 
-### 1. Create your Achievement Viewer hub (Required for Sync)
-
-AchievementSync pushes your progress to your personal fork of **[Roschach96/achievement-viewer](https://github.com/Roschach96/achievement-viewer)**. Follow Roschach96's setup guide there:
-
-1. Open **[Roschach96/achievement-viewer](https://github.com/Roschach96/achievement-viewer)** and click **Fork** to copy it to your GitHub account.
-2. In your fork, go to **Settings → Pages**, choose **Deploy from a branch**, select `main` and `/ (root)`, then click **Save**.
-3. Create a branch named `user` (the website runs from `main`; AchievementSync pushes your achievement data to `user`).
-4. Once GitHub Pages finishes deploying, your hub will be live at `https://<your-username>.github.io/achievement-viewer/`.
-
-Want to see how it looks? Check out Roschach96's live hub: **[https://roschach96.github.io/achievement-viewer/](https://roschach96.github.io/achievement-viewer/)**.
-
-### 2. Download and run AchievementSync
+### 1. Download and run AchievementSync
 
 1. Download `AchievementSync.exe` (or extract the Windows x64 ZIP) from the **[Releases](https://github.com/pozpo/AchievementSync/releases/latest)** page.
 2. Put `AchievementSync.exe` in its own folder (for example `C:\Games\AchievementSync\`) and double-click to launch.
 3. No extra installation or separate `.NET` runtime is needed — everything is bundled in the single portable `.exe`.
 
-### 3. Scan your games and folders
+### 2. Scan your games and folders
 
 - Open **Settings** to toggle built-in achievement locations or add custom folders.
 - Open **Platforms** to configure local platform roots (or enter your RetroAchievements username & API key) and click **Scan platform**.
 - Non-Steam platform snapshots are stored locally; GitHub sync exports numeric Steam AppID progress.
 
-### 4. Connect GitHub in Sync activity
+### 3. Connect GitHub in Sync activity
 
-1. Go to **Sync activity** and sign in with **Sign in with OAuth** or a classic Personal Access Token (`public_repo` scope).
-2. Enter your GitHub **Owner**, **Repository** (your `achievement-viewer` fork), and **Branch** (`user`).
-3. Click **Build preview** to inspect every file before pushing, then click **Push reviewed changes**.
+1. Go to **Sync activity** and choose **Sign in with GitHub**. OAuth requests `public_repo` access and stores your token in Windows Credential Manager. You can also connect a fine-grained token with public-repository Contents read/write access. To let setup create a fork automatically, add Repository creation write permission; Pages configuration needs Pages write plus Administration write. Without those setup permissions, the app gives you the browser fork or one-time Pages setup path.
+2. AchievementSync verifies the authenticated GitHub login, checks or forks `<your-username>/achievement-viewer`, and creates `user` from the repository's default branch only when it does not already exist. Existing repositories, user branch history, achievements, and save manifests are preserved.
+3. The app checks GitHub Pages and attempts to enable `main` / root when the credential has the required permission. If Pages setup is not permitted, open the repository's **Settings → Pages**, choose **Deploy from a branch**, select `main` and `/ (root)`, then save. Sync and save backups still work while Pages is being configured.
+4. When the viewer is published, its address is `https://<your-username>.github.io/achievement-viewer/`. Build a preview to review changes, then confirm the sync or backup action.
 
 > [!NOTE]
 > Your `achievement-viewer` repository and synced progress/save files are public if your repo is public. Always review the preview before pushing.
 
-### 5. Use Achievement Enabler (Only for games that need an emulator/adapter)
+### 4. Use Achievement Enabler (Only for games that need an emulator/adapter)
 
 > [!IMPORTANT]
 > **Windows Security Exclusions Required for Achievement Enabler**  
@@ -126,13 +116,16 @@ The local Nemirtingas Epic adapter reads its native `achievements_db.json` defin
 state. A definitions-only file keeps unlock state unknown until the player file provides an explicit flag or
 `unlock_time` value. This remains local emulator support; it does not import account-wide Epic progress.
 
-The current [Achievement Viewer loader](https://github.com/pozpo/achievement-viewer/blob/main/js/GameLoader.js)
-discovers numeric `AppID/<id>/achievements.json` files. Its `user` branch already contains native save backups under
-`AppID/_platforms/Native/...`, but the viewer does not currently load achievement JSON from `_platforms`. AchievementSync
-therefore does not send unmapped achievement JSON to a path the viewer cannot display. Viewer-side discovery of
-`AppID/_platforms/<Platform>/<GameIdentity>/achievements.json` is required before that data can be shown in the hub.
-Verified Steam achievements continue to sync to `AppID/<steamAppID>/achievements.json`; native save backups retain the
-fork's existing `_platforms/Native` folder convention when they have no Steam mapping.
+The upstream [Achievement Viewer repository](https://github.com/Roschach96/achievement-viewer) is an external dependency and is not included in this workspace. Its current `GameLoader.js` discovers numeric `AppID/<id>/achievements.json` files; it does not discover native achievement data under `AppID/_platforms/`. AchievementSync can sync those native exports and save backups into the user's repository, but the upstream website will not display native achievement folders until viewer support is added.
+
+The viewer changes needed to display native data are:
+
+1. Extend `js/GameLoader.js` to enumerate `AppID/_platforms/<platform>/<game-identity>/` folders as well as numeric AppID folders. Use platform plus stable game identity as the internal key so identical IDs or titles on different platforms cannot collide.
+2. Load `game-info.json`, `achievement-definitions.json`, and `achievements.json` as distinct metadata and progress inputs. Keep existing Goldberg/GBE numeric AppID parsing unchanged. Treat absent metadata, empty lists, hidden achievements, incomplete progress, and missing artwork as valid partial data.
+3. Extend `js/GameRenderer.js` and `js/utils.js` to render platform labels, achievement descriptions, icon URLs, earned states, and timestamps from the native folder while preserving the existing Steam page and backup conventions.
+4. Add viewer tests for numeric AppIDs, native identities, missing metadata and artwork, empty data, hidden entries, incomplete progress, and existing viewer data.
+
+Until those upstream changes are made, numeric Steam AppID folders continue to render in the viewer; native platform achievement exports remain stored safely but are not displayed there.
 
 ---
 
@@ -143,7 +136,7 @@ fork's existing `_platforms/Native` folder convention when they have no Steam ma
 ```powershell
 dotnet restore AchievementSync.sln
 dotnet build AchievementSync.sln --configuration Release
-dotnet test tests/AchievementSync.SmokeTests/AchievementSync.SmokeTests.csproj --configuration Release
+dotnet run --project tests/AchievementSync.SmokeTests/AchievementSync.SmokeTests.csproj --configuration Release
 ```
 
 To publish the self-contained Windows x64 app as one executable (no runtime installation or script sidecars required):

@@ -158,10 +158,10 @@ static class AutomaticWorkflowChecks
         var syncStart = viewModelSource.IndexOf("private async Task SyncUnlockedGameAsync", StringComparison.Ordinal);
         var syncEnd = viewModelSource.IndexOf("private async Task SyncAllMetadataAsync", StringComparison.Ordinal);
         var syncBody = syncStart >= 0 && syncEnd > syncStart ? viewModelSource[syncStart..syncEnd] : string.Empty;
-        check(syncBody.Contains("BuildGitHubAchievementExportsAsync(onlyAppId: appId)", StringComparison.Ordinal)
+        check(syncBody.Contains("BuildGitHubAchievementExportsAsync(operationToken, onlyAppId: appId)", StringComparison.Ordinal)
             && !syncBody.Contains("MetadataAchievementExportPlanner.Build(", StringComparison.Ordinal)
             && syncBody.Contains("Choose a repository owned by the connected GitHub account.", StringComparison.Ordinal)
-            && syncBody.Contains("ReadGitHubTokenAsync()", StringComparison.Ordinal)
+            && syncBody.Contains("ReadGitHubTokenAsync(operationToken)", StringComparison.Ordinal)
             && viewModelSource.Contains("if (!_settings.AutoSyncAfterUnlock) return;", StringComparison.Ordinal),
             "SyncUnlockedGameAsync uses the multi-platform exporter and keeps opt-in, token and repository-owner checks");
     }

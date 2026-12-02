@@ -20,8 +20,12 @@ using AchievementSync.Core.Enabler;
 using AchievementSync.Desktop.Services;
 using AchievementSync.Desktop.ViewModels;
 
-var tempRoot = Path.Combine(Path.GetTempPath(), "AchievementSync-smoke-" + Guid.NewGuid().ToString("N"));
+var tempRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "AchievementSync-smoke-" + Guid.NewGuid().ToString("N"));
 Directory.CreateDirectory(tempRoot);
+var previousLocalAppData = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+var previousAppData = Environment.GetEnvironmentVariable("APPDATA");
+Environment.SetEnvironmentVariable("LOCALAPPDATA", Path.Combine(tempRoot, "profile", "Local"));
+Environment.SetEnvironmentVariable("APPDATA", Path.Combine(tempRoot, "profile", "Roaming"));
 DirectoryInfo? repositoryRoot = new(AppContext.BaseDirectory);
 while (repositoryRoot is not null
     && !File.Exists(Path.Combine(repositoryRoot.FullName, "src", "AchievementSync.Desktop", "GameDetailsWindow.xaml")))
@@ -497,8 +501,11 @@ try
     var newSettings = new AppSettings();
     Check(!newSettings.AutoBackupSavesAfterPlaytime && !newSettings.AutoSyncAfterUnlock && newSettings.GitHubBranch == "user",
         "automatic uploads are opt-in and the compatible viewer branch is the default");
-    Check(newSettings.GitHubOwner == "pozpo" && newSettings.GitHubRepository == "achievement-viewer",
-        "GitHub backup defaults to pozpo/achievement-viewer while remaining configurable");
+    Check(newSettings.GitHubOwner.Length == 0 && newSettings.GitHubRepository == "achievement-viewer",
+        "GitHub repository owner stays unset until a user authenticates; the repository name remains configurable");
+    var desktopProjectFile = File.ReadAllText(Path.Combine(repositoryRoot.FullName, "src", "AchievementSync.Desktop", "AchievementSync.Desktop.csproj"));
+    Check(desktopProjectFile.Contains("<AchievementSyncGitHubClientId>Ov23liJMW4F1dg3IaWAd</AchievementSyncGitHubClientId>", StringComparison.Ordinal),
+        "the distributed desktop build always embeds the preserved public GitHub OAuth Client ID");
 
     var devicePoll = 0;
     var requestedIntervals = new List<int>();
@@ -507,7 +514,7 @@ try
         if (request.RequestUri!.AbsolutePath.EndsWith("/device/code", StringComparison.Ordinal))
         {
             var form = await request.Content!.ReadAsStringAsync(cancellationToken);
-            if (!form.Contains("scope=repo", StringComparison.Ordinal)) throw new InvalidOperationException("Expected repo scope for OAuth uploads.");
+            if (!form.Contains("scope=public_repo", StringComparison.Ordinal)) throw new InvalidOperationException("Expected least-privilege public_repo scope for OAuth uploads.");
             return JsonResponse("""{"device_code":"synthetic-device-code","user_code":"ABCD-EFGH","verification_uri":"https://github.com/login/device","expires_in":600,"interval":2}""");
         }
 
@@ -516,7 +523,7 @@ try
         {
             1 => JsonResponse("""{"error":"authorization_pending"}"""),
             2 => JsonResponse("""{"error":"slow_down"}"""),
-            _ => JsonResponse("""{"access_token":"gho_synthetic","token_type":"bearer","scope":"repo","expires_in":28800,"refresh_token":"synthetic-refresh","refresh_token_expires_in":15897600}""")
+            _ => JsonResponse("""{"access_token":"gho_synthetic","token_type":"bearer","scope":"public_repo","expires_in":28800,"refresh_token":"synthetic-refresh","refresh_token_expires_in":15897600}""")
         };
     })))
     {
@@ -541,7 +548,7 @@ try
             && form.Contains("client_id=synthetic-client-id", StringComparison.Ordinal)
             && !form.Contains("client_secret", StringComparison.Ordinal),
             "OAuth refresh uses the device-flow grant without a client secret");
-        return JsonResponse("""{"access_token":"gho_rotated","refresh_token":"rotated-refresh","expires_in":28800,"refresh_token_expires_in":15897600,"scope":"repo","token_type":"bearer"}""");
+        return JsonResponse("""{"access_token":"gho_rotated","refresh_token":"rotated-refresh","expires_in":28800,"refresh_token_expires_in":15897600,"scope":"public_repo","token_type":"bearer"}""");
     })))
     {
         var flow = new GitHubDeviceFlowClient(refreshHttp);
@@ -578,13 +585,13 @@ try
     using (var accountHttp = new HttpClient(new TestHttpHandler((_, _) =>
     {
         var response = JsonResponse("""{"login":"pozpo","name":"Test Account","avatar_url":null}""");
-        response.Headers.Add("X-OAuth-Scopes", "repo");
+        response.Headers.Add("X-OAuth-Scopes", "public_repo");
         return Task.FromResult(response);
     })))
     {
         var account = await new GitHubAchievementSyncClient(accountHttp).GetCurrentUserAsync("synthetic-token");
         Check(account.Login == "pozpo" && account.HasPublicRepositoryAccess && account.HasRepositoryWriteAccess,
-            "GitHub account identity and granted repo scope are read from the authenticated response");
+            "GitHub account identity and public_repo write scope are read from the authenticated response");
         var insufficientScopes = new GitHubAccount("pozpo", null, null, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
         Check(!insufficientScopes.HasPublicRepositoryAccess && !insufficientScopes.HasRepositoryWriteAccess,
             "GitHub sign-in cannot proceed without a repository write scope");
@@ -2777,7 +2784,7 @@ try
         "Switch 2 recomp profile\\save files are detected for Ocarina-style ports");
 
     // A clean machine's empty AppID filter enumerates repository manifests and reconstructs original save paths.
-    var restoreRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "GSE Saves", "730");
+    var restoreRoot = Path.Combine(Environment.GetEnvironmentVariable("APPDATA") ?? Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "GSE Saves", "730");
     var remoteManifest = RestorationManifest.Create("730", "json",
         "%APPDATA%\\GSE Saves\\730\\achievements.json", "achievements.json",
         [new ManifestSaveEntry("GSE Saves", "save.dat", "%APPDATA%\\GSE Saves\\730\\remote\\save.dat",
@@ -2935,7 +2942,114 @@ try
     Check(File.Exists(Path.Combine(eaPath, "anadius64.dll")) && File.Exists(Path.Combine(eaPath, "anadius32.dll")), "embedded anadius EA files exist on disk");
 
     // Test plan generation and application for Uplay R1, Uplay R2, Epic, UniverseLAN, EA Origin
-    var enablerService = new AchievementSync.Core.Enabler.AchievementEnablerService();
+    var isolatedUniverseLanRoot = Path.Combine(tempRoot, "isolated-user-data", "UniverseLAN");
+    var enablerService = new AchievementSync.Core.Enabler.AchievementEnablerService(
+        universeLanDataRoot: isolatedUniverseLanRoot,
+        localAppDataRoot: Path.Combine(tempRoot, "profile", "Local"),
+        applicationDataRoot: Path.Combine(tempRoot, "profile", "Roaming"),
+        desktopDirectory: Path.Combine(tempRoot, "Desktop"));
+
+    var regularGameRoot = Path.Combine(tempRoot, "Steam Goldberg Regular");
+    Directory.CreateDirectory(regularGameRoot);
+    var regularGameExe = Path.Combine(regularGameRoot, "Regular Game.exe");
+    File.Copy(Path.Combine(gogPath, "UniverseLANServer64.exe"), regularGameExe);
+    File.WriteAllText(Path.Combine(regularGameRoot, "steam_api64.dll"), "original Steam API fixture");
+    var regularOutput = Path.Combine(regularGameRoot, "generate_emu_config", "output", "480", "steam_settings");
+    Directory.CreateDirectory(regularOutput);
+    File.WriteAllText(Path.Combine(regularOutput, "achievements.json"), "{\"ACH_SAMPLE\":{\"earned\":false,\"name\":\"Sample\"}}");
+    File.WriteAllText(Path.Combine(regularOutput, "configs.app.ini"), "[app::general]\nappid=480\n");
+    File.WriteAllText(Path.Combine(regularGameRoot, "480_manifest.txt"), """
+        "480"
+        {
+          "launch"
+          {
+            "0"
+            {
+              "config"
+              {
+                "oslist" "windows"
+              }
+              "arguments" "-fixture-launch"
+            }
+          }
+        }
+        """);
+    var regularDetection = await enablerService.DetectAsync(regularGameRoot, regularGameExe);
+    var regularPlan = enablerService.BuildPlan(regularDetection, EnablerTarget.SteamEmulator, gameIdOverride: "480");
+    Check(regularPlan.Blockers.Count == 0
+        && regularPlan.Items.Any(item => item.Destination == Path.Combine(regularGameRoot, "steam_api64.dll")
+            && item.Source is not null && Path.GetFileName(item.Source) == "steam_api64.dll")
+        && regularPlan.Items.Any(item => item.Destination.EndsWith(Path.Combine("steam_settings", "achievements.json"), StringComparison.OrdinalIgnoreCase))
+        && regularPlan.Items.Any(item => item.Kind == "shortcut"),
+        "Goldberg regular plan includes the architecture-matched runtime, achievement catalog and game shortcut");
+    var regularApply = enablerService.Apply(regularPlan);
+    Check(regularApply.Status is EnablerApplyStatus.Succeeded or EnablerApplyStatus.CompletedWithWarnings
+        && File.Exists(Path.Combine(regularGameRoot, "steam_api64.dll.achievementsync-backup"))
+        && File.Exists(Path.Combine(regularGameRoot, "steam_settings", "achievements.json")),
+        "Goldberg regular apply backs up the original DLL and installs its generated achievement catalog");
+
+    // Failed multi-file application must roll back earlier writes; cancellation before apply is explicit.
+    var rollbackGame = Path.Combine(tempRoot, "Rollback Fixture");
+    Directory.CreateDirectory(rollbackGame);
+    var rollbackDetection = new EnablerDetection(rollbackGame, null, "480", EnablerTarget.SteamEmulator,
+        [], rollbackGame, [], false);
+    var rollbackPath = Path.Combine(rollbackGame, "generated.ini");
+    var failedCopyDestination = Path.Combine(rollbackGame, "runtime.dll");
+    var rollbackPlan = new EnablerPlan(rollbackDetection, EnablerTarget.SteamEmulator, "480",
+        [new EnablerPlanItem("write", rollbackPath, null, Encoding.UTF8.GetBytes("[test]\nvalue=1\n"), "Write first configuration"),
+         new EnablerPlanItem("copy", failedCopyDestination, Path.Combine(rollbackGame, "missing-source.dll"), null, "Copy missing required runtime")],
+        [], [], []);
+    var rollbackResult = enablerService.Apply(rollbackPlan);
+    Check(rollbackResult.Status == EnablerApplyStatus.RolledBack && !File.Exists(rollbackPath)
+        && rollbackResult.FilesFailed == 1,
+        "apply stops on a failed required file and rolls earlier writes back");
+    using (var canceledApply = new CancellationTokenSource())
+    {
+        canceledApply.Cancel();
+        var canceledResult = enablerService.Apply(rollbackPlan, canceledApply.Token);
+        Check(canceledResult.Status == EnablerApplyStatus.RolledBack && !File.Exists(rollbackPath),
+            "canceling before apply begins leaves the game fixture unchanged");
+    }
+
+    var failedEaRoot = Path.Combine(tempRoot, "EA Patch Failure");
+    Directory.CreateDirectory(failedEaRoot);
+    var failedEaExe = Path.Combine(failedEaRoot, "Game.exe");
+    File.Copy(Path.Combine(gogPath, "UniverseLANServer64.exe"), failedEaExe);
+    var originalEaBytes = File.ReadAllBytes(failedEaExe);
+    var failedEaDetection = new EnablerDetection(failedEaRoot, failedEaExe, "480", EnablerTarget.EaOrigin,
+        [], failedEaRoot, [], false);
+    var failedEaPatchPlan = new EnablerPlan(failedEaDetection, EnablerTarget.EaOrigin, "480",
+        [new EnablerPlanItem("patch-ea-exe", failedEaExe, Path.Combine(failedEaRoot, "missing-original.exe"), null, "Patch selected EA executable")],
+        [], [], []);
+    var failedEaPatchResult = enablerService.Apply(failedEaPatchPlan);
+    Check(failedEaPatchResult.Status == EnablerApplyStatus.Failed
+        && File.ReadAllBytes(failedEaExe).SequenceEqual(originalEaBytes),
+        "failed EA PE patch leaves the original executable at its normal path byte-for-byte");
+
+    var nestedGameRoot = Path.Combine(tempRoot, "Nested Game Root");
+    var nestedLoaderDirectory = Path.Combine(nestedGameRoot, "Binaries", "Win64");
+    Directory.CreateDirectory(nestedLoaderDirectory);
+    var nestedGameExe = Path.Combine(nestedGameRoot, "Nested Game.exe");
+    File.Copy(Path.Combine(gogPath, "UniverseLANServer64.exe"), nestedGameExe);
+    File.WriteAllText(Path.Combine(nestedLoaderDirectory, "steam_api64.dll"), "nested API marker");
+    var nestedDetection = await enablerService.DetectAsync(nestedGameRoot, nestedGameExe);
+    Check(nestedDetection.GameDirectory == Path.GetFullPath(nestedGameRoot)
+        && nestedDetection.LoaderDirectory == Path.GetFullPath(nestedLoaderDirectory),
+        "nested platform DLL detection preserves the selected game root and reports its loader folder separately");
+
+    var ambiguousGameRoot = Path.Combine(tempRoot, "Ambiguous Steam Epic");
+    Directory.CreateDirectory(ambiguousGameRoot);
+    File.WriteAllText(Path.Combine(ambiguousGameRoot, "steam_api64.dll"), "Steam marker");
+    File.WriteAllText(Path.Combine(ambiguousGameRoot, "EOSSDK-Win64-Shipping.dll"), "Epic marker");
+    File.Copy(Path.Combine(gogPath, "UniverseLANServer64.exe"), Path.Combine(ambiguousGameRoot, "Game.exe"));
+    var ambiguousDetection = await enablerService.DetectAsync(ambiguousGameRoot);
+    var ambiguousPlan = enablerService.BuildPlan(ambiguousDetection, EnablerTarget.SteamEmulator, gameIdOverride: "480");
+    var confirmedAmbiguousPlan = enablerService.BuildPlan(ambiguousDetection, EnablerTarget.SteamEmulator,
+        gameIdOverride: "480", targetSelectionConfirmed: true);
+    Check(ambiguousDetection.RequiresTargetSelection
+        && ambiguousPlan.Blockers.Any(message => message.Contains("choose the target explicitly", StringComparison.OrdinalIgnoreCase))
+        && !confirmedAmbiguousPlan.Blockers.Any(message => message.Contains("choose the target explicitly", StringComparison.OrdinalIgnoreCase)),
+        "multiple Steam and Epic markers require an explicit emulator choice before planning");
 
     // 1. Uplay R2 Plan & Apply
     var mockUplayR2Game = Path.Combine(tempRoot, "MockUplayR2Game");
@@ -2969,7 +3083,7 @@ try
     File.WriteAllText(Path.Combine(mockEpicGame, "Game.exe"), "fake-exe");
     var epicDetect = await enablerService.DetectAsync(mockEpicGame);
     Check(epicDetect.SuggestedTarget == AchievementSync.Core.Enabler.EnablerTarget.EpicEmulator, "Epic game detected correctly");
-    var epicPlan = enablerService.BuildPlan(epicDetect, AchievementSync.Core.Enabler.EnablerTarget.EpicEmulator, gameIdOverride: "my-epic-namespace");
+    var epicPlan = enablerService.BuildPlan(epicDetect, AchievementSync.Core.Enabler.EnablerTarget.EpicEmulator, gameIdOverride: "abcdef1234567890abcdef1234567890");
     Check(epicPlan.Blockers.Count == 0, "Epic plan has zero blockers");
     Check(epicPlan.Items.Any(i => i.Destination.Contains("nepice_settings")), "Epic plan configures nepice_settings");
     var epicApply = enablerService.Apply(epicPlan);
@@ -2979,7 +3093,7 @@ try
     // 4. GOG UniverseLAN Plan & Apply
     var mockGogGame = Path.Combine(tempRoot, "MockGogGame");
     Directory.CreateDirectory(mockGogGame);
-    File.WriteAllText(Path.Combine(mockGogGame, "Galaxy64.dll"), "fake-original-dll");
+    File.Copy(Path.Combine(gogPath, "Galaxy64.dll"), Path.Combine(mockGogGame, "Galaxy64.dll"));
     File.WriteAllText(Path.Combine(mockGogGame, "goggame-123456789.info"), "{\"name\":\"Mock GOG Game\"}");
     var gogDetect = await enablerService.DetectAsync(mockGogGame);
     Check(gogDetect.SuggestedTarget == AchievementSync.Core.Enabler.EnablerTarget.GogUniverseLan, "GOG UniverseLAN game detected correctly");
@@ -2994,7 +3108,7 @@ try
     var mockEaGame = Path.Combine(tempRoot, "MockEaGame");
     var installerDir = Path.Combine(mockEaGame, "__Installer");
     Directory.CreateDirectory(installerDir);
-    File.WriteAllText(Path.Combine(mockEaGame, "EAGame.exe"), "fake-exe");
+    File.Copy(Path.Combine(gogPath, "UniverseLANServer64.exe"), Path.Combine(mockEaGame, "EAGame.exe"));
     File.WriteAllText(Path.Combine(installerDir, "installerdata.xml"), "<gameTitles><gameTitle locale=\"en_US\">Mock EA Game</gameTitle></gameTitles><buildMetaData><gameVersion version=\"1.0.0\"/></buildMetaData><contentIDs><contentID>100200</contentID></contentIDs>");
     var eaDetect = await enablerService.DetectAsync(mockEaGame);
     Check(eaDetect.SuggestedTarget == AchievementSync.Core.Enabler.EnablerTarget.EaOrigin, "EA / Origin game detected correctly");
@@ -3017,8 +3131,46 @@ try
     File.WriteAllText(shippingExe, "fake-shipping-exe");
     File.WriteAllText(altExe, "fake-alt-exe");
     File.WriteAllText(Path.Combine(steamThirdPartyDir, "steam_api64.dll"), "fake-steam-api");
+    File.WriteAllText(Path.Combine(mockColdClientGame, "480_manifest.txt"), """
+        "appinfo"
+        {
+          "common"
+          {
+            "launch"
+            {
+              "0"
+              {
+                "config" { "oslist" "windows" }
+                "type" "default"
+                "executable" "Game.exe"
+                "arguments" "-use-launcher --profile \"steam\""
+              }
+              "1"
+              {
+                "config" { "oslist" "linux" }
+                "arguments" "--linux-only"
+              }
+            }
+          }
+        }
+        """);
     Directory.CreateDirectory(Path.Combine(mockColdClientGame, "generate_emu_config", "output", "480", "steam_settings"));
-    File.WriteAllText(Path.Combine(mockColdClientGame, "generate_emu_config", "output", "480", "steam_settings", "achievements.json"), "[]");
+    File.WriteAllText(Path.Combine(mockColdClientGame, "generate_emu_config", "output", "480", "steam_settings", "achievements.json"), """
+        [{"name":"ACH_001","displayName":"First Achievement","description":"Keep this metadata."}]
+        """);
+    var coldClientOutput = Path.Combine(mockColdClientGame, "generate_emu_config", "output", "480");
+    var watcherSchemaSource = Path.Combine(coldClientOutput, "Achievement Watcher", "steam_cache", "schema", "english");
+    Directory.CreateDirectory(watcherSchemaSource);
+    File.WriteAllBytes(Path.Combine(watcherSchemaSource, "UserGameStatsSchema_480.db"), [1, 2, 3]);
+    File.WriteAllBytes(Path.Combine(watcherSchemaSource, "UserGameStatsSchema_123.db"), [4, 5, 6]);
+    var watcherSchemaTarget = Path.Combine(tempRoot, "profile", "Roaming", "Achievement Watcher", "steam_cache", "schema");
+    Directory.CreateDirectory(Path.Combine(watcherSchemaTarget, "english"));
+    Directory.CreateDirectory(Path.Combine(watcherSchemaTarget, "french"));
+    var percentagesCache = Path.Combine(tempRoot, "profile", "Local", "AchievementSync", "metadata", "480", "achievementpercentages.json");
+    Directory.CreateDirectory(Path.GetDirectoryName(percentagesCache)!);
+    File.WriteAllText(percentagesCache, """
+        {"appid":"480","source":"steam-global-achievement-percentages","updatedAt":"2026-01-01T00:00:00Z","achievements":[{"name":"ACH_001","percent":12.5}]}
+        """);
     var ccDetect = await enablerService.DetectAsync(mockColdClientGame);
     Check(string.Equals(ccDetect.Executable, shippingExe, StringComparison.OrdinalIgnoreCase),
         "DetectAsync on folder auto-selects Shipping executable for ColdClient");
@@ -3030,12 +3182,30 @@ try
     var ccIniItem = ccPlan.Items.FirstOrDefault(i => i.Destination.EndsWith("ColdClientLoader.ini", StringComparison.OrdinalIgnoreCase));
     Check(ccIniItem?.Content is not null && System.Text.Encoding.UTF8.GetString(ccIniItem.Content).Contains("MyGame-Win64-Shipping.exe", StringComparison.OrdinalIgnoreCase),
         "ColdClientLoader.ini targets the selected executable");
+    Check(ccIniItem?.Content is not null && System.Text.Encoding.UTF8.GetString(ccIniItem.Content).Contains("-use-launcher --profile \"steam\"", StringComparison.Ordinal),
+        "Steam launch arguments are parsed from the Windows default manifest entry and passed into ColdClient");
+    var ccAchievementItem = ccPlan.Items.FirstOrDefault(item => item.Destination.EndsWith(Path.Combine("steam_settings", "achievements.json"), StringComparison.OrdinalIgnoreCase));
+    var ccAchievementText = ccAchievementItem?.Content is null ? string.Empty : System.Text.Encoding.UTF8.GetString(ccAchievementItem.Content);
+    Check(ccAchievementText.Contains("\"unlock_percentage\": 12.5", StringComparison.Ordinal)
+        && ccAchievementText.Contains("Keep this metadata.", StringComparison.Ordinal)
+        && ccPlan.Items.Any(item => item.Destination.EndsWith(Path.Combine("steam_settings", "achievementpercentages.json"), StringComparison.OrdinalIgnoreCase)),
+        "Steam percentage cache is matched by exact achievement ID and injected without dropping catalog metadata");
+    Check(ccPlan.Items.Any(item => item.Destination == Path.Combine(watcherSchemaTarget, "english", "UserGameStatsSchema_480.db"))
+        && ccPlan.Items.Any(item => item.Destination == Path.Combine(watcherSchemaTarget, "french", "UserGameStatsSchema_480.db"))
+        && !ccPlan.Items.Any(item => item.Destination.EndsWith("UserGameStatsSchema_123.db", StringComparison.OrdinalIgnoreCase)),
+        "Achievement Watcher schema export copies this AppID to existing locale folders only");
     Check(ccPlan.Items.Any(i => i.Destination.EndsWith(Path.Combine("_ColdClient", "version.txt"), StringComparison.OrdinalIgnoreCase)
         && i.Content is not null && System.Text.Encoding.UTF8.GetString(i.Content).Contains("AchievementSync", StringComparison.Ordinal)),
         "ColdClient plan writes a bundled-version marker");
     var ccUserDataItem = ccPlan.Items.FirstOrDefault(i => i.Destination.EndsWith(Path.Combine("_ColdClient", "link_steam_userdata.ps1"), StringComparison.OrdinalIgnoreCase));
     Check(ccUserDataItem?.Content is not null && System.Text.Encoding.UTF8.GetString(ccUserDataItem.Content).Contains("ItemType Junction", StringComparison.Ordinal),
         "ColdClient plan includes a safe Steam userdata junction helper");
+    var ccApply = enablerService.Apply(ccPlan);
+    Check(ccApply.Status is EnablerApplyStatus.Succeeded or EnablerApplyStatus.CompletedWithWarnings
+        && File.Exists(Path.Combine(mockColdClientGame, "_ColdClient", "Launch ColdClient.bat"))
+        && File.Exists(Path.Combine(mockColdClientGame, "_ColdClient", "ColdClientLoader.ini"))
+        && File.Exists(Path.Combine(mockColdClientGame, "_ColdClient", "steam_settings", "achievements.json")),
+        "ColdClient apply installs its launcher, selected executable config and generated achievement catalog");
 
     // 7. Combined ColdLoader plan includes the version.dll proxy and matching runtime
     var mockColdLoaderGame = Path.Combine(tempRoot, "MockColdLoaderGame");
@@ -3056,6 +3226,12 @@ try
         "ColdLoader combined plan places its proxy target and x64 support files beside the game executable");
     Check(clCombinedPlan.Warnings.Any(w => w.Contains("version.dll proxy", StringComparison.OrdinalIgnoreCase)),
         "ColdLoader combined plan explains when the proxy will load");
+    var clApply = enablerService.Apply(clCombinedPlan);
+    Check(clApply.Status is EnablerApplyStatus.Succeeded or EnablerApplyStatus.CompletedWithWarnings
+        && File.Exists(Path.Combine(mockColdLoaderGame, "version.dll"))
+        && File.Exists(Path.Combine(mockColdLoaderGame, "steam_api64.dll.bak"))
+        && File.Exists(Path.Combine(mockColdLoaderGame, "steamclient64.dll")),
+        "ColdLoader plus Goldberg apply backs up the original API DLL and deploys its complete x64 load chain");
     var enablerTargetControl = File.ReadAllText(Path.Combine(repositoryRoot.FullName, "src", "AchievementSync.Desktop", "Controls", "AchievementEnablerControl.xaml.cs"));
     Check(!enablerTargetControl.Contains("new(EnablerTarget.SteamColdLoader,", StringComparison.Ordinal),
         "Achievement Enabler tab no longer offers standalone ColdLoader");
@@ -3077,11 +3253,11 @@ try
     Directory.CreateDirectory(mockGogPreserve);
     var gogExePath = Path.Combine(mockGogPreserve, "GogGame.exe");
     File.Copy(Path.Combine(gogPath, "UniverseLANServer64.exe"), gogExePath);
-    File.WriteAllText(Path.Combine(mockGogPreserve, "Galaxy64.dll"), "fake-galaxy64");
+    File.Copy(Path.Combine(gogPath, "Galaxy64.dll"), Path.Combine(mockGogPreserve, "Galaxy64.dll"));
     File.WriteAllText(Path.Combine(mockGogPreserve, "Galaxy.dll"), "leftover-32bit");
     File.WriteAllText(Path.Combine(mockGogPreserve, "goggame-987654321.info"), "{\"name\":\"Mock Preserve\"}");
     File.WriteAllText(Path.Combine(mockGogPreserve, "steam_appid.txt"), "480");
-    var gogAppDataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "UniverseLAN", "987654321", "UniverseLANData");
+    var gogAppDataDir = Path.Combine(isolatedUniverseLanRoot, "987654321", "UniverseLANData");
     Directory.CreateDirectory(gogAppDataDir);
     var gogAchIni = Path.Combine(gogAppDataDir, "Achievements.ini");
     File.WriteAllText(gogAchIni, "[ACH_BOSS]\nUnlocked = 1\nUnlockTime = 123\n\n[ACH_EXTRA]\nUnlocked = 1\nUnlockTime = 456\n");
@@ -3104,8 +3280,9 @@ try
             && generatedGogText.Contains("Defeat the Boss", StringComparison.Ordinal)
             && generatedGogText.Contains("[ACH_ENDING]", StringComparison.Ordinal),
             "GOG UniverseLAN generates per-game achievement definitions from the selected AppID catalog");
-        Check(gogPreservePlan.Items.Any(i => i.Kind == "delete" && i.Destination.EndsWith("Galaxy.dll", StringComparison.OrdinalIgnoreCase)),
-            "GOG UniverseLAN removes unneeded opposite-architecture 32-bit DLL");
+        Check(!gogPreservePlan.Items.Any(i => i.Kind == "delete" && i.Destination.EndsWith("Galaxy.dll", StringComparison.OrdinalIgnoreCase))
+            && File.Exists(Path.Combine(mockGogPreserve, "Galaxy.dll")),
+            "GOG UniverseLAN preserves opposite-architecture files without scheduling deletion");
         Check(gogPreservePlan.Items.Any(i => i.Destination.EndsWith("_ae_gog_launch.ps1", StringComparison.OrdinalIgnoreCase)),
             "GOG UniverseLAN creates paired server + game launcher script");
         var gogGeneratedAchievements = gogPreservePlan.Items.FirstOrDefault(i =>
@@ -3124,8 +3301,25 @@ try
     }
     finally
     {
-        try { Directory.Delete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "UniverseLAN", "987654321"), recursive: true); } catch { }
+        // The service's external user-data location is injected to a unique temp fixture.
+        // The suite-wide tempRoot cleanup owns this directory; never touch the real profile.
+        Check(File.Exists(gogAchIni)
+            && File.ReadAllText(gogAchIni).Contains("UnlockTime = 123", StringComparison.Ordinal),
+            "GOG planning leaves existing user achievement data untouched");
     }
+
+    var unknownSdkGog = Path.Combine(tempRoot, "GOG Unknown SDK");
+    Directory.CreateDirectory(unknownSdkGog);
+    File.Copy(Path.Combine(gogPath, "UniverseLANServer64.exe"), Path.Combine(unknownSdkGog, "Game.exe"));
+    var unknownSdkGalaxy = Path.Combine(unknownSdkGog, "Galaxy64.dll");
+    File.WriteAllText(unknownSdkGalaxy, "original unversioned Galaxy library");
+    File.WriteAllText(Path.Combine(unknownSdkGog, "goggame-13579.info"), "{} ");
+    var unknownSdkDetection = await enablerService.DetectAsync(unknownSdkGog);
+    var unknownSdkPlan = enablerService.BuildPlan(unknownSdkDetection, EnablerTarget.GogUniverseLan, gameIdOverride: "13579");
+    Check(unknownSdkPlan.Blockers.Any(message => message.Contains("version", StringComparison.OrdinalIgnoreCase))
+        && !unknownSdkPlan.Items.Any(item => item.Destination == unknownSdkGalaxy)
+        && File.ReadAllText(unknownSdkGalaxy) == "original unversioned Galaxy library",
+        "GOG blocks an unknown Galaxy SDK and leaves the original DLL untouched");
 
     // 10. EA real PE patching (OriginExePatcher) + Denuvo SHA-1 hashes + brace-safe anadius.cfg update
     var mockEaRealPe = Path.Combine(tempRoot, "MockEaRealPe");
@@ -3546,13 +3740,43 @@ try
     var uplayGameExe = Path.Combine(mockUplayGameDir, "FarCryGame.exe");
     File.WriteAllText(uplayGameExe, "mock-game-binary");
     File.WriteAllText(Path.Combine(mockUplayGameDir, "uplay_r1_loader64.dll"), "mock-uplay-dll");
-    var enablerServiceInstance = new AchievementEnablerService(null, Path.Combine(tempRoot, "Metadata"));
+    var enablerServiceInstance = new AchievementEnablerService(null, Path.Combine(tempRoot, "Metadata"),
+        Path.Combine(tempRoot, "isolated-user-data", "UniverseLAN"),
+        Path.Combine(tempRoot, "profile", "Local"), Path.Combine(tempRoot, "profile", "Roaming"),
+        Path.Combine(tempRoot, "Desktop"));
     var uplayDetect = await enablerServiceInstance.DetectAsync(mockUplayGameDir);
     Check(uplayDetect.SuggestedTarget == EnablerTarget.UplayLumaPlay || uplayDetect.Evidence.Count > 0,
         "AchievementEnablerService detects Uplay LumaPlay target for Uplay games");
     var lumaPlan = enablerServiceInstance.BuildPlan(uplayDetect, EnablerTarget.UplayLumaPlay, gameIdOverride: "4688");
     Check(lumaPlan.Blockers.Count == 0 && lumaPlan.Items.Any(i => i.Kind == "lumaplay-wrapper"),
         "AchievementEnablerService builds complete LumaPlay plan with zero blockers");
+    var lumaX64Wrapper = lumaPlan.Items.FirstOrDefault(i => i.Kind == "lumaplay-wrapper");
+    Check(lumaX64Wrapper?.Source is not null && Path.GetFileName(lumaX64Wrapper.Source) == "LumaPlay_x64.exe"
+        && lumaPlan.Items.Any(i => i.Source is not null && Path.GetFileName(i.Source) == "LumaPlay_x64.dll"),
+        "LumaPlay x64 plan selects the matching launcher and runtime DLL");
+    var lumaX64Apply = enablerServiceInstance.Apply(lumaPlan);
+    Check(lumaX64Apply.Status is EnablerApplyStatus.Succeeded or EnablerApplyStatus.CompletedWithWarnings
+        && File.Exists(Path.Combine(mockUplayGameDir, "LumaPlay_x64.exe"))
+        && File.Exists(Path.Combine(mockUplayGameDir, "LumaPlayFiles", "LumaPlay.ini")),
+        "LumaPlay x64 apply deploys its launcher and generated configuration");
+
+    var lumaX86Root = Path.Combine(tempRoot, "Lūma Demo x86");
+    Directory.CreateDirectory(lumaX86Root);
+    var lumaX86GameExe = Path.Combine(lumaX86Root, "Demo.exe");
+    File.Copy(Path.Combine(gogPath, "UniverseLANServer.exe"), lumaX86GameExe);
+    File.WriteAllText(Path.Combine(lumaX86Root, "uplay_r1_loader.dll"), "x86 marker");
+    var lumaX86Detection = await enablerServiceInstance.DetectAsync(lumaX86Root);
+    var lumaX86Plan = enablerServiceInstance.BuildPlan(lumaX86Detection, EnablerTarget.UplayLumaPlay, gameIdOverride: "4688");
+    var lumaX86Wrapper = lumaX86Plan.Items.FirstOrDefault(i => i.Kind == "lumaplay-wrapper");
+    Check(lumaX86Plan.Blockers.Count == 0 && lumaX86Wrapper?.Source is not null
+        && Path.GetFileName(lumaX86Wrapper.Source) == "LumaPlay_x86.exe"
+        && lumaX86Plan.Items.Any(i => i.Source is not null && Path.GetFileName(i.Source) == "LumaPlay_x86.dll"),
+        "LumaPlay x86 plan is detected and deploys the x86 launcher and DLL in a Unicode path");
+    var lumaX86Apply = enablerServiceInstance.Apply(lumaX86Plan);
+    Check(lumaX86Apply.Status is EnablerApplyStatus.Succeeded or EnablerApplyStatus.CompletedWithWarnings
+        && File.Exists(Path.Combine(lumaX86Root, "LumaPlay_x86.exe"))
+        && File.Exists(Path.Combine(lumaX86Root, "LumaPlayFiles", "LumaPlay.ini")),
+        "LumaPlay x86 apply deploys correctly in a Unicode game path");
 
     // 6. PlayStation (ShadPS4 modern trophy layout & Kyty PS5 modern format)
     var ps4Root = Path.Combine(tempRoot, "MockShadPS4");
@@ -3930,7 +4154,7 @@ try
         "production platform export is idempotent for identical source snapshots");
     var desktopMainViewModelSource = File.ReadAllText(Path.Combine(repositoryRoot.FullName, "src", "AchievementSync.Desktop", "ViewModels", "MainViewModel.cs"));
     Check(desktopMainViewModelSource.Contains("PlatformAchievementExportBuilder.BuildAsync(", StringComparison.Ordinal)
-        && desktopMainViewModelSource.Split("BuildGitHubAchievementExportsAsync();", StringSplitOptions.None).Length - 1 == 2,
+        && desktopMainViewModelSource.Split("BuildGitHubAchievementExportsAsync(operationToken);", StringSplitOptions.None).Length - 1 == 2,
         "both GitHub preview and bulk sync use the production multi-platform exporter");
 
     // 9. GitHub Sync Client Path Validation & Marker Support
@@ -4021,6 +4245,7 @@ try
     await AutomaticWorkflowChecks.RunAsync(tempRoot, repositoryRoot.FullName, Check, work => RunOnStaThread(work));
     await PlatformRegressionChecks.RunAsync(tempRoot, Check);
     await NativePlatformFeatureChecks.RunAsync(tempRoot, repositoryRoot.FullName, Check);
+    await GitHubMultiUserTests.RunAsync(repositoryRoot.FullName, Check);
 
     if (args.Contains("--live-github-sync", StringComparer.OrdinalIgnoreCase))
     {
@@ -4035,6 +4260,8 @@ try
 finally
 {
     try { Directory.Delete(tempRoot, recursive: true); } catch { }
+    Environment.SetEnvironmentVariable("LOCALAPPDATA", previousLocalAppData);
+    Environment.SetEnvironmentVariable("APPDATA", previousAppData);
 }
 
 T RunOnStaThread<T>(Func<T> work)
@@ -4169,6 +4396,32 @@ HttpResponseMessage JsonResponse(string content) => new(HttpStatusCode.OK)
 
 sealed class TestHttpHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) : HttpMessageHandler
 {
-    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
-        send(request, cancellationToken);
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (request.RequestUri?.AbsolutePath == "/user")
+        {
+            var token = request.Headers.Authorization?.Parameter ?? string.Empty;
+            if (token == "revoked-token")
+            {
+                var rejected = new HttpResponseMessage(HttpStatusCode.Unauthorized);
+                rejected.Headers.Add("X-GitHub-Request-Id", "C123:ABCD:EF00:123456:ABCDEF12");
+                return Task.FromResult(rejected);
+            }
+            var login = token switch
+            {
+                "token" => "test",
+                "gho_person_a" or "github_pat_person_a" => "PersonA",
+                "gho_person_b" or "github_pat_person_b" => "PersonB",
+                _ => "pozpo"
+            };
+            var response = new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent($"{{\"login\":\"{login}\",\"name\":\"Synthetic account\",\"avatar_url\":null}}", Encoding.UTF8, "application/json")
+            };
+            response.Headers.Add("X-OAuth-Scopes", "public_repo");
+            return Task.FromResult(response);
+        }
+        return send(request, cancellationToken);
+    }
 }

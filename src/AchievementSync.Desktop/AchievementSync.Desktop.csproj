@@ -38,8 +38,7 @@
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
     <DebugType>embedded</DebugType>
     <CopyOutputSymbolsToPublishDirectory>false</CopyOutputSymbolsToPublishDirectory>
-    <AchievementSyncGitHubClientId Condition="'$(AchievementSyncGitHubClientId)' == ''">$(ACHIEVEMENTSYNC_GITHUB_CLIENT_ID)</AchievementSyncGitHubClientId>
-    <AchievementSyncGitHubClientId Condition="'$(AchievementSyncGitHubClientId)' == ''">Ov23liJMW4F1dg3IaWAd</AchievementSyncGitHubClientId>
+    <AchievementSyncGitHubClientId>Ov23liJMW4F1dg3IaWAd</AchievementSyncGitHubClientId>
   </PropertyGroup>
 
   <ItemGroup Condition="'$(AchievementSyncGitHubClientId)' != ''">

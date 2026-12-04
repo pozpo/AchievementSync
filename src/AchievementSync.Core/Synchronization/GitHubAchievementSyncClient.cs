@@ -996,7 +996,7 @@ public sealed class GitHubAchievementSyncClient
             progress?.Report(new SaveBackupProgress(totalFiles, totalFiles, totalBytes, totalBytes,
                 migration.CommitUrl is null ? "Nothing to upload" : "Legacy Native backups migrated"));
             return new SaveBackupResult(migration.CommitUrl is not null, migration.CommitUrl,
-                pushed + migration.FilesCopied, unchanged, failed, report);
+                pushed + migration.FilesCopied, unchanged, failed + migration.Failures, report);
         }
 
         using var treeResponse = await SendAsync(HttpMethod.Post,
@@ -1028,7 +1028,7 @@ public sealed class GitHubAchievementSyncClient
             migrationAfterPush.CommitUrl is null ? "Backup pushed" : "Backup pushed; legacy Native backups migrated"));
         return new SaveBackupResult(true,
             migrationAfterPush.CommitUrl ?? commitUrl,
-            pushed + migrationAfterPush.FilesCopied, unchanged, failed, report);
+            pushed + migrationAfterPush.FilesCopied, unchanged, failed + migrationAfterPush.Failures, report);
     }
 
     private async Task<SaveBackupResult> PushSaveBackupWithContentsApiAsync(
@@ -1236,7 +1236,7 @@ public sealed class GitHubAchievementSyncClient
                 : commitUrl is null ? "Nothing to upload" : "OAuth backup pushed"));
         return new SaveBackupResult(commitUrl is not null || migrationAfterPush.CommitUrl is not null,
             migrationAfterPush.CommitUrl ?? commitUrl,
-            pushed + migrationAfterPush.FilesCopied, unchanged, failed, report);
+            pushed + migrationAfterPush.FilesCopied, unchanged, failed + migrationAfterPush.Failures, report);
     }
 
 
@@ -1245,9 +1245,10 @@ public sealed class GitHubAchievementSyncClient
         int FilesCopied,
         int FilesRemoved,
         int ManifestsRemoved,
+        int Failures,
         IReadOnlyList<string> Report)
     {
-        public static NativeSaveBackupMigrationResult Empty { get; } = new(null, 0, 0, 0, []);
+        public static NativeSaveBackupMigrationResult Empty { get; } = new(null, 0, 0, 0, 0, []);
     }
 
     /// <summary>
@@ -1287,7 +1288,7 @@ public sealed class GitHubAchievementSyncClient
                 && truncated.ValueKind == JsonValueKind.True)
             {
                 report.Add("Legacy Native backup migration was skipped because the repository tree was too large to enumerate safely.");
-                return new NativeSaveBackupMigrationResult(null, 0, 0, 0, report);
+                return new NativeSaveBackupMigrationResult(null, 0, 0, 0, 1, report);
             }
 
             var treePaths = tree.RootElement.TryGetProperty("tree", out var treeEntries)
@@ -1452,7 +1453,12 @@ public sealed class GitHubAchievementSyncClient
                     }
 
                     var sourceFile = await ReadContentsFileWithBlobFallbackAsync(token, target, oldEntry.RepoPath, cancellationToken).ConfigureAwait(false);
-                    if (sourceFile?.Content is not { } sourceBytes) continue;
+                    if (sourceFile is null) continue;
+                    if (sourceFile.Content is not { } sourceBytes)
+                    {
+                        failures++;
+                        continue;
+                    }
 
                     var sourceSha = Convert.ToHexString(SHA256.HashData(sourceBytes));
                     if (!string.Equals(sourceSha, oldEntry.Sha256, StringComparison.OrdinalIgnoreCase)
@@ -1598,7 +1604,7 @@ public sealed class GitHubAchievementSyncClient
                 var latestHead = await GetBranchHeadAsync(token, target, cancellationToken).ConfigureAwait(false);
                 latestCommitUrl = $"https://github.com/{target.Owner}/{target.Repository}/commit/{latestHead}";
             }
-            return new NativeSaveBackupMigrationResult(latestCommitUrl, filesCopied, filesRemoved, manifestsRemoved, report);
+            return new NativeSaveBackupMigrationResult(latestCommitUrl, filesCopied, filesRemoved, manifestsRemoved, failures, report);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -1606,8 +1612,9 @@ public sealed class GitHubAchievementSyncClient
         }
         catch
         {
+            failures++;
             report.Add("Legacy Native backup migration could not complete. Existing Native backups were retained where possible.");
-            return new NativeSaveBackupMigrationResult(null, filesCopied, filesRemoved, manifestsRemoved, report);
+            return new NativeSaveBackupMigrationResult(null, filesCopied, filesRemoved, manifestsRemoved, failures, report);
         }
     }
 

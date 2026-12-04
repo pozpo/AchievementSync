@@ -702,6 +702,12 @@ try
     var oauthSaveRequests = 0;
     var oauthSaveBytes = new byte[] { 1, 2, 3 };
     var oauthSaveSha = Convert.ToHexString(SHA256.HashData(oauthSaveBytes));
+    var oauthDoubleDotMetaBytes = new byte[] { 7, 8, 9 };
+    var oauthDoubleDotSaveBytes = new byte[] { 10, 11, 12 };
+    var oauthDoubleDotMetaSha = Convert.ToHexString(SHA256.HashData(oauthDoubleDotMetaBytes));
+    var oauthDoubleDotSaveSha = Convert.ToHexString(SHA256.HashData(oauthDoubleDotSaveBytes));
+    const string oauthDoubleDotMetaPath = "AppID/730/save/native-appdata-roaming/save_data/savegame..meta.sav";
+    const string oauthDoubleDotSavePath = "AppID/730/save/native-appdata-roaming/save_data/savegame..sav";
     var oauthPlatformSaveBytes = new byte[] { 4, 5 };
     var oauthPlatformSaveSha = Convert.ToHexString(SHA256.HashData(oauthPlatformSaveBytes));
     using (var oauthSaveHttp = new HttpClient(new TestHttpHandler(async (request, cancellationToken) =>
@@ -719,7 +725,9 @@ try
                 type = "file", encoding = "base64", sha = "remote-achievements",
                 content = Convert.ToBase64String(Encoding.UTF8.GetBytes("""{"ACH_REMOTE":{"earned":true,"earned_time":1700000001}}"""))
             }));
-        if (request.Method == HttpMethod.Get && path.EndsWith("/contents/AppID/730/save/save.dat", StringComparison.Ordinal))
+        if (request.Method == HttpMethod.Get && (path.EndsWith("/contents/AppID/730/save/save.dat", StringComparison.Ordinal)
+            || path.EndsWith("/contents/" + oauthDoubleDotMetaPath, StringComparison.Ordinal)
+            || path.EndsWith("/contents/" + oauthDoubleDotSavePath, StringComparison.Ordinal)))
             return new HttpResponseMessage(HttpStatusCode.NotFound);
         if (request.Method == HttpMethod.Get && path.EndsWith("/contents/AppID/_platforms/GOG/root/portable-game/save/game.sav", StringComparison.Ordinal))
             return new HttpResponseMessage(HttpStatusCode.NotFound);
@@ -742,12 +750,28 @@ try
                 && body.GetProperty("branch").GetString() == "user";
             return JsonResponse("""{"commit":{"sha":"oauth-save-file","html_url":"https://github.com/pozpo/viewer/commit/oauth-save-file"}}""");
         }
+        if (request.Method == HttpMethod.Put && path.EndsWith("/contents/" + oauthDoubleDotMetaPath, StringComparison.Ordinal))
+        {
+            var payload = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+            oauthSaveWriteVerified &= Convert.FromBase64String(payload.RootElement.GetProperty("content").GetString()!).SequenceEqual(oauthDoubleDotMetaBytes);
+            return JsonResponse("""{"commit":{"sha":"oauth-save-double-dot-meta","html_url":"https://github.com/pozpo/viewer/commit/oauth-save-double-dot-meta"}}""");
+        }
+        if (request.Method == HttpMethod.Put && path.EndsWith("/contents/" + oauthDoubleDotSavePath, StringComparison.Ordinal))
+        {
+            var payload = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+            oauthSaveWriteVerified &= Convert.FromBase64String(payload.RootElement.GetProperty("content").GetString()!).SequenceEqual(oauthDoubleDotSaveBytes);
+            return JsonResponse("""{"commit":{"sha":"oauth-save-double-dot","html_url":"https://github.com/pozpo/viewer/commit/oauth-save-double-dot"}}""");
+        }
         if (request.Method == HttpMethod.Put && path.EndsWith("/contents/AppID/730/restoration-manifest.json", StringComparison.Ordinal))
         {
             var payload = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
             var manifest = Encoding.UTF8.GetString(Convert.FromBase64String(payload.RootElement.GetProperty("content").GetString()!));
             oauthSaveWriteVerified &= manifest.Contains("AppID/730/save/save.dat", StringComparison.Ordinal)
-                && manifest.Contains(oauthSaveSha, StringComparison.Ordinal);
+                && manifest.Contains(oauthSaveSha, StringComparison.Ordinal)
+                && manifest.Contains(oauthDoubleDotMetaPath, StringComparison.Ordinal)
+                && manifest.Contains(oauthDoubleDotSavePath, StringComparison.Ordinal)
+                && manifest.Contains(oauthDoubleDotMetaSha, StringComparison.Ordinal)
+                && manifest.Contains(oauthDoubleDotSaveSha, StringComparison.Ordinal);
             return JsonResponse("""{"commit":{"sha":"oauth-save-manifest","html_url":"https://github.com/pozpo/viewer/commit/oauth-save-manifest"}}""");
         }
         if (request.Method == HttpMethod.Put && path.EndsWith("/contents/AppID/_platforms/GOG/root/portable-game/save/game.sav", StringComparison.Ordinal))
@@ -772,11 +796,17 @@ try
         var target = new GitHubSyncTarget("pozpo", "viewer", "user");
         var achievementBytes = Encoding.UTF8.GetBytes("""{"ACH_LOCAL":{"earned":true,"earned_time":1700000002}}""");
         var saveItem = new SaveBackupItem("730", "AppID/730/save/save.dat", "fixture-save.dat", oauthSaveSha, oauthSaveBytes, oauthSaveBytes.Length);
+        var doubleDotMetaItem = new SaveBackupItem("730", oauthDoubleDotMetaPath, "fixture-savegame..meta.sav", oauthDoubleDotMetaSha, oauthDoubleDotMetaBytes, oauthDoubleDotMetaBytes.Length);
+        var doubleDotSaveItem = new SaveBackupItem("730", oauthDoubleDotSavePath, "fixture-savegame..sav", oauthDoubleDotSaveSha, oauthDoubleDotSaveBytes, oauthDoubleDotSaveBytes.Length);
         var achievementItem = new SaveBackupItem("730", "AppID/730/achievements.json", "fixture-achievements.json", "not-used", achievementBytes);
         var oauthSaveManifest = RestorationManifest.Create("730", "json", "%LOCALAPPDATA%\\AchievementSync\\metadata\\730\\achievements.json",
             "achievements.json",
-            [new ManifestSaveEntry("Native", "save.dat", "%APPDATA%\\Fixture\\save.dat", saveItem.RepoPath, oauthSaveBytes.Length, oauthSaveSha)]);
-        var oauthSavePlan = new SaveBackupPlan("730", [achievementItem, saveItem], oauthSaveManifest);
+            [
+                new ManifestSaveEntry("Native", "save.dat", "%APPDATA%\\Fixture\\save.dat", saveItem.RepoPath, oauthSaveBytes.Length, oauthSaveSha),
+                new ManifestSaveEntry("native-appdata-roaming", "save_data/savegame..meta.sav", "%APPDATA%\\Fixture\\save_data\\savegame..meta.sav", oauthDoubleDotMetaPath, oauthDoubleDotMetaBytes.Length, oauthDoubleDotMetaSha),
+                new ManifestSaveEntry("native-appdata-roaming", "save_data/savegame..sav", "%APPDATA%\\Fixture\\save_data\\savegame..sav", oauthDoubleDotSavePath, oauthDoubleDotSaveBytes.Length, oauthDoubleDotSaveSha)
+            ]);
+        var oauthSavePlan = new SaveBackupPlan("730", [achievementItem, saveItem, doubleDotMetaItem, doubleDotSaveItem], oauthSaveManifest);
         const string platformSaveRoot = "AppID/_platforms/GOG/root/portable-game";
         var platformSavePath = $"{platformSaveRoot}/save/game.sav";
         var platformSaveItem = new SaveBackupItem("portable-game", platformSavePath, "fixture-game.sav",
@@ -786,9 +816,143 @@ try
                 oauthPlatformSaveBytes.Length, oauthPlatformSaveSha)], platformSaveRoot);
         var platformSavePlan = new SaveBackupPlan("portable-game", [platformSaveItem], platformSaveManifest, platformSaveRoot);
         var result = await new GitHubAchievementSyncClient(oauthSaveHttp).PushSaveBackupAsync("gho_synthetic", target, [oauthSavePlan, platformSavePlan]);
-        Check(result.Pushed && result.FilesPushed == 5 && result.FilesFailed == 0
-            && oauthSaveWriteVerified && oauthSaveRequests == 13,
-            "OAuth save backup uploads AppID and configured-platform saves, preserves unlocks, and records both manifests serially");
+        Check(result.Pushed && result.FilesPushed == 7 && result.FilesFailed == 0
+            && oauthSaveWriteVerified && oauthSaveRequests == 17,
+            "OAuth save backup accepts legitimate consecutive-dot filenames, preserves unlocks, and records both manifests serially");
+    }
+
+
+    // Existing Native backups migrate generically after Steam validates their folder title.
+    var migrationSaveBytes = new byte[] { 21, 22, 23, 24 };
+    var migrationSaveSha = Convert.ToHexString(SHA256.HashData(migrationSaveBytes));
+    const string migrationNativeFolder = "AppID/_platforms/Native/native-appdata-local/MortalShell2";
+    const string migrationNativeManifestPath = migrationNativeFolder + "/restoration-manifest.json";
+    const string migrationNativeSavePath = migrationNativeFolder + "/save/Saved/SaveGames/MetaSaveGame.sav";
+    const string migrationAppIdSavePath = "AppID/2584270/save/native-appdata-local/Saved/SaveGames/MetaSaveGame.sav";
+    const string migrationEmptyManifestPath = "AppID/_platforms/Native/native-appdata-roaming/Pratfall/restoration-manifest.json";
+    const string migrationUnmappedFolder = "AppID/_platforms/Native/native-appdata-local/FanMadePort";
+    const string migrationUnmappedManifestPath = migrationUnmappedFolder + "/restoration-manifest.json";
+    const string migrationUnmappedSavePath = migrationUnmappedFolder + "/save/profile/slot.sav";
+
+    var migrationEntry = new ManifestSaveEntry(
+        "native-appdata-local", @"Saved\SaveGames\MetaSaveGame.sav",
+        @"%LOCALAPPDATA%\Fixture\MortalShell2\Saved\SaveGames\MetaSaveGame.sav",
+        migrationNativeSavePath, migrationSaveBytes.Length, migrationSaveSha);
+    var migrationNativeManifest = RestorationManifest.Create(
+        "native-local-mortalshell2", "json", null, null, [migrationEntry], migrationNativeFolder).ToJson();
+    var migrationEmptyManifest = RestorationManifest.Create(
+        "native-roaming-pratfall", "json", null, null, [],
+        "AppID/_platforms/Native/native-appdata-roaming/Pratfall").ToJson();
+
+    var unmappedSaveBytes = new byte[] { 31, 32, 33 };
+    var unmappedSaveSha = Convert.ToHexString(SHA256.HashData(unmappedSaveBytes));
+    var unmappedEntry = new ManifestSaveEntry(
+        "native-appdata-local", "profile/slot.sav", @"%LOCALAPPDATA%\Fixture\FanMadePort\profile\slot.sav",
+        migrationUnmappedSavePath, unmappedSaveBytes.Length, unmappedSaveSha);
+    var unmappedManifest = RestorationManifest.Create(
+        "native-local-fanmadeport", "json", null, null, [unmappedEntry], migrationUnmappedFolder).ToJson();
+
+    var migrationFiles = new Dictionary<string, byte[]>(StringComparer.Ordinal)
+    {
+        [migrationNativeManifestPath] = Encoding.UTF8.GetBytes(migrationNativeManifest),
+        [migrationNativeSavePath] = migrationSaveBytes,
+        [migrationEmptyManifestPath] = Encoding.UTF8.GetBytes(migrationEmptyManifest),
+        [migrationUnmappedManifestPath] = Encoding.UTF8.GetBytes(unmappedManifest),
+        [migrationUnmappedSavePath] = unmappedSaveBytes
+    };
+    var migrationShas = migrationFiles.Keys.ToDictionary(
+        path => path, path => "initial-" + path.GetHashCode(StringComparison.Ordinal).ToString(CultureInfo.InvariantCulture),
+        StringComparer.Ordinal);
+    var migrationCopiedBytesVerified = false;
+    var migrationManifestVerified = false;
+    var migrationDeleteVerified = false;
+    var migrationWriteNumber = 0;
+
+    using (var migrationHttp = new HttpClient(new TestHttpHandler(async (request, cancellationToken) =>
+    {
+        var path = request.RequestUri!.AbsolutePath;
+        const string contentsPrefix = "/repos/pozpo/viewer/contents/";
+        if (request.Method == HttpMethod.Get && path == "/user")
+            return JsonResponse("""{"login":"pozpo"}""");
+        if (request.Method == HttpMethod.Get && path == "/repos/pozpo/viewer")
+            return JsonResponse("""{"full_name":"pozpo/viewer","default_branch":"user","private":false,"permissions":{"push":true}}""");
+        if (request.Method == HttpMethod.Get && path.EndsWith("/git/ref/heads/user", StringComparison.Ordinal))
+            return JsonResponse("""{"object":{"sha":"migration-head"}}""");
+        if (request.Method == HttpMethod.Get && path.EndsWith("/git/commits/migration-head", StringComparison.Ordinal))
+            return JsonResponse("""{"tree":{"sha":"migration-tree"}}""");
+        if (request.Method == HttpMethod.Get && path.EndsWith("/git/trees/migration-tree", StringComparison.Ordinal))
+        {
+            var treeEntries = migrationFiles.Keys
+                .Select(repoPath => new { path = repoPath, type = "blob", sha = migrationShas[repoPath] })
+                .ToArray();
+            return JsonResponse(JsonSerializer.Serialize(new { tree = treeEntries, truncated = false }));
+        }
+        if (path.StartsWith(contentsPrefix, StringComparison.Ordinal))
+        {
+            var repoPath = Uri.UnescapeDataString(path[contentsPrefix.Length..]);
+            if (request.Method == HttpMethod.Get)
+            {
+                if (!migrationFiles.TryGetValue(repoPath, out var bytes))
+                    return new HttpResponseMessage(HttpStatusCode.NotFound);
+                return JsonResponse(JsonSerializer.Serialize(new
+                {
+                    type = "file",
+                    encoding = "base64",
+                    sha = migrationShas[repoPath],
+                    content = Convert.ToBase64String(bytes)
+                }));
+            }
+            if (request.Method == HttpMethod.Put)
+            {
+                var payload = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+                var bytes = Convert.FromBase64String(payload.RootElement.GetProperty("content").GetString()!);
+                migrationFiles[repoPath] = bytes;
+                migrationShas[repoPath] = "written-" + (++migrationWriteNumber).ToString(CultureInfo.InvariantCulture);
+
+                if (repoPath == migrationAppIdSavePath)
+                    migrationCopiedBytesVerified = bytes.SequenceEqual(migrationSaveBytes);
+                if (repoPath == "AppID/2584270/restoration-manifest.json")
+                {
+                    var manifest = RestorationManifest.FromJson(Encoding.UTF8.GetString(bytes));
+                    migrationManifestVerified = manifest is { AppId: "2584270" }
+                        && manifest.Saves.Any(save => save.RepoPath == migrationAppIdSavePath
+                            && save.Sha256 == migrationSaveSha);
+                }
+                return JsonResponse("""{"commit":{"sha":"migration-write","html_url":"https://github.com/pozpo/viewer/commit/migration-write"}}""");
+            }
+            if (request.Method == HttpMethod.Delete)
+            {
+                var removed = migrationFiles.Remove(repoPath);
+                migrationShas.Remove(repoPath);
+                if (repoPath == migrationNativeSavePath || repoPath == migrationNativeManifestPath
+                    || repoPath == migrationEmptyManifestPath)
+                    migrationDeleteVerified |= removed;
+                return JsonResponse("""{"commit":{"sha":"migration-delete","html_url":"https://github.com/pozpo/viewer/commit/migration-delete"}}""");
+            }
+        }
+        throw new InvalidOperationException($"Unexpected Native migration request: {request.Method} {path}");
+    })))
+    {
+        var migrationClient = new GitHubAchievementSyncClient(migrationHttp);
+        var migrationResult = await migrationClient.PushSaveBackupAsync(
+            "gho_synthetic", new GitHubSyncTarget("pozpo", "viewer", "user"), [],
+            nativeTitleLookupAsync: (title, _) => Task.FromResult<string?>(
+                title.Equals("MortalShell2", StringComparison.OrdinalIgnoreCase) ? "2584270" : null));
+
+        var newManifest = migrationFiles.TryGetValue("AppID/2584270/restoration-manifest.json", out var newManifestBytes)
+            ? RestorationManifest.FromJson(Encoding.UTF8.GetString(newManifestBytes))
+            : null;
+        Check(migrationResult.Pushed && migrationResult.FilesPushed == 1 && migrationResult.FilesFailed == 0
+            && migrationCopiedBytesVerified && migrationManifestVerified && migrationDeleteVerified
+            && migrationFiles.ContainsKey(migrationAppIdSavePath)
+            && !migrationFiles.ContainsKey(migrationNativeSavePath)
+            && !migrationFiles.ContainsKey(migrationNativeManifestPath)
+            && !migrationFiles.ContainsKey(migrationEmptyManifestPath)
+            && migrationFiles.ContainsKey(migrationUnmappedManifestPath)
+            && migrationFiles.ContainsKey(migrationUnmappedSavePath)
+            && newManifest is { AppId: "2584270" }
+            && newManifest.Saves.Any(save => save.RepoPath == migrationAppIdSavePath),
+            "verified Native save backups move to numeric AppID folders, empty Native manifests are removed, and unverified non-Steam saves remain untouched");
     }
 
     var write401KeptCredential = false;
@@ -2761,8 +2925,12 @@ try
         "combined TheMound folder names match a complete Steam title prefix followed by a subtitle");
     Check(SteamDbAppIdLookup.BuildSearchTerms("Rivals2").Contains("Rivals 2", StringComparer.OrdinalIgnoreCase)
         && SteamDbAppIdLookup.BuildSearchTerms("Rivals2").Contains("Rivals", StringComparer.OrdinalIgnoreCase)
+        && SteamDbAppIdLookup.BuildSearchTerms("Rivals2").Contains("Rivals II", StringComparer.OrdinalIgnoreCase)
         && SteamDbAppIdLookup.IsExactTitleMatch("Rivals2", "Rivals of Aether II"),
         "compact sequel folders such as Rivals2 match official franchise titles with intervening words and roman numerals");
+    Check(SteamDbAppIdLookup.BuildSearchTerms("MortalShell2").Contains("Mortal Shell II", StringComparer.OrdinalIgnoreCase)
+        && SteamDbAppIdLookup.IsExactTitleMatch("MortalShell2", "Mortal Shell II"),
+        "compact MortalShell2 folders query official Roman-numeral Steam sequel titles as well as numeric forms");
     var highVolumeNativeCandidates = Enumerable.Range(1, 30).Select(index =>
     {
         var title = $"LookupGame{index}";

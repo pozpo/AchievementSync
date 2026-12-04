@@ -2615,6 +2615,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 .ToDictionary(group => group.Key, group => (IReadOnlyList<DiscoveredSaveFile>)group.ToArray(), StringComparer.Ordinal);
             if (saves.Count == 0)
             {
+                if (requireConfirmation && onlyAppId is null)
+                    return await MigrateLegacyNativeBackupsOnlyAsync(token, operationToken);
                 AppLog.Warning("Save backup stopped: no eligible save files were discovered.");
                 BackupStatus = "No save files were discovered under the known locations.";
                 return false;
@@ -2653,6 +2655,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
             if (plans.Count == 0)
             {
+                if (requireConfirmation && onlyAppId is null)
+                    return await MigrateLegacyNativeBackupsOnlyAsync(token, operationToken);
                 BackupStatus = "No games were found to back up.";
                 return false;
             }
@@ -2733,6 +2737,43 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         {
             IsBackupRunning = false;
         }
+    }
+
+
+    /// <summary>
+    /// Lets a manual Backup Saves run clean up or migrate existing remote Native backups even when
+    /// this computer no longer has the original local save files (for example, after a game is uninstalled).
+    /// The same verified Steam title resolver is used for every connected user's own viewer repository.
+    /// </summary>
+    private async Task<bool> MigrateLegacyNativeBackupsOnlyAsync(string token, CancellationToken cancellationToken)
+    {
+        AppLog.Action("Legacy Native save backup migration started.");
+        var target = new GitHubSyncTarget(GitHubOwner, GitHubRepository);
+        var result = await _githubSyncClient.PushSaveBackupAsync(
+            token, target, [], null, cancellationToken,
+            (title, lookupToken) => SteamDbAppIdLookup.LookupAppIdWithSearchFallbackAsync(title, lookupToken));
+
+        BackupResults.Clear();
+        foreach (var line in result.Report)
+        {
+            BackupResults.Add(line);
+            var safeLine = AppLog.SafeText(line);
+            if (line.Contains(" failed: ", StringComparison.OrdinalIgnoreCase))
+                AppLog.Warning("Legacy Native migration failed: " + safeLine);
+            else
+                AppLog.Info("Legacy Native migration: " + safeLine);
+        }
+
+        BackupStatus = result.FilesFailed > 0
+            ? $"Legacy Native migration partially completed: {result.Summary}. Unverified or failed backups were retained."
+            : result.Pushed
+                ? $"Legacy Native migration complete: {result.Summary}"
+                : "No eligible Native backup migration was needed. Unverified Native backups were preserved.";
+        if (result.CommitUrl is not null)
+            GitHubStatus = $"Legacy save backups migrated in {target.Owner}/{target.Repository} ({target.Branch}). Latest commit: {result.CommitUrl}";
+        OnPropertyChanged(nameof(HasBackupReport));
+        AppLog.Info($"Legacy Native migration finished; pushed={result.Pushed}; filesPushed={result.FilesPushed}; unchanged={result.FilesUnchanged}; failed={result.FilesFailed}.");
+        return result.Pushed && result.FilesFailed == 0;
     }
 
     private static string GetSafeSaveFailureCategory(string reportLine)

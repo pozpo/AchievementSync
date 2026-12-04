@@ -1077,7 +1077,7 @@ public sealed class GitHubAchievementSyncClient
                 {
                     if (string.IsNullOrEmpty(item.RepoPath)
                         || !item.RepoPath.StartsWith(folder + "/", StringComparison.Ordinal)
-                        || item.RepoPath.Contains("..", StringComparison.Ordinal))
+                        || !IsSafeRepositoryRelativePath(item.RepoPath))
                         throw new InvalidDataException("A backup item contained a path outside its backup folder.");
 
                     if (string.Equals(item.RepoPath, $"AppID/{plan.AppId}/achievements.json", StringComparison.Ordinal))

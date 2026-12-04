@@ -995,7 +995,9 @@ public sealed class GitHubAchievementSyncClient
             report.AddRange(migration.Report);
             progress?.Report(new SaveBackupProgress(totalFiles, totalFiles, totalBytes, totalBytes,
                 migration.CommitUrl is null ? "Nothing to upload" : "Legacy Native backups migrated"));
-            return new SaveBackupResult(migration.CommitUrl is not null, migration.CommitUrl,
+            var migrationChanged = migration.CommitUrl is not null || migration.FilesCopied > 0
+                || migration.FilesRemoved > 0 || migration.ManifestsRemoved > 0;
+            return new SaveBackupResult(migrationChanged, migration.CommitUrl,
                 pushed + migration.FilesCopied, unchanged, failed + migration.Failures, report);
         }
 
@@ -1234,7 +1236,9 @@ public sealed class GitHubAchievementSyncClient
         progress?.Report(new SaveBackupProgress(totalFiles, totalFiles, totalBytes, totalBytes,
             migrationAfterPush.CommitUrl is not null ? "OAuth backup pushed; legacy Native backups migrated"
                 : commitUrl is null ? "Nothing to upload" : "OAuth backup pushed"));
-        return new SaveBackupResult(commitUrl is not null || migrationAfterPush.CommitUrl is not null,
+        var migrationChanged = migrationAfterPush.CommitUrl is not null || migrationAfterPush.FilesCopied > 0
+            || migrationAfterPush.FilesRemoved > 0 || migrationAfterPush.ManifestsRemoved > 0;
+        return new SaveBackupResult(commitUrl is not null || migrationChanged,
             migrationAfterPush.CommitUrl ?? commitUrl,
             pushed + migrationAfterPush.FilesCopied, unchanged, failed + migrationAfterPush.Failures, report);
     }
@@ -1320,7 +1324,12 @@ public sealed class GitHubAchievementSyncClient
                     continue;
 
                 var remoteManifest = await ReadContentsFileWithBlobFallbackAsync(token, target, manifestPath, cancellationToken).ConfigureAwait(false);
-                if (remoteManifest?.Content is not { } manifestBytes) continue;
+                if (remoteManifest is null) continue;
+                if (remoteManifest.Content is not { } manifestBytes)
+                {
+                    failures++;
+                    continue;
+                }
                 var manifest = RestorationManifest.FromJson(Encoding.UTF8.GetString(manifestBytes));
                 if (manifest is null) continue;
 
@@ -1430,7 +1439,11 @@ public sealed class GitHubAchievementSyncClient
                     {
                         var existingTargetFile = await ReadContentsFileWithBlobFallbackAsync(
                             token, target, existingTargetEntry.RepoPath, cancellationToken).ConfigureAwait(false);
-                        if (existingTargetFile?.Content is { } targetBytes)
+                        if (existingTargetFile is { Content: null })
+                        {
+                            failures++;
+                        }
+                        else if (existingTargetFile?.Content is { } targetBytes)
                         {
                             var actualTargetSha = Convert.ToHexString(SHA256.HashData(targetBytes));
                             var currentRunConfirmsTarget = currentMappedEntry is not null

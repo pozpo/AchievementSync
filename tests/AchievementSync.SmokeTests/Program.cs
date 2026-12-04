@@ -798,15 +798,17 @@ try
         var saveItem = new SaveBackupItem("730", "AppID/730/save/save.dat", "fixture-save.dat", oauthSaveSha, oauthSaveBytes, oauthSaveBytes.Length);
         var doubleDotMetaItem = new SaveBackupItem("730", oauthDoubleDotMetaPath, "fixture-savegame..meta.sav", oauthDoubleDotMetaSha, oauthDoubleDotMetaBytes, oauthDoubleDotMetaBytes.Length);
         var doubleDotSaveItem = new SaveBackupItem("730", oauthDoubleDotSavePath, "fixture-savegame..sav", oauthDoubleDotSaveSha, oauthDoubleDotSaveBytes, oauthDoubleDotSaveBytes.Length);
+        var traversalItem = new SaveBackupItem("730", "AppID/730/save/../outside.sav", "must-not-be-read.sav", "invalid-traversal", new byte[] { 99 });
         var achievementItem = new SaveBackupItem("730", "AppID/730/achievements.json", "fixture-achievements.json", "not-used", achievementBytes);
         var oauthSaveManifest = RestorationManifest.Create("730", "json", "%LOCALAPPDATA%\\AchievementSync\\metadata\\730\\achievements.json",
             "achievements.json",
             [
                 new ManifestSaveEntry("Native", "save.dat", "%APPDATA%\\Fixture\\save.dat", saveItem.RepoPath, oauthSaveBytes.Length, oauthSaveSha),
                 new ManifestSaveEntry("native-appdata-roaming", "save_data/savegame..meta.sav", "%APPDATA%\\Fixture\\save_data\\savegame..meta.sav", oauthDoubleDotMetaPath, oauthDoubleDotMetaBytes.Length, oauthDoubleDotMetaSha),
-                new ManifestSaveEntry("native-appdata-roaming", "save_data/savegame..sav", "%APPDATA%\\Fixture\\save_data\\savegame..sav", oauthDoubleDotSavePath, oauthDoubleDotSaveBytes.Length, oauthDoubleDotSaveSha)
+                new ManifestSaveEntry("native-appdata-roaming", "save_data/savegame..sav", "%APPDATA%\\Fixture\\save_data\\savegame..sav", oauthDoubleDotSavePath, oauthDoubleDotSaveBytes.Length, oauthDoubleDotSaveSha),
+                new ManifestSaveEntry("native-appdata-roaming", "../outside.sav", "%APPDATA%\\Fixture\\outside.sav", traversalItem.RepoPath, 1, "invalid-traversal")
             ]);
-        var oauthSavePlan = new SaveBackupPlan("730", [achievementItem, saveItem, doubleDotMetaItem, doubleDotSaveItem], oauthSaveManifest);
+        var oauthSavePlan = new SaveBackupPlan("730", [achievementItem, saveItem, doubleDotMetaItem, doubleDotSaveItem, traversalItem], oauthSaveManifest);
         const string platformSaveRoot = "AppID/_platforms/GOG/root/portable-game";
         var platformSavePath = $"{platformSaveRoot}/save/game.sav";
         var platformSaveItem = new SaveBackupItem("portable-game", platformSavePath, "fixture-game.sav",
@@ -816,9 +818,10 @@ try
                 oauthPlatformSaveBytes.Length, oauthPlatformSaveSha)], platformSaveRoot);
         var platformSavePlan = new SaveBackupPlan("portable-game", [platformSaveItem], platformSaveManifest, platformSaveRoot);
         var result = await new GitHubAchievementSyncClient(oauthSaveHttp).PushSaveBackupAsync("gho_synthetic", target, [oauthSavePlan, platformSavePlan]);
-        Check(result.Pushed && result.FilesPushed == 7 && result.FilesFailed == 0
+        Check(result.Pushed && result.FilesPushed == 7 && result.FilesFailed == 1
+            && result.Report.Any(line => line.Contains("outside its backup folder", StringComparison.Ordinal))
             && oauthSaveWriteVerified && oauthSaveRequests == 17,
-            "OAuth save backup accepts legitimate consecutive-dot filenames, preserves unlocks, and records both manifests serially");
+            "OAuth save backup accepts legitimate consecutive-dot filenames while rejecting actual parent-directory traversal");
     }
 
 

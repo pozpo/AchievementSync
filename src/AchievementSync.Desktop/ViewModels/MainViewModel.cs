@@ -2681,7 +2681,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 OnPropertyChanged(nameof(BackupProgressPercent));
                 OnPropertyChanged(nameof(BackupStage));
             });
-            var result = await _githubSyncClient.PushSaveBackupAsync(token, target, plans, saveBackupProgress, operationToken);
+            var result = await _githubSyncClient.PushSaveBackupAsync(
+                token, target, plans, saveBackupProgress, operationToken,
+                (title, lookupToken) => SteamDbAppIdLookup.LookupAppIdWithSearchFallbackAsync(title, lookupToken));
             BackupResults.Clear();
             foreach (var line in result.Report)
             {

@@ -1318,7 +1318,7 @@ public sealed class GitHubAchievementSyncClient
                     || !IsSafeRepositorySegment(segments[3]) || !IsSafeRepositorySegment(segments[4]))
                     continue;
 
-                var remoteManifest = await ReadContentsFileAsync(token, target, manifestPath, cancellationToken).ConfigureAwait(false);
+                var remoteManifest = await ReadContentsFileWithBlobFallbackAsync(token, target, manifestPath, cancellationToken).ConfigureAwait(false);
                 if (remoteManifest?.Content is not { } manifestBytes) continue;
                 var manifest = RestorationManifest.FromJson(Encoding.UTF8.GetString(manifestBytes));
                 if (manifest is null) continue;
@@ -1377,7 +1377,7 @@ public sealed class GitHubAchievementSyncClient
 
                 var targetFolder = $"AppID/{appId}";
                 var targetManifestPath = $"{targetFolder}/restoration-manifest.json";
-                var targetManifestFile = await ReadContentsFileAsync(token, target, targetManifestPath, cancellationToken).ConfigureAwait(false);
+                var targetManifestFile = await ReadContentsFileWithBlobFallbackAsync(token, target, targetManifestPath, cancellationToken).ConfigureAwait(false);
                 if (targetManifestFile is { Content: null })
                 {
                     failures++;
@@ -1427,7 +1427,7 @@ public sealed class GitHubAchievementSyncClient
 
                     if (existingTargetEntry is not null)
                     {
-                        var existingTargetFile = await ReadContentsFileAsync(
+                        var existingTargetFile = await ReadContentsFileWithBlobFallbackAsync(
                             token, target, existingTargetEntry.RepoPath, cancellationToken).ConfigureAwait(false);
                         if (existingTargetFile?.Content is { } targetBytes)
                         {
@@ -1444,14 +1444,14 @@ public sealed class GitHubAchievementSyncClient
                         continue;
                     }
 
-                    var destinationFile = await ReadContentsFileAsync(token, target, destinationPath, cancellationToken).ConfigureAwait(false);
+                    var destinationFile = await ReadContentsFileWithBlobFallbackAsync(token, target, destinationPath, cancellationToken).ConfigureAwait(false);
                     if (destinationFile is not null)
                     {
                         // Never overwrite a destination that is not represented by the target manifest.
                         continue;
                     }
 
-                    var sourceFile = await ReadContentsFileAsync(token, target, oldEntry.RepoPath, cancellationToken).ConfigureAwait(false);
+                    var sourceFile = await ReadContentsFileWithBlobFallbackAsync(token, target, oldEntry.RepoPath, cancellationToken).ConfigureAwait(false);
                     if (sourceFile?.Content is not { } sourceBytes) continue;
 
                     var sourceSha = Convert.ToHexString(SHA256.HashData(sourceBytes));
@@ -1489,7 +1489,7 @@ public sealed class GitHubAchievementSyncClient
                     };
                     try
                     {
-                        var latestTargetManifest = await ReadContentsFileAsync(
+                        var latestTargetManifest = await ReadContentsFileWithBlobFallbackAsync(
                             token, target, targetManifestPath, cancellationToken).ConfigureAwait(false);
                         if (latestTargetManifest is { Content: null })
                             throw new GitHubApiException("The AppID restoration manifest is too large to update safely.");
@@ -1514,7 +1514,7 @@ public sealed class GitHubAchievementSyncClient
                         {
                             try
                             {
-                                var orphan = await ReadContentsFileAsync(token, target, path, cancellationToken).ConfigureAwait(false);
+                                var orphan = await ReadContentsFileWithBlobFallbackAsync(token, target, path, cancellationToken).ConfigureAwait(false);
                                 if (orphan is not null)
                                     await DeleteContentsApiFileAsync(token, target, path, orphan,
                                         "AchievementSync: roll back unreferenced Native migration file", cancellationToken).ConfigureAwait(false);
@@ -1530,7 +1530,7 @@ public sealed class GitHubAchievementSyncClient
                 {
                     try
                     {
-                        var oldFile = await ReadContentsFileAsync(token, target, oldPath, cancellationToken).ConfigureAwait(false);
+                        var oldFile = await ReadContentsFileWithBlobFallbackAsync(token, target, oldPath, cancellationToken).ConfigureAwait(false);
                         if (oldFile is not null)
                             await DeleteContentsApiFileAsync(token, target, oldPath, oldFile,
                                 "AchievementSync: remove verified Native save duplicate", cancellationToken).ConfigureAwait(false);
@@ -1545,7 +1545,7 @@ public sealed class GitHubAchievementSyncClient
 
                 if (removedPaths.Count > 0)
                 {
-                    var latestLegacyManifest = await ReadContentsFileAsync(
+                    var latestLegacyManifest = await ReadContentsFileWithBlobFallbackAsync(
                         token, target, legacy.Path, cancellationToken).ConfigureAwait(false);
                     if (latestLegacyManifest?.Content is { } latestManifestBytes)
                     {
@@ -1619,6 +1619,50 @@ public sealed class GitHubAchievementSyncClient
         var normalizedLeft = Normalize(left);
         return normalizedLeft.Length > 0
             && string.Equals(normalizedLeft, Normalize(right), StringComparison.OrdinalIgnoreCase);
+    }
+
+
+    /// <summary>
+    /// Reads a Contents API file and falls back to the Git Blobs API when GitHub returns encoding="none"
+    /// for a larger file. This is required for native saves such as Elden Ring's multi-megabyte .co2 files.
+    /// </summary>
+    private async Task<RemoteContentsFile?> ReadContentsFileWithBlobFallbackAsync(
+        string token,
+        GitHubSyncTarget target,
+        string repositoryPath,
+        CancellationToken cancellationToken)
+    {
+        var remote = await ReadContentsFileAsync(token, target, repositoryPath, cancellationToken).ConfigureAwait(false);
+        if (remote?.Content is not null) return remote;
+
+        // null means either that the file does not exist or that the Contents API could not return its bytes.
+        if (remote is null) return null;
+
+        try
+        {
+            using var response = await SendAsync(HttpMethod.Get,
+                $"repos/{Escape(target.Owner)}/{Escape(target.Repository)}/git/blobs/{Escape(remote.Sha)}",
+                token, null, cancellationToken).ConfigureAwait(false);
+            using var json = await GitHubDeviceFlowClient.ReadJsonAsync(response, cancellationToken).ConfigureAwait(false);
+            var root = json.RootElement;
+            if (!string.Equals(GitHubDeviceFlowClient.OptionalString(root, "encoding"), "base64", StringComparison.Ordinal))
+                return remote;
+            var blobSha = GitHubDeviceFlowClient.OptionalString(root, "sha");
+            if (!string.Equals(blobSha, remote.Sha, StringComparison.OrdinalIgnoreCase))
+                return remote;
+            var encoded = GitHubDeviceFlowClient.RequiredString(root, "content").Replace("\n", "").Replace("\r", "");
+            try { return new RemoteContentsFile(remote.Sha, Convert.FromBase64String(encoded)); }
+            catch (FormatException) { return remote; }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception) when (exception is GitHubApiException or HttpRequestException or IOException or JsonException or InvalidOperationException)
+        {
+            // Preserve the original file and manifest when large content cannot be fetched safely.
+            return remote;
+        }
     }
 
     private async Task<GitHubContentsWriteResult> DeleteContentsApiFileAsync(

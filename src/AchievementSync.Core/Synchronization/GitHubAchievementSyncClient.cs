@@ -749,12 +749,13 @@ public sealed class GitHubAchievementSyncClient
         GitHubSyncTarget target,
         IReadOnlyList<SaveBackupPlan> plans,
         IProgress<SaveBackupProgress>? progress = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Func<string, CancellationToken, Task<string?>>? nativeTitleLookupAsync = null)
     {
         ValidateTarget(target);
         await VerifyTargetOwnerAsync(token, target, cancellationToken).ConfigureAwait(false);
         if (UsesContentsApi(token))
-            return await PushSaveBackupWithContentsApiAsync(token, target, plans, progress, cancellationToken).ConfigureAwait(false);
+            return await PushSaveBackupWithContentsApiAsync(token, target, plans, progress, cancellationToken, nativeTitleLookupAsync).ConfigureAwait(false);
         EnsureGitBlobWriteToken(token);
 
         var totalFiles = plans.Sum(plan => plan.Items.Count + 1); // one extra slot per plan for the manifest
@@ -800,6 +801,7 @@ public sealed class GitHubAchievementSyncClient
         var pushed = 0;
         var unchanged = 0;
         var failed = 0;
+        var successfullyMappedSaves = new List<ManifestSaveEntry>();
 
         foreach (var plan in plans.OrderBy(plan => plan.AppId, StringComparer.Ordinal))
         {
@@ -967,6 +969,13 @@ public sealed class GitHubAchievementSyncClient
                     unchanged++;
                     report.Add($"{plan.AppId} — restoration-manifest.json unchanged");
                 }
+
+                if (AppIdValidator.IsValid(plan.AppId)
+                    && string.Equals(repositoryFolder, $"AppID/{plan.AppId}", StringComparison.Ordinal))
+                {
+                    successfullyMappedSaves.AddRange(plan.Manifest.Saves
+                        .Where(entry => successfullyStoredPaths.Contains(entry.RepoPath)));
+                }
             }
             catch (Exception exception) when (exception is GitHubApiException or IOException or ArgumentException)
             {
@@ -981,8 +990,15 @@ public sealed class GitHubAchievementSyncClient
 
         if (treeEntries.Count == 0)
         {
-            progress?.Report(new SaveBackupProgress(totalFiles, totalFiles, totalBytes, totalBytes, "Nothing to upload"));
-            return new SaveBackupResult(false, null, pushed, unchanged, failed, report);
+            var migration = await MigrateLegacyNativeBackupFoldersAsync(
+                token, target, successfullyMappedSaves, nativeTitleLookupAsync, cancellationToken).ConfigureAwait(false);
+            report.AddRange(migration.Report);
+            progress?.Report(new SaveBackupProgress(totalFiles, totalFiles, totalBytes, totalBytes,
+                migration.CommitUrl is null ? "Nothing to upload" : "Legacy Native backups migrated"));
+            var migrationChanged = migration.CommitUrl is not null || migration.FilesCopied > 0
+                || migration.FilesRemoved > 0 || migration.ManifestsRemoved > 0;
+            return new SaveBackupResult(migrationChanged, migration.CommitUrl,
+                pushed + migration.FilesCopied, unchanged, failed + migration.Failures, report);
         }
 
         using var treeResponse = await SendAsync(HttpMethod.Post,
@@ -1006,10 +1022,15 @@ public sealed class GitHubAchievementSyncClient
             new { sha = newCommitSha, force = false }, cancellationToken).ConfigureAwait(false);
         _ = await GitHubDeviceFlowClient.ReadJsonAsync(updateResponse, cancellationToken).ConfigureAwait(false);
 
-        progress?.Report(new SaveBackupProgress(totalFiles, totalFiles, totalBytes, totalBytes, "Backup pushed"));
+        var commitUrl = $"https://github.com/{target.Owner}/{target.Repository}/commit/{newCommitSha}";
+        var migrationAfterPush = await MigrateLegacyNativeBackupFoldersAsync(
+            token, target, successfullyMappedSaves, nativeTitleLookupAsync, cancellationToken).ConfigureAwait(false);
+        report.AddRange(migrationAfterPush.Report);
+        progress?.Report(new SaveBackupProgress(totalFiles, totalFiles, totalBytes, totalBytes,
+            migrationAfterPush.CommitUrl is null ? "Backup pushed" : "Backup pushed; legacy Native backups migrated"));
         return new SaveBackupResult(true,
-            $"https://github.com/{target.Owner}/{target.Repository}/commit/{newCommitSha}",
-            pushed, unchanged, failed, report);
+            migrationAfterPush.CommitUrl ?? commitUrl,
+            pushed + migrationAfterPush.FilesCopied, unchanged, failed + migrationAfterPush.Failures, report);
     }
 
     private async Task<SaveBackupResult> PushSaveBackupWithContentsApiAsync(
@@ -1017,7 +1038,8 @@ public sealed class GitHubAchievementSyncClient
         GitHubSyncTarget target,
         IReadOnlyList<SaveBackupPlan> plans,
         IProgress<SaveBackupProgress>? progress,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<string, CancellationToken, Task<string?>>? nativeTitleLookupAsync)
     {
         var totalFiles = plans.Sum(plan => plan.Items.Count + 1);
         var totalBytes = plans.Sum(plan => plan.Manifest.Saves.Sum(save => save.Size));
@@ -1056,6 +1078,7 @@ public sealed class GitHubAchievementSyncClient
         var unchanged = 0;
         var failed = 0;
         string? commitUrl = null;
+        var successfullyMappedSaves = new List<ManifestSaveEntry>();
         foreach (var plan in plans.OrderBy(plan => plan.AppId, StringComparer.Ordinal))
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -1077,7 +1100,7 @@ public sealed class GitHubAchievementSyncClient
                 {
                     if (string.IsNullOrEmpty(item.RepoPath)
                         || !item.RepoPath.StartsWith(folder + "/", StringComparison.Ordinal)
-                        || item.RepoPath.Contains("..", StringComparison.Ordinal))
+                        || !IsSafeRepositoryRelativePath(item.RepoPath))
                         throw new InvalidDataException("A backup item contained a path outside its backup folder.");
 
                     if (string.Equals(item.RepoPath, $"AppID/{plan.AppId}/achievements.json", StringComparison.Ordinal))
@@ -1188,6 +1211,13 @@ public sealed class GitHubAchievementSyncClient
                     pushed++;
                     report.Add($"{plan.AppId} — restoration-manifest.json pushed");
                 }
+
+                if (AppIdValidator.IsValid(plan.AppId)
+                    && string.Equals(folder, $"AppID/{plan.AppId}", StringComparison.Ordinal))
+                {
+                    successfullyMappedSaves.AddRange(plan.Manifest.Saves
+                        .Where(save => successfullyStoredPaths.Contains(save.RepoPath)));
+                }
             }
             catch (Exception exception) when (exception is GitHubApiException or IOException or ArgumentException or InvalidDataException)
             {
@@ -1200,9 +1230,479 @@ public sealed class GitHubAchievementSyncClient
                 $"{filesProcessed}/{totalFiles} files: {plan.AppId} manifest done"));
         }
 
+        var migrationAfterPush = await MigrateLegacyNativeBackupFoldersAsync(
+            token, target, successfullyMappedSaves, nativeTitleLookupAsync, cancellationToken).ConfigureAwait(false);
+        report.AddRange(migrationAfterPush.Report);
         progress?.Report(new SaveBackupProgress(totalFiles, totalFiles, totalBytes, totalBytes,
-            commitUrl is null ? "Nothing to upload" : "OAuth backup pushed"));
-        return new SaveBackupResult(commitUrl is not null, commitUrl, pushed, unchanged, failed, report);
+            migrationAfterPush.CommitUrl is not null ? "OAuth backup pushed; legacy Native backups migrated"
+                : commitUrl is null ? "Nothing to upload" : "OAuth backup pushed"));
+        var migrationChanged = migrationAfterPush.CommitUrl is not null || migrationAfterPush.FilesCopied > 0
+            || migrationAfterPush.FilesRemoved > 0 || migrationAfterPush.ManifestsRemoved > 0;
+        return new SaveBackupResult(commitUrl is not null || migrationChanged,
+            migrationAfterPush.CommitUrl ?? commitUrl,
+            pushed + migrationAfterPush.FilesCopied, unchanged, failed + migrationAfterPush.Failures, report);
+    }
+
+
+    private sealed record NativeSaveBackupMigrationResult(
+        string? CommitUrl,
+        int FilesCopied,
+        int FilesRemoved,
+        int ManifestsRemoved,
+        int Failures,
+        IReadOnlyList<string> Report)
+    {
+        public static NativeSaveBackupMigrationResult Empty { get; } = new(null, 0, 0, 0, 0, []);
+    }
+
+    /// <summary>
+    /// Migrates older Native save backups after Steam has verified the game title. Files are copied into the
+    /// numeric AppID folder, their SHA-256 is checked, the destination manifest is committed, and only then
+    /// are the legacy copies removed. Unknown/non-Steam games are retained.
+    /// </summary>
+    private async Task<NativeSaveBackupMigrationResult> MigrateLegacyNativeBackupFoldersAsync(
+        string token,
+        GitHubSyncTarget target,
+        IReadOnlyList<ManifestSaveEntry> successfullyMappedSaves,
+        Func<string, CancellationToken, Task<string?>>? titleLookupAsync,
+        CancellationToken cancellationToken)
+    {
+        if (titleLookupAsync is null) return NativeSaveBackupMigrationResult.Empty;
+
+        var report = new List<string>();
+        var filesCopied = 0;
+        var filesRemoved = 0;
+        var manifestsRemoved = 0;
+        var failures = 0;
+
+        try
+        {
+            var headSha = await GetBranchHeadAsync(token, target, cancellationToken).ConfigureAwait(false);
+            using var commitResponse = await SendAsync(HttpMethod.Get,
+                $"repos/{Escape(target.Owner)}/{Escape(target.Repository)}/git/commits/{Escape(headSha)}",
+                token, null, cancellationToken).ConfigureAwait(false);
+            using var commit = await GitHubDeviceFlowClient.ReadJsonAsync(commitResponse, cancellationToken).ConfigureAwait(false);
+            var treeSha = GitHubDeviceFlowClient.RequiredString(commit.RootElement.GetProperty("tree"), "sha");
+            using var treeResponse = await SendAsync(HttpMethod.Get,
+                $"repos/{Escape(target.Owner)}/{Escape(target.Repository)}/git/trees/{Escape(treeSha)}?recursive=1",
+                token, null, cancellationToken).ConfigureAwait(false);
+            using var tree = await GitHubDeviceFlowClient.ReadJsonAsync(treeResponse, cancellationToken).ConfigureAwait(false);
+
+            if (tree.RootElement.TryGetProperty("truncated", out var truncated)
+                && truncated.ValueKind == JsonValueKind.True)
+            {
+                report.Add("Legacy Native backup migration was skipped because the repository tree was too large to enumerate safely.");
+                return new NativeSaveBackupMigrationResult(null, 0, 0, 0, 1, report);
+            }
+
+            var treePaths = tree.RootElement.TryGetProperty("tree", out var treeEntries)
+                && treeEntries.ValueKind == JsonValueKind.Array
+                ? treeEntries.EnumerateArray()
+                    .Where(entry => entry.TryGetProperty("type", out var type)
+                        && type.ValueKind == JsonValueKind.String
+                        && string.Equals(type.GetString(), "blob", StringComparison.Ordinal))
+                    .Select(entry => entry.TryGetProperty("path", out var path) && path.ValueKind == JsonValueKind.String
+                        ? path.GetString()
+                        : null)
+                    .Where(path => path is not null)
+                    .Select(path => path!)
+                    .ToHashSet(StringComparer.Ordinal)
+                : new HashSet<string>(StringComparer.Ordinal);
+
+            var legacyManifests = new List<(string Path, string Folder, string GameTitle, RestorationManifest Manifest)>();
+            foreach (var manifestPath in treePaths
+                .Where(path => path.StartsWith("AppID/_platforms/Native/", StringComparison.Ordinal)
+                    && path.EndsWith("/restoration-manifest.json", StringComparison.Ordinal))
+                .Order(StringComparer.Ordinal))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var folder = manifestPath[..^"/restoration-manifest.json".Length];
+                var segments = folder.Split('/');
+                if (segments.Length != 5
+                    || segments[0] != "AppID" || segments[1] != "_platforms" || segments[2] != "Native"
+                    || !IsSafeRepositorySegment(segments[3]) || !IsSafeRepositorySegment(segments[4]))
+                    continue;
+
+                var remoteManifest = await ReadContentsFileWithBlobFallbackAsync(token, target, manifestPath, cancellationToken).ConfigureAwait(false);
+                if (remoteManifest is null) continue;
+                if (remoteManifest.Content is not { } manifestBytes)
+                {
+                    failures++;
+                    continue;
+                }
+                var manifest = RestorationManifest.FromJson(Encoding.UTF8.GetString(manifestBytes));
+                if (manifest is null) continue;
+
+                if ((manifest.Saves ?? []).Count == 0)
+                {
+                    // Remove an empty folder manifest only when it is the only tracked file in that folder.
+                    var folderHasOtherFiles = treePaths.Any(path =>
+                        path.StartsWith(folder + "/", StringComparison.Ordinal)
+                        && !string.Equals(path, manifestPath, StringComparison.Ordinal));
+                    if (!folderHasOtherFiles)
+                    {
+                        try
+                        {
+                            await DeleteContentsApiFileAsync(token, target, manifestPath, remoteManifest,
+                                "AchievementSync: remove empty Native save manifest", cancellationToken).ConfigureAwait(false);
+                            manifestsRemoved++;
+                        }
+                        catch (Exception exception) when (exception is GitHubApiException or IOException or InvalidDataException or ArgumentException)
+                        {
+                            failures++;
+                        }
+                    }
+                    continue;
+                }
+
+                legacyManifests.Add((manifestPath, folder, segments[4], manifest with { RepositoryFolder = folder }));
+            }
+
+            var appIdsByTitle = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var titles = legacyManifests.Select(item => item.GameTitle)
+                .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            await Parallel.ForEachAsync(titles,
+                new ParallelOptions { MaxDegreeOfParallelism = 3, CancellationToken = cancellationToken },
+                async (title, lookupToken) =>
+                {
+                    try
+                    {
+                        var appId = await titleLookupAsync(title, lookupToken).ConfigureAwait(false);
+                        if (AppIdValidator.IsValid(appId)) appIdsByTitle[title] = appId!;
+                    }
+                    catch (OperationCanceledException) when (lookupToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch
+                    {
+                        // Network failures and ambiguous/unverified Steam results keep the Native backup intact.
+                    }
+                }).ConfigureAwait(false);
+
+            foreach (var legacy in legacyManifests)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!appIdsByTitle.TryGetValue(legacy.GameTitle, out var appId)) continue;
+
+                var targetFolder = $"AppID/{appId}";
+                var targetManifestPath = $"{targetFolder}/restoration-manifest.json";
+                var targetManifestFile = await ReadContentsFileWithBlobFallbackAsync(token, target, targetManifestPath, cancellationToken).ConfigureAwait(false);
+                if (targetManifestFile is { Content: null })
+                {
+                    failures++;
+                    continue;
+                }
+
+                var targetManifest = targetManifestFile is null
+                    ? RestorationManifest.Create(appId, legacy.Manifest.AchievementFormat,
+                        legacy.Manifest.AchievementSourcePath, legacy.Manifest.AchievementSourceName, [], targetFolder)
+                    : RestorationManifest.FromJson(Encoding.UTF8.GetString(targetManifestFile.Content!));
+                if (targetManifest is null) { failures++; continue; }
+
+                var targetSaves = (targetManifest.Saves ?? []).ToList();
+                var entriesToAdd = new List<ManifestSaveEntry>();
+                var nativePathsSafeToRemove = new HashSet<string>(StringComparer.Ordinal);
+                var destinationPathsCreated = new List<string>();
+
+                foreach (var oldEntry in legacy.Manifest.Saves ?? [])
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var oldPrefix = legacy.Folder + "/save/";
+                    if (string.IsNullOrWhiteSpace(oldEntry.RepoPath)
+                        || !oldEntry.RepoPath.StartsWith(oldPrefix, StringComparison.Ordinal)
+                        || !IsSafeRepositoryRelativePath(oldEntry.RepoPath)
+                        || !IsSafeRepositorySegment(oldEntry.RootKey))
+                        continue;
+
+                    var relativePath = oldEntry.RelativePath.Replace('\\', '/').TrimStart('/');
+                    if (string.IsNullOrWhiteSpace(relativePath)
+                        || !IsSafeRepositoryRelativePath("relative/" + relativePath))
+                        continue;
+
+                    var currentMappedEntry = successfullyMappedSaves.FirstOrDefault(entry =>
+                        SourcePathsMatch(entry.SourcePath, oldEntry.SourcePath)
+                        && entry.RepoPath.StartsWith(targetFolder + "/save/", StringComparison.Ordinal));
+
+                    var destinationPath = currentMappedEntry?.RepoPath
+                        ?? $"{targetFolder}/save/{oldEntry.RootKey}/{relativePath}";
+                    if (!destinationPath.StartsWith(targetFolder + "/save/", StringComparison.Ordinal)
+                        || !IsSafeRepositoryRelativePath(destinationPath))
+                        continue;
+
+                    var existingTargetEntry = targetSaves.FirstOrDefault(entry =>
+                        SourcePathsMatch(entry.SourcePath, oldEntry.SourcePath)
+                        || (string.Equals(entry.RepoPath, destinationPath, StringComparison.Ordinal)
+                            && string.Equals(entry.Sha256, oldEntry.Sha256, StringComparison.OrdinalIgnoreCase)));
+
+                    if (existingTargetEntry is not null)
+                    {
+                        var existingTargetFile = await ReadContentsFileWithBlobFallbackAsync(
+                            token, target, existingTargetEntry.RepoPath, cancellationToken).ConfigureAwait(false);
+                        if (existingTargetFile is { Content: null })
+                        {
+                            failures++;
+                        }
+                        else if (existingTargetFile?.Content is { } targetBytes)
+                        {
+                            var actualTargetSha = Convert.ToHexString(SHA256.HashData(targetBytes));
+                            var currentRunConfirmsTarget = currentMappedEntry is not null
+                                && string.Equals(currentMappedEntry.RepoPath, existingTargetEntry.RepoPath, StringComparison.Ordinal)
+                                && string.Equals(currentMappedEntry.Sha256, existingTargetEntry.Sha256, StringComparison.OrdinalIgnoreCase)
+                                && string.Equals(actualTargetSha, currentMappedEntry.Sha256, StringComparison.OrdinalIgnoreCase);
+                            var identicalLegacyContent = string.Equals(actualTargetSha, oldEntry.Sha256, StringComparison.OrdinalIgnoreCase)
+                                && string.Equals(existingTargetEntry.Sha256, oldEntry.Sha256, StringComparison.OrdinalIgnoreCase);
+                            if (currentRunConfirmsTarget || identicalLegacyContent)
+                                nativePathsSafeToRemove.Add(oldEntry.RepoPath);
+                        }
+                        continue;
+                    }
+
+                    var destinationFile = await ReadContentsFileWithBlobFallbackAsync(token, target, destinationPath, cancellationToken).ConfigureAwait(false);
+                    if (destinationFile is not null)
+                    {
+                        // Never overwrite a destination that is not represented by the target manifest.
+                        continue;
+                    }
+
+                    var sourceFile = await ReadContentsFileWithBlobFallbackAsync(token, target, oldEntry.RepoPath, cancellationToken).ConfigureAwait(false);
+                    if (sourceFile is null) continue;
+                    if (sourceFile.Content is not { } sourceBytes)
+                    {
+                        failures++;
+                        continue;
+                    }
+
+                    var sourceSha = Convert.ToHexString(SHA256.HashData(sourceBytes));
+                    if (!string.Equals(sourceSha, oldEntry.Sha256, StringComparison.OrdinalIgnoreCase)
+                        || (oldEntry.Size > 0 && sourceBytes.LongLength != oldEntry.Size))
+                    {
+                        failures++;
+                        continue;
+                    }
+
+                    try
+                    {
+                        await PutContentsApiFileAsync(token, target, destinationPath, sourceBytes,
+                            "AchievementSync: migrate verified Native save to Steam AppID", destinationFile, cancellationToken).ConfigureAwait(false);
+                        entriesToAdd.Add(oldEntry with { RepoPath = destinationPath });
+                        destinationPathsCreated.Add(destinationPath);
+                    }
+                    catch (Exception exception) when (exception is GitHubApiException or IOException or InvalidDataException or ArgumentException)
+                    {
+                        failures++;
+                    }
+                }
+
+                if (entriesToAdd.Count > 0)
+                {
+                    var mergedTargetManifest = targetManifest with
+                    {
+                        AppId = appId,
+                        Saves = targetSaves.Concat(entriesToAdd)
+                            .GroupBy(entry => entry.RepoPath, StringComparer.Ordinal)
+                            .Select(group => group.Last())
+                            .OrderBy(entry => entry.RepoPath, StringComparer.Ordinal)
+                            .ToArray(),
+                        RepositoryFolder = targetFolder
+                    };
+                    try
+                    {
+                        var latestTargetManifest = await ReadContentsFileWithBlobFallbackAsync(
+                            token, target, targetManifestPath, cancellationToken).ConfigureAwait(false);
+                        if (latestTargetManifest is { Content: null })
+                            throw new GitHubApiException("The AppID restoration manifest is too large to update safely.");
+                        await PutContentsApiFileAsync(token, target, targetManifestPath,
+                            Encoding.UTF8.GetBytes(mergedTargetManifest.ToJson()),
+                            "AchievementSync: record migrated Native saves", latestTargetManifest, cancellationToken).ConfigureAwait(false);
+
+                        foreach (var entry in entriesToAdd)
+                        {
+                            var oldEntry = legacy.Manifest.Saves.First(candidate =>
+                                SourcePathsMatch(candidate.SourcePath, entry.SourcePath)
+                                && string.Equals(candidate.Sha256, entry.Sha256, StringComparison.OrdinalIgnoreCase));
+                            nativePathsSafeToRemove.Add(oldEntry.RepoPath);
+                        }
+                        filesCopied += entriesToAdd.Count;
+                    }
+                    catch (Exception exception) when (exception is GitHubApiException or IOException or InvalidDataException or ArgumentException)
+                    {
+                        failures++;
+                        // Roll back destination files if their manifest could not be committed; keep Native originals.
+                        foreach (var path in destinationPathsCreated)
+                        {
+                            try
+                            {
+                                var orphan = await ReadContentsFileWithBlobFallbackAsync(token, target, path, cancellationToken).ConfigureAwait(false);
+                                if (orphan is not null)
+                                    await DeleteContentsApiFileAsync(token, target, path, orphan,
+                                        "AchievementSync: roll back unreferenced Native migration file", cancellationToken).ConfigureAwait(false);
+                            }
+                            catch { }
+                        }
+                        entriesToAdd.Clear();
+                    }
+                }
+
+                var removedPaths = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var oldPath in nativePathsSafeToRemove)
+                {
+                    try
+                    {
+                        var oldFile = await ReadContentsFileWithBlobFallbackAsync(token, target, oldPath, cancellationToken).ConfigureAwait(false);
+                        if (oldFile is not null)
+                            await DeleteContentsApiFileAsync(token, target, oldPath, oldFile,
+                                "AchievementSync: remove verified Native save duplicate", cancellationToken).ConfigureAwait(false);
+                        removedPaths.Add(oldPath);
+                        filesRemoved++;
+                    }
+                    catch (Exception exception) when (exception is GitHubApiException or IOException or InvalidDataException or ArgumentException)
+                    {
+                        failures++;
+                    }
+                }
+
+                if (removedPaths.Count > 0)
+                {
+                    var latestLegacyManifest = await ReadContentsFileWithBlobFallbackAsync(
+                        token, target, legacy.Path, cancellationToken).ConfigureAwait(false);
+                    if (latestLegacyManifest?.Content is { } latestManifestBytes)
+                    {
+                        var latestManifest = RestorationManifest.FromJson(Encoding.UTF8.GetString(latestManifestBytes));
+                        if (latestManifest is not null)
+                        {
+                            var remaining = (latestManifest.Saves ?? [])
+                                .Where(entry => !removedPaths.Contains(entry.RepoPath))
+                                .ToArray();
+                            var untrackedFilesRemain = treePaths.Any(path =>
+                                path.StartsWith(legacy.Folder + "/", StringComparison.Ordinal)
+                                && !string.Equals(path, legacy.Path, StringComparison.Ordinal)
+                                && !(legacy.Manifest.Saves ?? []).Any(entry => string.Equals(entry.RepoPath, path, StringComparison.Ordinal)));
+
+                            try
+                            {
+                                if (remaining.Length == 0 && !untrackedFilesRemain)
+                                {
+                                    await DeleteContentsApiFileAsync(token, target, legacy.Path, latestLegacyManifest,
+                                        "AchievementSync: remove fully migrated Native manifest", cancellationToken).ConfigureAwait(false);
+                                    manifestsRemoved++;
+                                }
+                                else if (remaining.Length != (latestManifest.Saves ?? []).Count)
+                                {
+                                    var updatedLegacy = latestManifest with { Saves = remaining, RepositoryFolder = legacy.Folder };
+                                    await PutContentsApiFileAsync(token, target, legacy.Path,
+                                        Encoding.UTF8.GetBytes(updatedLegacy.ToJson()),
+                                        "AchievementSync: update remaining Native save manifest", latestLegacyManifest, cancellationToken).ConfigureAwait(false);
+                                }
+                            }
+                            catch (Exception exception) when (exception is GitHubApiException or IOException or InvalidDataException or ArgumentException)
+                            {
+                                failures++;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (filesCopied > 0 || filesRemoved > 0)
+                report.Add($"Migrated {filesCopied:N0} verified Steam save file(s) from old Native folders and removed {filesRemoved:N0} obsolete Native copies.");
+            if (manifestsRemoved > 0)
+                report.Add($"Removed {manifestsRemoved:N0} empty or fully migrated Native restoration manifest(s).");
+            if (failures > 0)
+                report.Add($"Legacy Native migration left {failures:N0} item(s) untouched because their content or repository state could not be verified.");
+
+            string? latestCommitUrl = null;
+            if (filesCopied > 0 || filesRemoved > 0 || manifestsRemoved > 0)
+            {
+                var latestHead = await GetBranchHeadAsync(token, target, cancellationToken).ConfigureAwait(false);
+                latestCommitUrl = $"https://github.com/{target.Owner}/{target.Repository}/commit/{latestHead}";
+            }
+            return new NativeSaveBackupMigrationResult(latestCommitUrl, filesCopied, filesRemoved, manifestsRemoved, failures, report);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            failures++;
+            report.Add("Legacy Native backup migration could not complete. Existing Native backups were retained where possible.");
+            return new NativeSaveBackupMigrationResult(null, filesCopied, filesRemoved, manifestsRemoved, failures, report);
+        }
+    }
+
+    private static bool SourcePathsMatch(string? left, string? right)
+    {
+        static string Normalize(string? value) => string.IsNullOrWhiteSpace(value)
+            ? string.Empty
+            : value.Trim().Replace('/', '\\').TrimEnd('\\');
+        var normalizedLeft = Normalize(left);
+        return normalizedLeft.Length > 0
+            && string.Equals(normalizedLeft, Normalize(right), StringComparison.OrdinalIgnoreCase);
+    }
+
+
+    /// <summary>
+    /// Reads a Contents API file and falls back to the Git Blobs API when GitHub returns encoding="none"
+    /// for a larger file. This is required for native saves such as Elden Ring's multi-megabyte .co2 files.
+    /// </summary>
+    private async Task<RemoteContentsFile?> ReadContentsFileWithBlobFallbackAsync(
+        string token,
+        GitHubSyncTarget target,
+        string repositoryPath,
+        CancellationToken cancellationToken)
+    {
+        var remote = await ReadContentsFileAsync(token, target, repositoryPath, cancellationToken).ConfigureAwait(false);
+        if (remote?.Content is not null) return remote;
+
+        // null means either that the file does not exist or that the Contents API could not return its bytes.
+        if (remote is null) return null;
+
+        try
+        {
+            using var response = await SendAsync(HttpMethod.Get,
+                $"repos/{Escape(target.Owner)}/{Escape(target.Repository)}/git/blobs/{Escape(remote.Sha)}",
+                token, null, cancellationToken).ConfigureAwait(false);
+            using var json = await GitHubDeviceFlowClient.ReadJsonAsync(response, cancellationToken).ConfigureAwait(false);
+            var root = json.RootElement;
+            if (!string.Equals(GitHubDeviceFlowClient.OptionalString(root, "encoding"), "base64", StringComparison.Ordinal))
+                return remote;
+            var blobSha = GitHubDeviceFlowClient.OptionalString(root, "sha");
+            if (!string.Equals(blobSha, remote.Sha, StringComparison.OrdinalIgnoreCase))
+                return remote;
+            var encoded = GitHubDeviceFlowClient.RequiredString(root, "content").Replace("\n", "").Replace("\r", "");
+            try { return new RemoteContentsFile(remote.Sha, Convert.FromBase64String(encoded)); }
+            catch (FormatException) { return remote; }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception) when (exception is GitHubApiException or HttpRequestException or IOException or JsonException or InvalidOperationException)
+        {
+            // Preserve the original file and manifest when large content cannot be fetched safely.
+            return remote;
+        }
+    }
+
+    private async Task<GitHubContentsWriteResult> DeleteContentsApiFileAsync(
+        string token,
+        GitHubSyncTarget target,
+        string repositoryPath,
+        RemoteContentsFile remote,
+        string message,
+        CancellationToken cancellationToken)
+    {
+        ValidateContentsApiPath(repositoryPath);
+        var body = new { message, sha = remote.Sha, branch = target.Branch };
+        var path = $"repos/{Escape(target.Owner)}/{Escape(target.Repository)}/contents/{EscapePath(repositoryPath)}";
+        using var response = await SendAsync(HttpMethod.Delete, path, token, body, cancellationToken).ConfigureAwait(false);
+        using var json = await GitHubDeviceFlowClient.ReadJsonAsync(response, cancellationToken).ConfigureAwait(false);
+        var commit = json.RootElement.GetProperty("commit");
+        var commitSha = GitHubDeviceFlowClient.RequiredString(commit, "sha");
+        var commitUrl = GitHubDeviceFlowClient.OptionalString(commit, "html_url")
+            ?? $"https://github.com/{target.Owner}/{target.Repository}/commit/{commitSha}";
+        return new GitHubContentsWriteResult(commitSha, commitUrl);
     }
 
     /// <summary>Reads one AppID's backup from the repository: the manifest, achievements.json, and every save file.</summary>

@@ -887,6 +887,13 @@ try
                 .ToArray();
             return JsonResponse(JsonSerializer.Serialize(new { tree = treeEntries, truncated = false }));
         }
+        if (request.Method == HttpMethod.Get && path.EndsWith("/git/blobs/legacy-large-save", StringComparison.Ordinal))
+            return JsonResponse(JsonSerializer.Serialize(new
+            {
+                sha = "legacy-large-save",
+                encoding = "base64",
+                content = Convert.ToBase64String(migrationSaveBytes)
+            }));
         if (path.StartsWith(contentsPrefix, StringComparison.Ordinal))
         {
             var repoPath = Uri.UnescapeDataString(path[contentsPrefix.Length..]);
@@ -894,6 +901,14 @@ try
             {
                 if (!migrationFiles.TryGetValue(repoPath, out var bytes))
                     return new HttpResponseMessage(HttpStatusCode.NotFound);
+                if (repoPath == migrationNativeSavePath)
+                    return JsonResponse(JsonSerializer.Serialize(new
+                    {
+                        type = "file",
+                        encoding = "none",
+                        sha = "legacy-large-save",
+                        content = string.Empty
+                    }));
                 return JsonResponse(JsonSerializer.Serialize(new
                 {
                     type = "file",

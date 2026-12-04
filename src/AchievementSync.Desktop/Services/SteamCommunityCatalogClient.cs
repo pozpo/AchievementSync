@@ -149,7 +149,7 @@ public sealed class SteamCommunityCatalogClient
         {
             Timeout = TimeSpan.FromSeconds(12)
         };
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("AchievementSync/1.4.0 (+achievement catalog cache)");
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("AchievementSync/1.5.0 (+achievement catalog cache)");
         client.DefaultRequestHeaders.AcceptLanguage.ParseAdd("en-US,en;q=0.9");
         return client;
     }

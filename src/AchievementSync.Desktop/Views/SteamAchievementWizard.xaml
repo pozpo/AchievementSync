@@ -5,251 +5,437 @@
       xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
       xmlns:local="clr-namespace:AchievementSync.Desktop.ViewModels"
       mc:Ignorable="d"
-      d:DesignWidth="900" d:DesignHeight="700">
+      d:DesignWidth="900" d:DesignHeight="700"
+      ToolTipService.InitialShowDelay="350" ToolTipService.ShowDuration="30000"
+      ToolTipService.BetweenShowDelay="120" ToolTipService.ShowOnDisabled="True">
     <Page.Resources>
-        <Style TargetType="TextBlock" x:Key="StepNumber">
-            <Setter Property="FontSize" Value="14"/>
-            <Setter Property="FontWeight" Value="SemiBold"/>
-            <Setter Property="Foreground" Value="#7667F4"/>
-            <Setter Property="Margin" Value="0,0,8,0"/>
-        </Style>
-        <Style TargetType="TextBlock" x:Key="SubtitleText">
-            <Setter Property="FontSize" Value="11"/>
-            <Setter Property="Foreground" Value="#AAB5C5"/>
-            <Setter Property="TextWrapping" Value="Wrap"/>
-            <Setter Property="Margin" Value="0,0,0,16"/>
-        </Style>
-        <Style TargetType="TextBox" x:Key="WizardInput" BasedOn="{StaticResource SearchBox}">
-            <Setter Property="Height" Value="34"/>
-            <Setter Property="Padding" Value="8,6"/>
-            <Setter Property="VerticalContentAlignment" Value="Center"/>
-        </Style>
-        <Style TargetType="PasswordBox" x:Key="WizardPassword" BasedOn="{StaticResource SecretBox}">
-            <Setter Property="Height" Value="34"/>
-            <Setter Property="Padding" Value="8,6"/>
-            <Setter Property="VerticalContentAlignment" Value="Center"/>
-        </Style>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="pack://application:,,,/AchievementSync;component/Themes/WindowKit.xaml"/>
+            </ResourceDictionary.MergedDictionaries>
+
+            <!-- Existing style keys are kept so nothing that references them breaks. -->
+            <Style TargetType="TextBlock" x:Key="StepNumber" BasedOn="{StaticResource Modern.Text.Caption}">
+                <Setter Property="FontSize" Value="12"/>
+                <Setter Property="FontWeight" Value="SemiBold"/>
+                <Setter Property="Foreground" Value="{StaticResource Modern.AccentGlowBrush}"/>
+                <Setter Property="Margin" Value="12,0,0,0"/>
+                <Setter Property="TextWrapping" Value="NoWrap"/>
+            </Style>
+            <Style TargetType="TextBlock" x:Key="SubtitleText" BasedOn="{StaticResource Modern.Text.Caption}">
+                <Setter Property="FontSize" Value="12"/>
+                <Setter Property="Margin" Value="0,4,0,0"/>
+            </Style>
+            <Style TargetType="TextBox" x:Key="WizardInput" BasedOn="{StaticResource Modern.TextBox}">
+                <Setter Property="MinHeight" Value="40"/>
+            </Style>
+            <Style TargetType="PasswordBox" x:Key="WizardPassword" BasedOn="{StaticResource Modern.SecretBox}">
+                <Setter Property="MinHeight" Value="40"/>
+            </Style>
+
+            <Style x:Key="Wizard.StepHeading" TargetType="TextBlock" BasedOn="{StaticResource Modern.Text.Section}">
+                <Setter Property="FontSize" Value="20"/>
+                <Setter Property="TextWrapping" Value="Wrap"/>
+                <Setter Property="Margin" Value="0,0,0,8"/>
+            </Style>
+            <Style x:Key="Wizard.StepLead" TargetType="TextBlock" BasedOn="{StaticResource Modern.Text.Body}">
+                <Setter Property="Margin" Value="0,0,0,20"/>
+            </Style>
+            <Style x:Key="Wizard.FieldLabel" TargetType="TextBlock" BasedOn="{StaticResource Kit.FieldLabel}">
+                <Setter Property="Margin" Value="0,0,0,6"/>
+            </Style>
+            <Style x:Key="Wizard.Bullet" TargetType="TextBlock" BasedOn="{StaticResource Modern.Text.Caption}">
+                <Setter Property="FontSize" Value="12"/>
+                <Setter Property="LineHeight" Value="18"/>
+                <Setter Property="Margin" Value="0,0,0,5"/>
+            </Style>
+            <Style x:Key="Wizard.Value" TargetType="TextBlock" BasedOn="{StaticResource Modern.Text.Caption}">
+                <Setter Property="Foreground" Value="{StaticResource Modern.AccentGlowBrush}"/>
+                <Setter Property="FontSize" Value="12"/>
+                <Setter Property="Margin" Value="0,0,0,8"/>
+            </Style>
+
+            <!-- Padding follows the page width: roomy on large monitors, tight on small laptop windows. -->
+            <Style x:Key="Wizard.Gutter" TargetType="Border">
+                <Setter Property="Padding" Value="32,26"/>
+                <Style.Triggers>
+                    <DataTrigger Binding="{Binding ActualWidth, RelativeSource={RelativeSource AncestorType=Page}, Converter={StaticResource Kit.ValueBelow}, ConverterParameter=640}" Value="True">
+                        <Setter Property="Padding" Value="16,16"/>
+                    </DataTrigger>
+                </Style.Triggers>
+            </Style>
+        </ResourceDictionary>
     </Page.Resources>
 
-    <Grid Background="#0B0E14">
+    <Grid Background="{StaticResource Modern.CanvasBrush}">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
 
         <!-- Header -->
-        <Border Grid.Row="0" Padding="24,20,24,24" Background="#111721" BorderBrush="#1C2430" BorderThickness="0,0,0,1">
-            <Grid>
+        <Border Grid.Row="0" Style="{StaticResource Wizard.Gutter}" Background="{StaticResource Modern.SidebarBrush}" BorderBrush="{StaticResource Modern.StrokeBrush}" BorderThickness="0,0,0,1">
+            <Grid MaxWidth="760" HorizontalAlignment="Stretch">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*"/>
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
                 <StackPanel>
-                    <TextBlock Grid.Column="0" Text="{Binding PageTitle}" FontSize="20" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}"/>
+                    <TextBlock Grid.Column="0" Text="{Binding PageTitle}" Style="{StaticResource Modern.Text.Section}" FontSize="20" TextWrapping="Wrap"/>
                     <TextBlock Text="{Binding PageSubtitle}" Style="{StaticResource SubtitleText}"/>
                 </StackPanel>
-                <TextBlock Grid.Column="1" HorizontalAlignment="Right" VerticalAlignment="Center" Style="{StaticResource StepNumber}" Text="{Binding StepProgressText}"/>
+                <Border Grid.Column="1" Style="{StaticResource Modern.Chip}" VerticalAlignment="Center" Margin="12,0,0,0">
+                    <Border.ToolTip>
+                        <StackPanel>
+                            <TextBlock Style="{StaticResource Tip.Title}" Text="Progress"/>
+                            <TextBlock Style="{StaticResource Tip.Body}" Text="Where you are in the setup. You can go back to an earlier step at any time before applying."/>
+                        </StackPanel>
+                    </Border.ToolTip>
+                    <TextBlock HorizontalAlignment="Right" VerticalAlignment="Center" Style="{StaticResource StepNumber}" Margin="0" Text="{Binding StepProgressText}"/>
+                </Border>
             </Grid>
         </Border>
 
         <!-- Content -->
-        <Border Grid.Row="1" Padding="24">
-            <ScrollViewer VerticalScrollBarVisibility="Auto">
-                <StackPanel MaxWidth="700" Margin="0,0,0,0">
+        <Border Grid.Row="1" Style="{StaticResource Wizard.Gutter}">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <StackPanel MaxWidth="760" Margin="0,0,0,0">
 
                     <!-- Step 1: Welcome -->
                     <StackPanel Visibility="{Binding IsStepWelcome, Converter={StaticResource BoolToVisibility}}">
-                        <TextBlock Text="Welcome to Achievement Enabler" FontSize="18" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" Margin="0,0,0,12"/>
-                        <TextBlock Text="Set up permanent achievement support for your Steam games. This wizard runs generate_emu_config.exe locally on your PC — no external apps are downloaded or modified." FontSize="12" Foreground="#AAB5C5" TextWrapping="Wrap" Margin="0,0,0,20"/>
-                        <StackPanel Orientation="Horizontal" Margin="0,0,0,24">
-                            <Border Width="4" Height="4" Background="#69D9B3" CornerRadius="2" Margin="0,4,8,0"/>
-                            <TextBlock Text="Sign in once — credentials stay in Windows Credential Manager" FontSize="11" Foreground="#AAB5C5"/>
-                        </StackPanel>
-                        <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
-                            <Border Width="4" Height="4" Background="#69D9B3" CornerRadius="2" Margin="0,4,8,0"/>
-                            <TextBlock Text="Generate achievement JSON — runs your local generate_emu_config.exe" FontSize="11" Foreground="#AAB5C5"/>
-                        </StackPanel>
-                        <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
-                            <Border Width="4" Height="4" Background="#69D9B3" CornerRadius="2" Margin="0,4,8,0"/>
-                            <TextBlock Text="Review before applying — you approve every file before it is written" FontSize="11" Foreground="#AAB5C5"/>
-                        </StackPanel>
-                        <Button Content="Get started" Command="{Binding SignInCommand}" Style="{StaticResource PrimaryButton}" Padding="14,9" Margin="0,20,0,0" HorizontalAlignment="Left"/>
+                        <TextBlock Text="Welcome to Achievement Enabler" Style="{StaticResource Wizard.StepHeading}"/>
+                        <TextBlock Text="Set up permanent achievement support for your Steam games. This wizard runs generate_emu_config.exe locally on your PC — no external apps are downloaded or modified." Style="{StaticResource Wizard.StepLead}"/>
+
+                        <Border Style="{StaticResource Guide.Card}">
+                            <StackPanel>
+                                <TextBlock Text="What you'll do" Style="{StaticResource Guide.Heading}" Margin="0,0,0,10"/>
+                                <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                                    <Border Width="6" Height="6" Background="{StaticResource Modern.MintBrush}" CornerRadius="3" Margin="0,7,10,0" VerticalAlignment="Top"/>
+                                    <TextBlock Text="Sign in once — credentials stay in Windows Credential Manager" Style="{StaticResource Guide.Body}" MaxWidth="640"/>
+                                </StackPanel>
+                                <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                                    <Border Width="6" Height="6" Background="{StaticResource Modern.MintBrush}" CornerRadius="3" Margin="0,7,10,0" VerticalAlignment="Top"/>
+                                    <TextBlock Text="Generate achievement JSON — runs your local generate_emu_config.exe" Style="{StaticResource Guide.Body}" MaxWidth="640"/>
+                                </StackPanel>
+                                <StackPanel Orientation="Horizontal">
+                                    <Border Width="6" Height="6" Background="{StaticResource Modern.MintBrush}" CornerRadius="3" Margin="0,7,10,0" VerticalAlignment="Top"/>
+                                    <TextBlock Text="Review before applying — you approve every file before it is written" Style="{StaticResource Guide.Body}" MaxWidth="640"/>
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
+
+                        <Button Content="Get started" Command="{Binding SignInCommand}" Style="{StaticResource Kit.DialogPrimaryButton}" Margin="0,24,0,0" HorizontalAlignment="Left">
+                            <Button.ToolTip>
+                                <StackPanel>
+                                    <TextBlock Style="{StaticResource Tip.Title}" Text="Get started"/>
+                                    <TextBlock Style="{StaticResource Tip.Body}" Text="Begin with your Steam sign-in. Nothing is written to your game folder yet."/>
+                                </StackPanel>
+                            </Button.ToolTip>
+                        </Button>
                     </StackPanel>
 
                     <!-- Step 2: Sign in -->
                     <StackPanel Visibility="{Binding IsStepSignIn, Converter={StaticResource BoolToVisibility}}">
-                        <TextBlock Text="Sign in to Steam" FontSize="18" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" Margin="0,0,0,12"/>
-                        <TextBlock Text="Enter your Steam account login. Username and password are stored in Windows Credential Manager and are never sent anywhere except to the local generate_emu_config.exe." FontSize="12" Foreground="#AAB5C5" TextWrapping="Wrap" Margin="0,0,0,20"/>
+                        <TextBlock Text="Sign in to Steam" Style="{StaticResource Wizard.StepHeading}"/>
+                        <TextBlock Text="Enter your Steam account login. Username and password are stored in Windows Credential Manager and are never sent anywhere except to the local generate_emu_config.exe." Style="{StaticResource Wizard.StepLead}"/>
 
-                        <StackPanel Margin="0,0,0,12">
-                            <TextBlock Text="Username" FontSize="10" FontWeight="Bold" Foreground="#667386" Margin="0,0,0,4"/>
-                            <TextBox Text="{Binding SteamUsername, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource WizardInput}" ToolTip="Your Steam account name"/>
+                        <StackPanel Margin="0,0,0,14">
+                            <TextBlock Text="Username" Style="{StaticResource Wizard.FieldLabel}"/>
+                            <TextBox Text="{Binding SteamUsername, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource WizardInput}">
+                                <TextBox.ToolTip>
+                                    <StackPanel>
+                                        <TextBlock Style="{StaticResource Tip.Title}" Text="Steam username"/>
+                                        <TextBlock Style="{StaticResource Tip.Body}" Text="Your Steam account name"/>
+                                        <TextBlock Style="{StaticResource Tip.Hint}" Text="This is the name you sign in with, not your display name."/>
+                                    </StackPanel>
+                                </TextBox.ToolTip>
+                            </TextBox>
                         </StackPanel>
-                        <StackPanel Margin="0,0,0,12">
-                            <TextBlock Text="Password" FontSize="10" FontWeight="Bold" Foreground="#667386" Margin="0,0,0,4"/>
-                            <PasswordBox x:Name="SteamPasswordBox" Style="{StaticResource WizardPassword}" PasswordChanged="SteamPasswordBox_PasswordChanged" ToolTip="Your Steam account password"/>
+                        <StackPanel Margin="0,0,0,14">
+                            <TextBlock Text="Password" Style="{StaticResource Wizard.FieldLabel}"/>
+                            <PasswordBox x:Name="SteamPasswordBox" Style="{StaticResource WizardPassword}" PasswordChanged="SteamPasswordBox_PasswordChanged">
+                                <PasswordBox.ToolTip>
+                                    <StackPanel>
+                                        <TextBlock Style="{StaticResource Tip.Title}" Text="Steam password"/>
+                                        <TextBlock Style="{StaticResource Tip.Body}" Text="Your Steam account password"/>
+                                        <TextBlock Style="{StaticResource Tip.Hint}" Text="Stored in Windows Credential Manager on this PC."/>
+                                    </StackPanel>
+                                </PasswordBox.ToolTip>
+                            </PasswordBox>
                         </StackPanel>
 
-                        <StackPanel Orientation="Horizontal" Margin="0,16,0,0">
-                            <Button Content="Save credentials" Command="{Binding SignInCommand}" IsEnabled="{Binding CanSignIn}" Style="{StaticResource PrimaryButton}" Padding="14,9" HorizontalAlignment="Left"/>
-                            <TextBlock Text="{Binding SignInStatus}" FontSize="10" Foreground="#AAB5C5" Margin="12,6,0,0" VerticalAlignment="Center" TextWrapping="Wrap" MaxWidth="450"/>
-                        </StackPanel>
+                        <WrapPanel Margin="0,8,0,0">
+                            <Button Content="Save credentials" Command="{Binding SignInCommand}" IsEnabled="{Binding CanSignIn}" Style="{StaticResource Kit.DialogPrimaryButton}" Margin="0,0,14,6">
+                                <Button.ToolTip>
+                                    <StackPanel>
+                                        <TextBlock Style="{StaticResource Tip.Title}" Text="Save credentials"/>
+                                        <TextBlock Style="{StaticResource Tip.Body}" Text="Store your Steam login and continue to the next step."/>
+                                        <TextBlock Style="{StaticResource Tip.Hint}" Text="Available once both a username and a password are entered."/>
+                                    </StackPanel>
+                                </Button.ToolTip>
+                            </Button>
+                            <TextBlock Text="{Binding SignInStatus}" Style="{StaticResource Modern.Text.Status}" Foreground="{StaticResource Modern.TextSecondaryBrush}" VerticalAlignment="Center" MaxWidth="460" Margin="0,0,0,6"/>
+                        </WrapPanel>
 
-                        <Border Background="#151D27" BorderBrush="#293345" BorderThickness="1" CornerRadius="10" Padding="14" Margin="0,16,0,0">
+                        <Border Style="{StaticResource Guide.Card}" Margin="0,18,0,0">
                             <StackPanel>
-                                <TextBlock Text="What happens next" FontSize="11" FontWeight="Bold" Foreground="#69D9B3" Margin="0,0,0,8"/>
-                                <TextBlock Text="• Credentials are saved only in Windows Credential Manager on this PC." TextWrapping="Wrap" FontSize="10" Foreground="#AAB5C5" Margin="0,0,0,4"/>
-                                <TextBlock Text="• They are passed only to your local generate_emu_config.exe when refreshing schema." TextWrapping="Wrap" FontSize="10" Foreground="#AAB5C5" Margin="0,0,0,4"/>
-                                <TextBlock Text="• Nothing is uploaded to the internet by AchievementSync." TextWrapping="Wrap" FontSize="10" Foreground="#AAB5C5"/>
+                                <TextBlock Text="What happens next" Style="{StaticResource Guide.Heading}" Margin="0,0,0,8"/>
+                                <TextBlock Text="• Credentials are saved only in Windows Credential Manager on this PC." Style="{StaticResource Guide.Body}" Margin="0,0,0,4"/>
+                                <TextBlock Text="• They are passed only to your local generate_emu_config.exe when refreshing schema." Style="{StaticResource Guide.Body}" Margin="0,0,0,4"/>
+                                <TextBlock Text="• Nothing is uploaded to the internet by AchievementSync." Style="{StaticResource Guide.Body}"/>
                             </StackPanel>
                         </Border>
                     </StackPanel>
 
                     <!-- Step 3: Select game -->
                     <StackPanel Visibility="{Binding IsStepSelectGame, Converter={StaticResource BoolToVisibility}}">
-                        <TextBlock Text="Select your game" FontSize="18" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" Margin="0,0,0,12"/>
-                        <TextBlock Text="Pick the game install folder, or just type its Steam AppID." FontSize="12" Foreground="#AAB5C5" TextWrapping="Wrap" Margin="0,0,0,20"/>
+                        <TextBlock Text="Select your game" Style="{StaticResource Wizard.StepHeading}"/>
+                        <TextBlock Text="Pick the game install folder, or just type its Steam AppID." Style="{StaticResource Wizard.StepLead}"/>
 
-                        <StackPanel Margin="0,0,0,12">
-                            <TextBlock Text="Game install folder" FontSize="10" FontWeight="Bold" Foreground="#667386" Margin="0,0,0,4"/>
+                        <StackPanel Margin="0,0,0,14">
+                            <TextBlock Text="Game install folder" Style="{StaticResource Wizard.FieldLabel}"/>
                             <Grid>
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*"/>
                                     <ColumnDefinition Width="Auto"/>
                                 </Grid.ColumnDefinitions>
-                                <TextBox Text="{Binding GameFolder, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource WizardInput}" ToolTip="Folder containing steam_appid.txt and the game executable"/>
-                                <Button Grid.Column="1" Content="Browse…" Command="{Binding BrowseGameCommand}" Style="{StaticResource QuietButton}" Padding="12,8" Margin="8,0,0,0" VerticalAlignment="Center"/>
+                                <TextBox Text="{Binding GameFolder, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource WizardInput}">
+                                    <TextBox.ToolTip>
+                                        <StackPanel>
+                                            <TextBlock Style="{StaticResource Tip.Title}" Text="Game install folder"/>
+                                            <TextBlock Style="{StaticResource Tip.Body}" Text="Folder containing steam_appid.txt and the game executable"/>
+                                        </StackPanel>
+                                    </TextBox.ToolTip>
+                                </TextBox>
+                                <Button Grid.Column="1" Content="Browse…" Command="{Binding BrowseGameCommand}" Style="{StaticResource Modern.SecondaryButton}" Padding="14,9" Margin="8,0,0,0" VerticalAlignment="Center">
+                                    <Button.ToolTip>
+                                        <StackPanel>
+                                            <TextBlock Style="{StaticResource Tip.Title}" Text="Browse for the game folder"/>
+                                            <TextBlock Style="{StaticResource Tip.Body}" Text="Choose the folder the game is installed in."/>
+                                        </StackPanel>
+                                    </Button.ToolTip>
+                                </Button>
                             </Grid>
                         </StackPanel>
-                        <StackPanel Margin="0,0,0,12">
-                            <TextBlock Text="Steam AppID (numeric)" FontSize="10" FontWeight="Bold" Foreground="#667386" Margin="0,0,0,4"/>
-                            <TextBox Text="{Binding AppId, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource WizardInput}" ToolTip="Numeric Steam AppID, e.g. 4115450"/>
+                        <StackPanel Margin="0,0,0,14">
+                            <TextBlock Text="Steam AppID (numeric)" Style="{StaticResource Wizard.FieldLabel}"/>
+                            <TextBox Text="{Binding AppId, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource WizardInput}">
+                                <TextBox.ToolTip>
+                                    <StackPanel>
+                                        <TextBlock Style="{StaticResource Tip.Title}" Text="Steam AppID"/>
+                                        <TextBlock Style="{StaticResource Tip.Body}" Text="Numeric Steam AppID, e.g. 4115450"/>
+                                        <TextBlock Style="{StaticResource Tip.Hint}" Text="It is the number in the game's Steam store URL."/>
+                                    </StackPanel>
+                                </TextBox.ToolTip>
+                            </TextBox>
                         </StackPanel>
 
-                        <Button Content="Detect game &amp; AppID" Command="{Binding DetectCommand}" IsEnabled="{Binding CanDetect}" Style="{StaticResource PrimaryButton}" Padding="14,9" Margin="0,16,0,0" HorizontalAlignment="Left"/>
+                        <Button Content="Detect game &amp; AppID" Command="{Binding DetectCommand}" IsEnabled="{Binding CanDetect}" Style="{StaticResource Kit.DialogPrimaryButton}" Margin="0,10,0,0" HorizontalAlignment="Left">
+                            <Button.ToolTip>
+                                <StackPanel>
+                                    <TextBlock Style="{StaticResource Tip.Title}" Text="Detect game &amp; AppID"/>
+                                    <TextBlock Style="{StaticResource Tip.Body}" Text="Read steam_appid.txt and look for the game executable in the folder above."/>
+                                    <TextBlock Style="{StaticResource Tip.Hint}" Text="Available once a game folder is chosen."/>
+                                </StackPanel>
+                            </Button.ToolTip>
+                        </Button>
 
-                        <TextBlock Text="{Binding DetectionStatus}" FontSize="10" Foreground="#AAB5C5" Margin="0,8,0,0" TextWrapping="Wrap" MaxWidth="600"/>
-                        <TextBlock Text="{Binding GameSelectionStatus}" FontSize="10" Foreground="#AAB5C5" Margin="0,4,0,0" TextWrapping="Wrap" MaxWidth="600"/>
+                        <TextBlock Text="{Binding DetectionStatus}" Style="{StaticResource Modern.Text.Caption}" Margin="0,10,0,0"/>
+                        <TextBlock Text="{Binding GameSelectionStatus}" Style="{StaticResource Modern.Text.Caption}" Margin="0,4,0,0"/>
 
-                        <Border Background="#151D27" BorderBrush="#293345" BorderThickness="1" CornerRadius="10" Padding="12" Margin="0,16,0,0">
+                        <Border Style="{StaticResource Kit.Callout}" Margin="0,18,0,0" Padding="14">
                             <StackPanel>
-                                <TextBlock Text="Detected" FontSize="11" FontWeight="Bold" Foreground="#69D9B3" Margin="0,0,0,8"/>
-                                <TextBlock Text="Executable:" FontSize="10" Foreground="#667386" Margin="0,0,0,2"/>
-                                <TextBlock Text="{Binding DetectedExecutable}" FontSize="10" Foreground="#D9D5FF" TextWrapping="Wrap" Margin="0,0,0,8"/>
-                                <TextBlock Text="AppID:" FontSize="10" Foreground="#667386" Margin="0,0,0,2"/>
-                                <TextBlock Text="{Binding DetectedAppId}" FontSize="10" Foreground="#D9D5FF" TextWrapping="Wrap" Margin="0,0,0,8"/>
-                                <ItemsControl ItemsSource="{Binding DetectionEvidence}" Margin="0,8,0,0">
+                                <TextBlock Text="Detected" Style="{StaticResource Guide.Heading}" Foreground="{StaticResource Modern.MintBrush}" Margin="0,0,0,8"/>
+                                <TextBlock Text="Executable:" Style="{StaticResource Modern.Text.Overline}" Margin="0,0,0,2"/>
+                                <TextBlock Text="{Binding DetectedExecutable}" Style="{StaticResource Wizard.Value}"/>
+                                <TextBlock Text="AppID:" Style="{StaticResource Modern.Text.Overline}" Margin="0,0,0,2"/>
+                                <TextBlock Text="{Binding DetectedAppId}" Style="{StaticResource Wizard.Value}"/>
+                                <ItemsControl ItemsSource="{Binding DetectionEvidence}" Margin="0,4,0,0">
                                     <ItemsControl.ItemTemplate>
                                         <DataTemplate>
-                                            <TextBlock Text="{Binding}" FontSize="9" Foreground="#77849A" TextWrapping="Wrap" Margin="0,0,0,2"/>
+                                            <TextBlock Text="{Binding}" Style="{StaticResource Modern.Text.Micro}" Margin="0,0,0,2"/>
                                         </DataTemplate>
                                     </ItemsControl.ItemTemplate>
                                 </ItemsControl>
+                                <TextBlock Text="Results appear here after you choose Detect game &amp; AppID." Style="{StaticResource Modern.Text.Micro}" Margin="0,8,0,0"/>
                             </StackPanel>
                         </Border>
                     </StackPanel>
 
                     <!-- Step 4: Configure -->
                     <StackPanel Visibility="{Binding IsStepConfigure, Converter={StaticResource BoolToVisibility}}">
-                        <TextBlock Text="Configure generator" FontSize="18" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" Margin="0,0,0,12"/>
-                        <TextBlock Text="Point at the local generate_emu_config.exe runtime. Credentials are already saved — they will be passed to the generator." FontSize="12" Foreground="#AAB5C5" TextWrapping="Wrap" Margin="0,0,0,20"/>
+                        <TextBlock Text="Configure generator" Style="{StaticResource Wizard.StepHeading}"/>
+                        <TextBlock Text="Point at the local generate_emu_config.exe runtime. Credentials are already saved — they will be passed to the generator." Style="{StaticResource Wizard.StepLead}"/>
 
-                        <StackPanel Margin="0,0,0,12">
-                            <TextBlock Text="generate_emu_config.exe folder" FontSize="10" FontWeight="Bold" Foreground="#667386" Margin="0,0,0,4"/>
+                        <StackPanel Margin="0,0,0,14">
+                            <TextBlock Text="generate_emu_config.exe folder" Style="{StaticResource Wizard.FieldLabel}"/>
                             <Grid>
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*"/>
                                     <ColumnDefinition Width="Auto"/>
                                 </Grid.ColumnDefinitions>
-                                <TextBox Text="{Binding GeneratorRoot, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource WizardInput}" IsReadOnly="True" ToolTip="Folder containing generate_emu_config.exe"/>
-                                <Button Grid.Column="1" Content="Browse…" Command="{Binding BrowseGeneratorCommand}" Style="{StaticResource QuietButton}" Padding="12,8" Margin="8,0,0,0" VerticalAlignment="Center"/>
+                                <TextBox Text="{Binding GeneratorRoot, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource WizardInput}" IsReadOnly="True">
+                                    <TextBox.ToolTip>
+                                        <StackPanel>
+                                            <TextBlock Style="{StaticResource Tip.Title}" Text="Generator folder"/>
+                                            <TextBlock Style="{StaticResource Tip.Body}" Text="Folder containing generate_emu_config.exe"/>
+                                            <TextBlock Style="{StaticResource Tip.Hint}" Text="Use Browse to change it."/>
+                                        </StackPanel>
+                                    </TextBox.ToolTip>
+                                </TextBox>
+                                <Button Grid.Column="1" Content="Browse…" Command="{Binding BrowseGeneratorCommand}" Style="{StaticResource Modern.SecondaryButton}" Padding="14,9" Margin="8,0,0,0" VerticalAlignment="Center">
+                                    <Button.ToolTip>
+                                        <StackPanel>
+                                            <TextBlock Style="{StaticResource Tip.Title}" Text="Browse for the generator"/>
+                                            <TextBlock Style="{StaticResource Tip.Body}" Text="Choose the folder that contains generate_emu_config.exe."/>
+                                        </StackPanel>
+                                    </Button.ToolTip>
+                                </Button>
                             </Grid>
                         </StackPanel>
 
-                        <StackPanel Margin="0,0,0,12">
-                            <TextBlock Text="AppID" FontSize="10" FontWeight="Bold" Foreground="#667386" Margin="0,0,0,4"/>
-                            <TextBox Text="{Binding AppId, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource WizardInput}" IsReadOnly="True" ToolTip="Numeric Steam AppID detected or entered earlier"/>
+                        <StackPanel Margin="0,0,0,14">
+                            <TextBlock Text="AppID" Style="{StaticResource Wizard.FieldLabel}"/>
+                            <TextBox Text="{Binding AppId, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource WizardInput}" IsReadOnly="True">
+                                <TextBox.ToolTip>
+                                    <StackPanel>
+                                        <TextBlock Style="{StaticResource Tip.Title}" Text="AppID"/>
+                                        <TextBlock Style="{StaticResource Tip.Body}" Text="Numeric Steam AppID detected or entered earlier"/>
+                                        <TextBlock Style="{StaticResource Tip.Hint}" Text="Go back to the previous step to change it."/>
+                                    </StackPanel>
+                                </TextBox.ToolTip>
+                            </TextBox>
                         </StackPanel>
 
-                        <Border Background="#151D27" BorderBrush="#293345" BorderThickness="1" CornerRadius="10" Padding="14" Margin="0,16,0,0">
+                        <Border Style="{StaticResource Kit.Callout}" Margin="0,18,0,0" Padding="14">
                             <StackPanel>
-                                <TextBlock Text="Generator status" FontSize="11" FontWeight="Bold" Foreground="#69D9B3" Margin="0,0,0,8"/>
-                                <TextBlock Text="{Binding GeneratorRoot}" FontSize="10" Foreground="#D9D5FF" TextWrapping="Wrap" Margin="0,0,0,4"/>
-                                <TextBlock Text="{Binding GeneratorStatusMessage}" FontSize="10" Foreground="{Binding GeneratorConfigured, Converter={StaticResource BoolToGreenBrushConverter}}" Margin="0,0,0,0"/>
+                                <TextBlock Text="Generator status" Style="{StaticResource Guide.Heading}" Foreground="{StaticResource Modern.MintBrush}" Margin="0,0,0,8"/>
+                                <TextBlock Text="{Binding GeneratorRoot}" Style="{StaticResource Wizard.Value}" Margin="0,0,0,4"/>
+                                <TextBlock Text="{Binding GeneratorStatusMessage}" Style="{StaticResource Modern.Text.Caption}" Foreground="{Binding GeneratorConfigured, Converter={StaticResource BoolToGreenBrushConverter}}"/>
                             </StackPanel>
                         </Border>
 
-                        <Button Content="Generate plan" Command="{Binding GeneratePlanCommand}" IsEnabled="{Binding CanGeneratePlan}" Style="{StaticResource PrimaryButton}" Padding="14,9" Margin="0,20,0,0" HorizontalAlignment="Left"/>
+                        <Button Content="Generate plan" Command="{Binding GeneratePlanCommand}" IsEnabled="{Binding CanGeneratePlan}" Style="{StaticResource Kit.DialogPrimaryButton}" Margin="0,22,0,0" HorizontalAlignment="Left">
+                            <Button.ToolTip>
+                                <StackPanel>
+                                    <TextBlock Style="{StaticResource Tip.Title}" Text="Generate plan"/>
+                                    <TextBlock Style="{StaticResource Tip.Body}" Text="Run the generator locally to prepare the files for your game. You review them before anything is written."/>
+                                    <TextBlock Style="{StaticResource Tip.Hint}" Text="Needs an AppID and a valid generator folder."/>
+                                </StackPanel>
+                            </Button.ToolTip>
+                        </Button>
                     </StackPanel>
 
                     <!-- Step 5: Generate plan -->
                     <StackPanel Visibility="{Binding IsStepGeneratePlan, Converter={StaticResource BoolToVisibility}}">
-                        <TextBlock Text="Generate plan" FontSize="18" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" Margin="0,0,0,12"/>
-                        <TextBlock Text="Running generate_emu_config.exe locally for AppID {Binding AppId}." FontSize="12" Foreground="#AAB5C5" TextWrapping="Wrap" Margin="0,0,0,20"/>
+                        <TextBlock Text="Generate plan" Style="{StaticResource Wizard.StepHeading}"/>
+                        <TextBlock Style="{StaticResource Wizard.StepLead}"><Run Text="Running generate_emu_config.exe locally for AppID "/><Run Text="{Binding AppId, Mode=OneWay}"/><Run Text="."/></TextBlock>
 
-                        <StackPanel Margin="0,0,0,16">
-                            <TextBlock Text="{Binding GenerationStatus}" FontSize="12" Foreground="#D9D5FF" TextWrapping="Wrap" Margin="0,0,0,8"/>
-                            <ProgressBar Minimum="0" Maximum="100" Value="{Binding GenerationProgress}" Height="6" Margin="0,8,0,0" Background="#2A3240" Foreground="#69D9B3" BorderThickness="0"/>
+                        <StackPanel Margin="0,0,0,18">
+                            <TextBlock Text="{Binding GenerationStatus}" Style="{StaticResource Modern.Text.Body}" Foreground="{StaticResource Modern.AccentGlowBrush}" Margin="0,0,0,8"/>
+                            <ProgressBar Minimum="0" Maximum="100" Value="{Binding GenerationProgress}" Style="{StaticResource Modern.ProgressBar}" Margin="0,8,0,0">
+                                <ProgressBar.ToolTip>
+                                    <StackPanel>
+                                        <TextBlock Style="{StaticResource Tip.Title}" Text="Generation progress"/>
+                                        <TextBlock Style="{StaticResource Tip.Body}" Text="Fills as the generator finishes. Keep this window open until it completes."/>
+                                    </StackPanel>
+                                </ProgressBar.ToolTip>
+                            </ProgressBar>
                         </StackPanel>
 
-                        <Border Background="#151D27" BorderBrush="#293345" BorderThickness="1" CornerRadius="10" Padding="14">
+                        <Border Style="{StaticResource Guide.Card}">
                             <StackPanel>
-                                <TextBlock Text="What happens" FontSize="11" FontWeight="Bold" Foreground="#69D9B3" Margin="0,0,0,8"/>
-                                <TextBlock Text="• generate_emu_config.exe runs with your locally saved Steam credentials." TextWrapping="Wrap" FontSize="10" Foreground="#AAB5C5" Margin="0,0,0,4"/>
-                                <TextBlock Text="• It writes achievement JSON under generate_emu_config\\output\\&lt;AppID&gt;\\steam_settings." TextWrapping="Wrap" FontSize="10" Foreground="#AAB5C5" Margin="0,0,0,4"/>
-                                <TextBlock Text="• Nothing is uploaded — this step only creates local files for review." TextWrapping="Wrap" FontSize="10" Foreground="#AAB5C5"/>
+                                <TextBlock Text="What happens" Style="{StaticResource Guide.Heading}" Margin="0,0,0,8"/>
+                                <TextBlock Text="• generate_emu_config.exe runs with your locally saved Steam credentials." Style="{StaticResource Guide.Body}" Margin="0,0,0,4"/>
+                                <TextBlock Text="• It writes achievement JSON under generate_emu_config\output\&lt;AppID&gt;\steam_settings." Style="{StaticResource Guide.Body}" Margin="0,0,0,4"/>
+                                <TextBlock Text="• Nothing is uploaded — this step only creates local files for review." Style="{StaticResource Guide.Body}"/>
                             </StackPanel>
                         </Border>
                     </StackPanel>
 
                     <!-- Step 6: Review plan -->
                     <StackPanel Visibility="{Binding IsStepReviewPlan, Converter={StaticResource BoolToVisibility}}">
-                        <TextBlock Text="Review plan" FontSize="18" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" Margin="0,0,0,12"/>
-                        <TextBlock Text="{Binding PlanSummary}" FontSize="12" Foreground="#AAB5C5" TextWrapping="Wrap" Margin="0,0,0,20"/>
+                        <TextBlock Text="Review plan" Style="{StaticResource Wizard.StepHeading}"/>
+                        <TextBlock Text="{Binding PlanSummary}" Style="{StaticResource Wizard.StepLead}"/>
 
-                        <ListBox ItemsSource="{Binding PlanItems}" MaxHeight="320" Background="#151D27" BorderBrush="#293345" BorderThickness="1" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
-                            <ListBox.ItemTemplate>
-                                <DataTemplate>
-                                    <Border Background="#10151D" BorderBrush="#293345" BorderThickness="1" CornerRadius="8" Padding="10" Margin="0,0,0,6">
-                                        <Grid>
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="Auto"/>
-                                                <ColumnDefinition Width="*"/>
-                                                <ColumnDefinition Width="Auto"/>
-                                            </Grid.ColumnDefinitions>
-                                            <CheckBox IsChecked="{Binding IsSelected}" VerticalAlignment="Center" Margin="0,0,10,0"/>
-                                            <StackPanel Grid.Column="1">
-                                                <TextBlock Text="{Binding Description}" FontSize="11" FontWeight="SemiBold" Foreground="#D9D5FF"/>
-                                                <TextBlock Text="{Binding Destination}" FontSize="9" Foreground="#77849A" TextWrapping="Wrap" Margin="0,2,0,0"/>
-                                                <TextBlock Text="{Binding Source, StringFormat='from {0}'}" FontSize="9" Foreground="#AAB5C5" Margin="0,2,0,0" Visibility="{Binding Source, Converter={StaticResource StringToVisibility}}"/>
-                                            </StackPanel>
-                                            <TextBlock Grid.Column="2" Text="{Binding Kind}" FontSize="9" FontWeight="Bold" Foreground="#7667F4" VerticalAlignment="Center"/>
-                                        </Grid>
-                                    </Border>
-                                </DataTemplate>
-                            </ListBox.ItemTemplate>
-                        </ListBox>
+                        <Border Style="{StaticResource Modern.Card}" Padding="8" CornerRadius="14">
+                            <ListBox ItemsSource="{Binding PlanItems}" MaxHeight="360" Background="Transparent" BorderThickness="0" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                                <ListBox.ItemTemplate>
+                                    <DataTemplate>
+                                        <Border Style="{StaticResource Modern.InsetCard}" Padding="12,10" Margin="0,0,0,2">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+                                                <CheckBox IsChecked="{Binding IsSelected}" Style="{StaticResource Modern.CheckBox}" VerticalAlignment="Center" Margin="0,0,12,0">
+                                                    <CheckBox.ToolTip>
+                                                        <StackPanel>
+                                                            <TextBlock Style="{StaticResource Tip.Title}" Text="Include this file"/>
+                                                            <TextBlock Style="{StaticResource Tip.Body}" Text="Only ticked items are written when you apply the plan."/>
+                                                        </StackPanel>
+                                                    </CheckBox.ToolTip>
+                                                </CheckBox>
+                                                <StackPanel Grid.Column="1">
+                                                    <TextBlock Text="{Binding Description}" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource Modern.TextBrush}" TextWrapping="Wrap"/>
+                                                    <TextBlock Text="{Binding Destination}" Style="{StaticResource Modern.Text.Micro}" Margin="0,3,0,0"/>
+                                                    <TextBlock Text="{Binding Source, StringFormat='from {0}'}" Style="{StaticResource Modern.Text.Micro}" Margin="0,2,0,0" Visibility="{Binding Source, Converter={StaticResource StringToVisibility}}"/>
+                                                </StackPanel>
+                                                <TextBlock Grid.Column="2" Text="{Binding Kind}" FontSize="10" FontWeight="Bold" Foreground="{StaticResource Modern.AccentGlowBrush}" VerticalAlignment="Center" Margin="10,0,0,0">
+                                                    <TextBlock.ToolTip>
+                                                        <StackPanel>
+                                                            <TextBlock Style="{StaticResource Tip.Title}" Text="Action type"/>
+                                                            <TextBlock Style="{StaticResource Tip.Body}" Text="What will happen to this file when the plan is applied."/>
+                                                        </StackPanel>
+                                                    </TextBlock.ToolTip>
+                                                </TextBlock>
+                                            </Grid>
+                                        </Border>
+                                    </DataTemplate>
+                                </ListBox.ItemTemplate>
+                            </ListBox>
+                        </Border>
+                        <TextBlock Text="Untick anything you do not want written. Nothing changes until you choose Apply plan." Style="{StaticResource Kit.Help}"/>
 
-                        <StackPanel Orientation="Horizontal" Margin="0,16,0,0">
-                            <Button Content="Back" Command="{Binding BackCommand}" Style="{StaticResource QuietButton}" Padding="12,8" HorizontalAlignment="Left"/>
-                            <Button Content="Apply plan" Command="{Binding ApplyPlanCommand}" IsEnabled="{Binding CanApplyPlan}" Style="{StaticResource PrimaryButton}" Padding="14,9" Margin="8,0,0,0" HorizontalAlignment="Left"/>
-                        </StackPanel>
+                        <WrapPanel Margin="0,18,0,0">
+                            <Button Content="Back" Command="{Binding BackCommand}" Style="{StaticResource Kit.DialogButton}" Margin="0,0,10,6" HorizontalAlignment="Left">
+                                <Button.ToolTip>
+                                    <StackPanel>
+                                        <TextBlock Style="{StaticResource Tip.Title}" Text="Back"/>
+                                        <TextBlock Style="{StaticResource Tip.Body}" Text="Return to the previous step. Nothing has been written yet."/>
+                                    </StackPanel>
+                                </Button.ToolTip>
+                            </Button>
+                            <Button Content="Apply plan" Command="{Binding ApplyPlanCommand}" IsEnabled="{Binding CanApplyPlan}" Style="{StaticResource Kit.DialogPrimaryButton}" Margin="0,0,0,6" HorizontalAlignment="Left">
+                                <Button.ToolTip>
+                                    <StackPanel>
+                                        <TextBlock Style="{StaticResource Tip.Title}" Text="Apply plan"/>
+                                        <TextBlock Style="{StaticResource Tip.Body}" Text="Write the ticked files into your game folder."/>
+                                        <TextBlock Style="{StaticResource Tip.Hint}" Text="Available once a plan has been generated."/>
+                                    </StackPanel>
+                                </Button.ToolTip>
+                            </Button>
+                        </WrapPanel>
                     </StackPanel>
 
                     <!-- Step 7: Applied -->
                     <StackPanel Visibility="{Binding IsStepApplied, Converter={StaticResource BoolToVisibility}}">
-                        <TextBlock Text="✓ Plan applied" FontSize="18" FontWeight="SemiBold" Foreground="#69D9B3" Margin="0,0,0,12"/>
-                        <TextBlock Text="Your game folder now contains the emulator configuration and generated achievement files." FontSize="12" Foreground="#AAB5C5" TextWrapping="Wrap" Margin="0,0,0,20"/>
+                        <TextBlock Text="✓ Plan applied" Style="{StaticResource Wizard.StepHeading}" Foreground="{StaticResource Modern.MintBrush}"/>
+                        <TextBlock Text="Your game folder now contains the emulator configuration and generated achievement files." Style="{StaticResource Wizard.StepLead}"/>
 
-                        <Border Background="#151D27" BorderBrush="#293345" BorderThickness="1" CornerRadius="10" Padding="16">
-                            <StackPanel>
-                                <TextBlock Text="{Binding ApplyStatus}" FontSize="12" Foreground="#D9D5FF" TextWrapping="Wrap"/>
-                            </StackPanel>
+                        <Border Style="{StaticResource Kit.Callout}" Padding="16">
+                            <TextBlock Text="{Binding ApplyStatus}" Style="{StaticResource Modern.Text.Body}" Foreground="{StaticResource Modern.AccentGlowBrush}"/>
                         </Border>
 
-                        <StackPanel Orientation="Horizontal" Margin="0,24,0,0">
-                            <Button Content="Close" Command="{Binding CancelCommand}" Style="{StaticResource QuietButton}" Padding="14,9" HorizontalAlignment="Left"/>
-                        </StackPanel>
+                        <Button Content="Close" Command="{Binding CancelCommand}" Style="{StaticResource Kit.DialogButton}" Margin="0,24,0,0" HorizontalAlignment="Left">
+                            <Button.ToolTip>
+                                <StackPanel>
+                                    <TextBlock Style="{StaticResource Tip.Title}" Text="Close"/>
+                                    <TextBlock Style="{StaticResource Tip.Body}" Text="Finish and leave the wizard. You can launch the game now."/>
+                                </StackPanel>
+                            </Button.ToolTip>
+                        </Button>
                     </StackPanel>
 
                 </StackPanel>

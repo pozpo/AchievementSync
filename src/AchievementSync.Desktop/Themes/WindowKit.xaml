@@ -1,0 +1,250 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:helpers="clr-namespace:AchievementSync.Desktop.Helpers">
+
+    <!--
+        WindowKit  -  shared, presentation-only building blocks for the secondary windows
+        (game details, dialogs, Steam wizard, toasts).
+
+        * Merges ModernTheme so every Modern.* key is available to whichever window merges this file.
+        * Every style here is keyed (Kit.*, Tip.*, Guide.*); nothing is implicit, so no existing window is affected
+          unless it opts in.
+        * Contains no logic and no bindings to view-models.
+    -->
+    <ResourceDictionary.MergedDictionaries>
+        <ResourceDictionary Source="pack://application:,,,/AchievementSync;component/Themes/ModernTheme.xaml"/>
+    </ResourceDictionary.MergedDictionaries>
+
+    <!-- Breakpoint helper: true when the bound number (ActualWidth / ActualHeight) is below ConverterParameter. -->
+    <helpers:ValueBelowConverter x:Key="Kit.ValueBelow"/>
+
+    <!-- ===================== Typography ===================== -->
+    <Style x:Key="Kit.Title" TargetType="TextBlock" BasedOn="{StaticResource Modern.Text.Section}">
+        <Setter Property="FontSize" Value="20"/>
+        <Setter Property="TextWrapping" Value="Wrap"/>
+    </Style>
+
+    <Style x:Key="Kit.Lead" TargetType="TextBlock" BasedOn="{StaticResource Modern.Text.Body}">
+        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="LineHeight" Value="18"/>
+        <Setter Property="Foreground" Value="{StaticResource Modern.MutedBrush}"/>
+    </Style>
+
+    <Style x:Key="Kit.FieldLabel" TargetType="TextBlock">
+        <Setter Property="FontFamily" Value="{StaticResource Modern.TextFont}"/>
+        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="FontWeight" Value="SemiBold"/>
+        <Setter Property="Foreground" Value="{StaticResource Modern.TextSecondaryBrush}"/>
+        <Setter Property="TextWrapping" Value="Wrap"/>
+        <Setter Property="Margin" Value="0,0,0,6"/>
+    </Style>
+
+    <Style x:Key="Kit.Help" TargetType="TextBlock" BasedOn="{StaticResource Modern.Text.Micro}">
+        <Setter Property="FontSize" Value="11"/>
+        <Setter Property="LineHeight" Value="16"/>
+        <Setter Property="Margin" Value="0,6,0,0"/>
+    </Style>
+
+    <!-- ===================== Surfaces ===================== -->
+    <!-- The panel that holds a dialog's content. -->
+    <Style x:Key="Kit.DialogCard" TargetType="Border" BasedOn="{StaticResource Modern.Card}">
+        <Setter Property="Padding" Value="24"/>
+        <Setter Property="CornerRadius" Value="18"/>
+    </Style>
+
+    <Style x:Key="Kit.StatCard" TargetType="Border" BasedOn="{StaticResource Modern.Card}">
+        <Setter Property="CornerRadius" Value="14"/>
+        <Setter Property="Padding" Value="16,14"/>
+    </Style>
+
+    <Style x:Key="Kit.StatLabel" TargetType="TextBlock" BasedOn="{StaticResource Modern.Text.Overline}">
+        <Setter Property="FontSize" Value="10"/>
+    </Style>
+
+    <Style x:Key="Kit.StatValue" TargetType="TextBlock" BasedOn="{StaticResource Modern.Text.Stat}">
+        <Setter Property="FontSize" Value="26"/>
+        <Setter Property="Margin" Value="0,4,0,0"/>
+    </Style>
+
+    <Style x:Key="Kit.StatHint" TargetType="TextBlock" BasedOn="{StaticResource Modern.Text.Micro}">
+        <Setter Property="Margin" Value="0,3,0,0"/>
+    </Style>
+
+    <!-- Quiet, inset callout used for helper copy next to inputs. -->
+    <Style x:Key="Kit.Callout" TargetType="Border" BasedOn="{StaticResource Modern.InsetCard}">
+        <Setter Property="Padding" Value="12,10"/>
+    </Style>
+
+    <Style x:Key="Kit.Callout.Warn" TargetType="Border">
+        <Setter Property="Background" Value="{StaticResource Modern.WarningSoftBrush}"/>
+        <Setter Property="BorderBrush" Value="{StaticResource Modern.WarningBrush}"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="CornerRadius" Value="12"/>
+        <Setter Property="Padding" Value="12,10"/>
+    </Style>
+
+    <!-- ===================== Guide cards ===================== -->
+    <Style x:Key="Guide.Card" TargetType="Border">
+        <Setter Property="Background" Value="{StaticResource Modern.AccentSoftBrush}"/>
+        <Setter Property="BorderBrush" Value="{StaticResource Modern.AccentLineBrush}"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="CornerRadius" Value="14"/>
+        <Setter Property="Padding" Value="16,12,16,14"/>
+    </Style>
+
+    <Style x:Key="Guide.IconBadge" TargetType="Border">
+        <Setter Property="Width" Value="22"/>
+        <Setter Property="Height" Value="22"/>
+        <Setter Property="CornerRadius" Value="11"/>
+        <Setter Property="Background" Value="{StaticResource Modern.AccentBrush}"/>
+        <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+
+    <Style x:Key="Guide.IconText" TargetType="TextBlock">
+        <Setter Property="Text" Value="i"/>
+        <Setter Property="FontFamily" Value="Segoe UI"/>
+        <Setter Property="FontSize" Value="13"/>
+        <Setter Property="FontWeight" Value="Bold"/>
+        <Setter Property="Foreground" Value="White"/>
+        <Setter Property="HorizontalAlignment" Value="Center"/>
+        <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+
+    <Style x:Key="Guide.Heading" TargetType="TextBlock" BasedOn="{StaticResource Modern.Text.Section}">
+        <Setter Property="FontSize" Value="13.5"/>
+        <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+
+    <Style x:Key="Guide.Body" TargetType="TextBlock" BasedOn="{StaticResource Modern.Text.Body}">
+        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="LineHeight" Value="18"/>
+        <Setter Property="Foreground" Value="{StaticResource Modern.TextSecondaryBrush}"/>
+    </Style>
+
+    <Style x:Key="Guide.StepNumber" TargetType="Border">
+        <Setter Property="Width" Value="24"/>
+        <Setter Property="Height" Value="24"/>
+        <Setter Property="CornerRadius" Value="12"/>
+        <Setter Property="Background" Value="{StaticResource Modern.AccentStrongBrush}"/>
+        <Setter Property="VerticalAlignment" Value="Top"/>
+    </Style>
+
+    <Style x:Key="Guide.StepNumberText" TargetType="TextBlock">
+        <Setter Property="FontFamily" Value="Segoe UI"/>
+        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="FontWeight" Value="Bold"/>
+        <Setter Property="Foreground" Value="White"/>
+        <Setter Property="HorizontalAlignment" Value="Center"/>
+        <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+
+    <!-- Small pill toggle that shows / hides a guide card (pure XAML, no code-behind). -->
+    <Style x:Key="Kit.GuideToggle" TargetType="ToggleButton">
+        <Setter Property="Foreground" Value="{StaticResource Modern.TextSecondaryBrush}"/>
+        <Setter Property="Background" Value="{StaticResource Modern.Surface2Brush}"/>
+        <Setter Property="BorderBrush" Value="{StaticResource Modern.StrokeStrongBrush}"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="Padding" Value="12,7"/>
+        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="FontWeight" Value="Medium"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="FocusVisualStyle" Value="{StaticResource Modern.FocusVisual}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ToggleButton">
+                    <Border x:Name="Plate" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="10" SnapsToDevicePixels="True">
+                        <ContentPresenter Margin="{TemplateBinding Padding}" HorizontalAlignment="Center" VerticalAlignment="Center" RecognizesAccessKey="True"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Plate" Property="BorderBrush" Value="{StaticResource Modern.AccentBrush}"/>
+                        </Trigger>
+                        <Trigger Property="IsChecked" Value="True">
+                            <Setter TargetName="Plate" Property="Background" Value="{StaticResource Modern.AccentSoftBrush}"/>
+                            <Setter TargetName="Plate" Property="BorderBrush" Value="{StaticResource Modern.AccentLineBrush}"/>
+                            <Setter Property="Foreground" Value="{StaticResource Modern.AccentGlowBrush}"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- ===================== Rich tooltip text ===================== -->
+    <Style x:Key="Tip.Title" TargetType="TextBlock">
+        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="FontWeight" Value="SemiBold"/>
+        <Setter Property="Foreground" Value="White"/>
+        <Setter Property="TextWrapping" Value="Wrap"/>
+    </Style>
+
+    <Style x:Key="Tip.Body" TargetType="TextBlock">
+        <Setter Property="FontSize" Value="11.5"/>
+        <Setter Property="Foreground" Value="{StaticResource Modern.TextSecondaryBrush}"/>
+        <Setter Property="TextWrapping" Value="Wrap"/>
+        <Setter Property="Margin" Value="0,3,0,0"/>
+    </Style>
+
+    <Style x:Key="Tip.Hint" TargetType="TextBlock">
+        <Setter Property="FontSize" Value="10.5"/>
+        <Setter Property="Foreground" Value="{StaticResource Modern.AccentGlowBrush}"/>
+        <Setter Property="TextWrapping" Value="Wrap"/>
+        <Setter Property="Margin" Value="0,5,0,0"/>
+    </Style>
+
+    <!-- ===================== Setting rows ===================== -->
+    <Style x:Key="Setting.Label" TargetType="TextBlock">
+        <Setter Property="FontFamily" Value="{StaticResource Modern.TextFont}"/>
+        <Setter Property="FontSize" Value="13"/>
+        <Setter Property="FontWeight" Value="SemiBold"/>
+        <Setter Property="Foreground" Value="{StaticResource Modern.TextBrush}"/>
+        <Setter Property="TextWrapping" Value="Wrap"/>
+    </Style>
+
+    <Style x:Key="Setting.Help" TargetType="TextBlock" BasedOn="{StaticResource Modern.Text.Micro}">
+        <Setter Property="LineHeight" Value="15"/>
+        <Setter Property="Margin" Value="0,3,0,0"/>
+    </Style>
+
+    <!-- ===================== Buttons ===================== -->
+    <Style x:Key="Kit.FilterButton" TargetType="Button" BasedOn="{StaticResource Modern.SecondaryButton}">
+        <Setter Property="Padding" Value="14,7"/>
+        <Setter Property="MinWidth" Value="72"/>
+    </Style>
+
+    <Style x:Key="Kit.DialogButton" TargetType="Button" BasedOn="{StaticResource Modern.SecondaryButton}">
+        <Setter Property="Padding" Value="18,9"/>
+        <Setter Property="MinWidth" Value="96"/>
+    </Style>
+
+    <Style x:Key="Kit.DialogPrimaryButton" TargetType="Button" BasedOn="{StaticResource Modern.PrimaryButton}">
+        <Setter Property="Padding" Value="20,9"/>
+        <Setter Property="MinWidth" Value="110"/>
+    </Style>
+
+    <!-- ===================== List rows ===================== -->
+    <Style x:Key="Kit.ListRow" TargetType="ListViewItem">
+        <Setter Property="Padding" Value="0"/>
+        <Setter Property="Margin" Value="0,0,0,6"/>
+        <Setter Property="Background" Value="Transparent"/>
+        <Setter Property="BorderThickness" Value="0"/>
+        <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ListViewItem">
+                    <Border x:Name="Row" Background="{StaticResource Modern.Surface2Brush}" BorderBrush="{StaticResource Modern.StrokeBrush}" BorderThickness="1" CornerRadius="12" SnapsToDevicePixels="True">
+                        <ContentPresenter HorizontalAlignment="Stretch" VerticalAlignment="Stretch"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Row" Property="BorderBrush" Value="{StaticResource Modern.AccentLineBrush}"/>
+                            <Setter TargetName="Row" Property="Background" Value="{StaticResource Modern.Surface3Brush}"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+</ResourceDictionary>

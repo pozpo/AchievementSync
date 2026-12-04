@@ -4,100 +4,339 @@
         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
         xmlns:vm="clr-namespace:AchievementSync.Desktop.ViewModels"
+        xmlns:helpers="clr-namespace:AchievementSync.Desktop.Helpers"
         mc:Ignorable="d"
         Title="Review Steam AppID Mappings" Width="820" Height="580" MinWidth="680" MinHeight="420"
         WindowStartupLocation="CenterOwner"
+        Background="Transparent"
+        UseLayoutRounding="True" SnapsToDevicePixels="True"
+        ToolTipService.InitialShowDelay="350" ToolTipService.ShowDuration="30000"
+        ToolTipService.BetweenShowDelay="120" ToolTipService.ShowOnDisabled="True"
         d:DataContext="{d:DesignInstance vm:MappingReviewViewModel}">
     <Window.Resources>
         <ResourceDictionary>
             <ResourceDictionary.MergedDictionaries>
                 <ResourceDictionary Source="pack://application:,,,/AchievementSync;component/Themes/ModernTheme.xaml"/>
             </ResourceDictionary.MergedDictionaries>
+
+            <!-- Self-contained: this dialog only depends on App.xaml and ModernTheme.xaml. -->
+            <helpers:ValueBelowConverter x:Key="Kit.ValueBelow"/>
+
+        <Style x:Key="Guide.Card" TargetType="Border">
+            <Setter Property="Background" Value="{StaticResource Modern.AccentSoftBrush}"/>
+            <Setter Property="BorderBrush" Value="{StaticResource Modern.AccentLineBrush}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="CornerRadius" Value="14"/>
+            <Setter Property="Padding" Value="16,12,16,14"/>
+        </Style>
+        <Style x:Key="Guide.IconBadge" TargetType="Border">
+            <Setter Property="Width" Value="22"/>
+            <Setter Property="Height" Value="22"/>
+            <Setter Property="CornerRadius" Value="11"/>
+            <Setter Property="Background" Value="{StaticResource Modern.AccentBrush}"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+        <Style x:Key="Guide.IconText" TargetType="TextBlock">
+            <Setter Property="Text" Value="i"/>
+            <Setter Property="FontFamily" Value="Segoe UI"/>
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="FontWeight" Value="Bold"/>
+            <Setter Property="Foreground" Value="White"/>
+            <Setter Property="HorizontalAlignment" Value="Center"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+        <Style x:Key="Guide.Heading" TargetType="TextBlock" BasedOn="{StaticResource Modern.Text.Section}">
+            <Setter Property="FontSize" Value="13.5"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+        <Style x:Key="Guide.Body" TargetType="TextBlock" BasedOn="{StaticResource Modern.Text.Body}">
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="LineHeight" Value="18"/>
+            <Setter Property="Foreground" Value="{StaticResource Modern.TextSecondaryBrush}"/>
+        </Style>
+        <Style x:Key="Kit.GuideToggle" TargetType="ToggleButton">
+            <Setter Property="Foreground" Value="{StaticResource Modern.TextSecondaryBrush}"/>
+            <Setter Property="Background" Value="{StaticResource Modern.Surface2Brush}"/>
+            <Setter Property="BorderBrush" Value="{StaticResource Modern.StrokeStrongBrush}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="12,7"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="FontWeight" Value="Medium"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource Modern.FocusVisual}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ToggleButton">
+                        <Border x:Name="Plate" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="10" SnapsToDevicePixels="True">
+                            <ContentPresenter Margin="{TemplateBinding Padding}" HorizontalAlignment="Center" VerticalAlignment="Center" RecognizesAccessKey="True"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Plate" Property="BorderBrush" Value="{StaticResource Modern.AccentBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Plate" Property="Background" Value="{StaticResource Modern.AccentSoftBrush}"/>
+                                <Setter TargetName="Plate" Property="BorderBrush" Value="{StaticResource Modern.AccentLineBrush}"/>
+                                <Setter Property="Foreground" Value="{StaticResource Modern.AccentGlowBrush}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="Tip.Title" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Foreground" Value="White"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+        </Style>
+        <Style x:Key="Tip.Body" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="Foreground" Value="{StaticResource Modern.TextSecondaryBrush}"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+            <Setter Property="Margin" Value="0,3,0,0"/>
+        </Style>
+        <Style x:Key="Tip.Hint" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="10.5"/>
+            <Setter Property="Foreground" Value="{StaticResource Modern.AccentGlowBrush}"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+            <Setter Property="Margin" Value="0,5,0,0"/>
+        </Style>
+        <Style x:Key="Kit.DialogButton" TargetType="Button" BasedOn="{StaticResource Modern.SecondaryButton}">
+            <Setter Property="Padding" Value="18,9"/>
+            <Setter Property="MinWidth" Value="96"/>
+        </Style>
+        <Style x:Key="Kit.DialogPrimaryButton" TargetType="Button" BasedOn="{StaticResource Modern.PrimaryButton}">
+            <Setter Property="Padding" Value="20,9"/>
+            <Setter Property="MinWidth" Value="110"/>
+        </Style>
+
+            <!-- Guide card: open by default, but folds away on short windows so the list keeps its space. -->
+            <Style x:Key="Mapping.Guide" TargetType="Border" BasedOn="{StaticResource Guide.Card}">
+                <Setter Property="Margin" Value="0,0,0,12"/>
+                <Setter Property="Visibility" Value="{Binding IsChecked, ElementName=GuideToggle, Converter={StaticResource BoolToVisibility}}"/>
+                <Style.Triggers>
+                    <DataTrigger Binding="{Binding ActualHeight, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource Kit.ValueBelow}, ConverterParameter=560}" Value="True">
+                        <Setter Property="Visibility" Value="Collapsed"/>
+                    </DataTrigger>
+                </Style.Triggers>
+            </Style>
+
+            <Style x:Key="Mapping.EmptyState" TargetType="StackPanel">
+                <Setter Property="Visibility" Value="Collapsed"/>
+                <Setter Property="HorizontalAlignment" Value="Center"/>
+                <Setter Property="VerticalAlignment" Value="Center"/>
+                <Setter Property="IsHitTestVisible" Value="False"/>
+                <Style.Triggers>
+                    <DataTrigger Binding="{Binding HasItems, ElementName=MappingItems}" Value="False">
+                        <Setter Property="Visibility" Value="Visible"/>
+                    </DataTrigger>
+                </Style.Triggers>
+            </Style>
+
         </ResourceDictionary>
     </Window.Resources>
 
     <Grid Margin="22" Background="{StaticResource Modern.CanvasBrush}">
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="*"/>
-            <RowDefinition Height="Auto"/>
-        </Grid.RowDefinitions>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*" MinHeight="80"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
 
-        <!-- Header -->
-        <StackPanel Grid.Row="0" Margin="0,0,0,14">
-            <TextBlock Text="Review Steam AppID Mappings" Style="{StaticResource Modern.Text.Display}" FontSize="20"/>
-            <TextBlock Text="Review how non-Steam platform games resolve to Steam AppIDs. Override with a manual numeric AppID or blacklist games you don't wish to track." Style="{StaticResource Modern.Text.Caption}" Margin="0,4,0,0"/>
-        </StackPanel>
+            <!-- Header -->
+            <StackPanel Grid.Row="0" Margin="0,0,0,14">
+                <TextBlock Text="Review Steam AppID Mappings" Style="{StaticResource Modern.Text.Display}" FontSize="20"/>
+                <TextBlock Text="Review how non-Steam platform games resolve to Steam AppIDs. Override with a manual numeric AppID or blacklist games you don't wish to track." Style="{StaticResource Modern.Text.Caption}" Margin="0,4,0,0"/>
+            </StackPanel>
 
-        <!-- Toolbar / Search -->
-        <Grid Grid.Row="1" Margin="0,0,0,12">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="Auto"/>
-            </Grid.ColumnDefinitions>
-            <TextBox Style="{StaticResource Modern.SearchBox}" Text="{Binding FilterText, UpdateSourceTrigger=PropertyChanged}" VerticalContentAlignment="Center" Tag="Search by title, platform, source ID, or AppID" ToolTip="Filter mapping list"/>
-            <TextBlock Grid.Column="1" Text="{Binding TotalCount, StringFormat='Total: {0} game(s)'}" Style="{StaticResource Modern.Text.Micro}" VerticalAlignment="Center" Margin="14,0,0,0"/>
-        </Grid>
+            <!-- Toolbar / Search -->
+            <Grid Grid.Row="1" Margin="0,0,0,12">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <TextBox Style="{StaticResource Modern.SearchBox}" Text="{Binding FilterText, UpdateSourceTrigger=PropertyChanged}" VerticalContentAlignment="Center" Tag="Search by title, platform, source ID, or AppID">
+                    <TextBox.ToolTip>
+                        <StackPanel>
+                            <TextBlock Style="{StaticResource Tip.Title}" Text="Filter mapping list"/>
+                            <TextBlock Style="{StaticResource Tip.Body}" Text="Matches the game title, platform, source ID or AppID as you type."/>
+                        </StackPanel>
+                    </TextBox.ToolTip>
+                </TextBox>
+                <TextBlock Grid.Column="1" Text="{Binding TotalCount, StringFormat='Total: {0} game(s)'}" Style="{StaticResource Modern.Text.Micro}" VerticalAlignment="Center" Margin="14,0,0,0">
+                    <TextBlock.ToolTip>
+                        <StackPanel>
+                            <TextBlock Style="{StaticResource Tip.Title}" Text="Games found"/>
+                            <TextBlock Style="{StaticResource Tip.Body}" Text="How many non-Steam games are listed for review."/>
+                        </StackPanel>
+                    </TextBlock.ToolTip>
+                </TextBlock>
+                <ToggleButton x:Name="GuideToggle" Grid.Column="2" Content="ⓘ  Guide" IsChecked="True" Style="{StaticResource Kit.GuideToggle}" Margin="12,0,0,0" VerticalAlignment="Center">
+                    <ToggleButton.ToolTip>
+                        <StackPanel>
+                            <TextBlock Style="{StaticResource Tip.Title}" Text="Guide"/>
+                            <TextBlock Style="{StaticResource Tip.Body}" Text="Show or hide the short explanation of how mappings, overrides and the blacklist work."/>
+                        </StackPanel>
+                    </ToggleButton.ToolTip>
+                </ToggleButton>
+            </Grid>
 
-        <!-- Items list -->
-        <Border Grid.Row="2" Style="{StaticResource Modern.Card}" Padding="12" CornerRadius="12" Margin="0,0,0,16">
-            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-                <ItemsControl ItemsSource="{Binding ItemsView}">
-                    <ItemsControl.ItemTemplate>
-                        <DataTemplate>
-                            <Border Style="{StaticResource Modern.InsetCard}" Padding="12,10" Margin="0,0,0,8" CornerRadius="9">
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="Auto"/>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="140"/>
-                                        <ColumnDefinition Width="Auto"/>
-                                    </Grid.ColumnDefinitions>
+            <!-- Guide -->
+            <Border Grid.Row="2" Style="{StaticResource Mapping.Guide}">
+                <StackPanel>
+                    <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                        <Border Style="{StaticResource Guide.IconBadge}" Margin="0,0,10,0"><TextBlock Style="{StaticResource Guide.IconText}"/></Border>
+                        <TextBlock Text="How mappings work" Style="{StaticResource Guide.Heading}"/>
+                    </StackPanel>
+                    <TextBlock Style="{StaticResource Guide.Body}"
+                               Text="Games from other launchers are matched to a Steam AppID so their achievements can be exported. Check the confidence and match reason on each row. If a match is wrong, type the correct numeric AppID in the override box. If you never want a game tracked, tick Blacklist. Nothing changes until you choose Save Mappings."/>
+                </StackPanel>
+            </Border>
 
-                                    <!-- Platform Icon / Badge -->
-                                    <Border Grid.Column="0" Style="{StaticResource Modern.IconBadge}" Width="36" Height="36" Margin="0,0,12,0" VerticalAlignment="Center">
-                                        <TextBlock Text="{Binding Platform, Converter={StaticResource PlatformIconConverter}}" Style="{StaticResource Modern.Text.Icon}" FontSize="18"/>
-                                    </Border>
+            <!-- Items list -->
+            <Border Grid.Row="3" Style="{StaticResource Modern.Card}" Padding="12" CornerRadius="14" Margin="0,0,0,16">
+                <Grid>
+                    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                        <ItemsControl x:Name="MappingItems" ItemsSource="{Binding ItemsView}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <Border Style="{StaticResource Modern.InsetCard}" Padding="12,10" Margin="0,0,0,8" CornerRadius="10">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
 
-                                    <!-- Game Details -->
-                                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,12,0">
-                                        <StackPanel Orientation="Horizontal">
-                                            <TextBlock Text="{Binding SourceTitle}" Style="{StaticResource Modern.Text.Section}" FontSize="13" TextTrimming="CharacterEllipsis" MaxWidth="320"/>
-                                            <Border Style="{StaticResource Modern.Chip}" Padding="6,2" Margin="8,0,0,0" VerticalAlignment="Center">
-                                                <TextBlock Text="{Binding Platform}" Style="{StaticResource Modern.Text.Micro}" Foreground="{StaticResource Modern.MintBrush}"/>
+                                            <!-- Platform Icon / Badge -->
+                                            <Border Grid.Column="0" Style="{StaticResource Modern.IconBadge}" Width="36" Height="36" Margin="0,0,12,0" VerticalAlignment="Center">
+                                                <Border.ToolTip>
+                                                    <StackPanel>
+                                                        <TextBlock Style="{StaticResource Tip.Title}" Text="Source platform"/>
+                                                        <TextBlock Style="{StaticResource Tip.Body}" Text="The launcher this game was found in."/>
+                                                    </StackPanel>
+                                                </Border.ToolTip>
+                                                <TextBlock Text="{Binding Platform, Converter={StaticResource PlatformIconConverter}}" Style="{StaticResource Modern.Text.Icon}" FontSize="18"/>
                                             </Border>
-                                        </StackPanel>
-                                        <StackPanel Orientation="Horizontal" Margin="0,3,0,0">
-                                            <TextBlock Text="{Binding SourceGameId, StringFormat='Source ID: {0}'}" Style="{StaticResource Modern.Text.Micro}" Margin="0,0,10,0"/>
-                                            <TextBlock Text="{Binding ConfidenceDisplay, StringFormat='Confidence: {0}'}" Style="{StaticResource Modern.Text.Micro}" Foreground="{StaticResource Modern.AccentGlowBrush}" Margin="0,0,10,0"/>
-                                            <TextBlock Text="{Binding NormalizedAchievementCount, StringFormat='Achievements: {0}'}" Style="{StaticResource Modern.Text.Micro}"/>
-                                        </StackPanel>
-                                        <TextBlock Text="{Binding MatchReason}" Style="{StaticResource Modern.Text.Micro}" Foreground="{StaticResource Modern.MutedBrush}" TextTrimming="CharacterEllipsis" Margin="0,2,0,0"/>
-                                    </StackPanel>
 
-                                    <!-- Manual Override Input -->
-                                    <StackPanel Grid.Column="2" VerticalAlignment="Center" Margin="0,0,12,0">
-                                        <TextBlock Text="Steam AppID Override" Style="{StaticResource Modern.Text.Overline}" FontSize="9"/>
-                                        <TextBox Style="{StaticResource Modern.TextBox}" Text="{Binding OverrideAppId, UpdateSourceTrigger=PropertyChanged}" Margin="0,3,0,0" MinHeight="28" Padding="6,4" ToolTip="Leave blank to use auto-resolved AppID"/>
-                                    </StackPanel>
+                                            <!-- Game Details -->
+                                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,12,0">
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                        <ColumnDefinition Width="*"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <TextBlock Text="{Binding SourceTitle}" Style="{StaticResource Modern.Text.Section}" FontSize="13" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" MaxWidth="320">
+                                                        <TextBlock.ToolTip>
+                                                            <TextBlock Text="{Binding SourceTitle}"/>
+                                                        </TextBlock.ToolTip>
+                                                    </TextBlock>
+                                                    <Border Grid.Column="1" Style="{StaticResource Modern.Chip}" Padding="6,2" Margin="8,0,0,0" VerticalAlignment="Center">
+                                                        <TextBlock Text="{Binding Platform}" Style="{StaticResource Modern.Text.Micro}" Foreground="{StaticResource Modern.MintBrush}"/>
+                                                    </Border>
+                                                </Grid>
+                                                <WrapPanel Margin="0,3,0,0">
+                                                    <TextBlock Text="{Binding SourceGameId, StringFormat='Source ID: {0}'}" Style="{StaticResource Modern.Text.Micro}" TextWrapping="NoWrap" Margin="0,0,10,0">
+                                                        <TextBlock.ToolTip>
+                                                            <StackPanel>
+                                                                <TextBlock Style="{StaticResource Tip.Title}" Text="Source ID"/>
+                                                                <TextBlock Style="{StaticResource Tip.Body}" Text="The game's own ID inside its launcher."/>
+                                                            </StackPanel>
+                                                        </TextBlock.ToolTip>
+                                                    </TextBlock>
+                                                    <TextBlock Text="{Binding ConfidenceDisplay, StringFormat='Confidence: {0}'}" Style="{StaticResource Modern.Text.Micro}" TextWrapping="NoWrap" Foreground="{StaticResource Modern.AccentGlowBrush}" Margin="0,0,10,0">
+                                                        <TextBlock.ToolTip>
+                                                            <StackPanel>
+                                                                <TextBlock Style="{StaticResource Tip.Title}" Text="Match confidence"/>
+                                                                <TextBlock Style="{StaticResource Tip.Body}" Text="How sure AchievementSync is that the resolved Steam AppID is the right game. Lower values deserve a quick check."/>
+                                                            </StackPanel>
+                                                        </TextBlock.ToolTip>
+                                                    </TextBlock>
+                                                    <TextBlock Text="{Binding NormalizedAchievementCount, StringFormat='Achievements: {0}'}" Style="{StaticResource Modern.Text.Micro}" TextWrapping="NoWrap">
+                                                        <TextBlock.ToolTip>
+                                                            <StackPanel>
+                                                                <TextBlock Style="{StaticResource Tip.Title}" Text="Achievements"/>
+                                                                <TextBlock Style="{StaticResource Tip.Body}" Text="Number of achievements found for this game after normalising the platform data."/>
+                                                            </StackPanel>
+                                                        </TextBlock.ToolTip>
+                                                    </TextBlock>
+                                                </WrapPanel>
+                                                <TextBlock Text="{Binding MatchReason}" Style="{StaticResource Modern.Text.Micro}" Foreground="{StaticResource Modern.MutedBrush}" TextWrapping="Wrap" Margin="0,2,0,0">
+                                                    <TextBlock.ToolTip>
+                                                        <StackPanel>
+                                                            <TextBlock Style="{StaticResource Tip.Title}" Text="Why this match"/>
+                                                            <TextBlock Style="{StaticResource Tip.Body}" Text="{Binding MatchReason}"/>
+                                                        </StackPanel>
+                                                    </TextBlock.ToolTip>
+                                                </TextBlock>
+                                            </StackPanel>
 
-                                    <!-- Blacklist Checkbox -->
-                                    <StackPanel Grid.Column="3" VerticalAlignment="Center">
-                                        <CheckBox Style="{StaticResource Modern.CheckBox}" Content="Blacklist" IsChecked="{Binding IsBlacklisted, UpdateSourceTrigger=PropertyChanged}" ToolTip="Exclude this game from Steam achievement exports"/>
-                                    </StackPanel>
-                                </Grid>
-                            </Border>
-                        </DataTemplate>
-                    </ItemsControl.ItemTemplate>
-                </ItemsControl>
-            </ScrollViewer>
-        </Border>
+                                            <!-- Manual override + blacklist -->
+                                            <WrapPanel Grid.Column="2" VerticalAlignment="Center" HorizontalAlignment="Right" MaxWidth="260">
+                                                <StackPanel Width="140" Margin="0,0,12,0" VerticalAlignment="Center">
+                                                    <TextBlock Text="Steam AppID Override" Style="{StaticResource Modern.Text.Overline}" FontSize="9"/>
+                                                    <TextBox Style="{StaticResource Modern.TextBox}" Text="{Binding OverrideAppId, UpdateSourceTrigger=PropertyChanged}" Margin="0,3,0,0" MinHeight="28" Padding="6,4">
+                                                        <TextBox.ToolTip>
+                                                            <StackPanel>
+                                                                <TextBlock Style="{StaticResource Tip.Title}" Text="Steam AppID override"/>
+                                                                <TextBlock Style="{StaticResource Tip.Body}" Text="Leave blank to use auto-resolved AppID"/>
+                                                                <TextBlock Style="{StaticResource Tip.Hint}" Text="Numbers only. Find an AppID in the game's Steam store URL."/>
+                                                            </StackPanel>
+                                                        </TextBox.ToolTip>
+                                                    </TextBox>
+                                                </StackPanel>
+                                                <CheckBox Style="{StaticResource Modern.CheckBox}" Content="Blacklist" IsChecked="{Binding IsBlacklisted, UpdateSourceTrigger=PropertyChanged}" VerticalAlignment="Center" Margin="0,6,0,0">
+                                                    <CheckBox.ToolTip>
+                                                        <StackPanel>
+                                                            <TextBlock Style="{StaticResource Tip.Title}" Text="Blacklist"/>
+                                                            <TextBlock Style="{StaticResource Tip.Body}" Text="Exclude this game from Steam achievement exports"/>
+                                                        </StackPanel>
+                                                    </CheckBox.ToolTip>
+                                                </CheckBox>
+                                            </WrapPanel>
+                                        </Grid>
+                                    </Border>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </ScrollViewer>
 
-        <!-- Footer / Action Buttons -->
-        <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Right">
-            <Button Content="Cancel" IsCancel="True" Style="{StaticResource Modern.SecondaryButton}" Padding="14,8" Margin="0,0,10,0"/>
-            <Button Content="Save Mappings" IsDefault="True" Click="SaveMappings_Click" Style="{StaticResource Modern.PrimaryButton}" Padding="16,8"/>
-        </StackPanel>
+                    <!-- Empty state (shown by XAML only when the list has no rows) -->
+                    <StackPanel Style="{StaticResource Mapping.EmptyState}" MaxWidth="420" Margin="24">
+                        <Border Width="56" Height="56" CornerRadius="28" Background="{StaticResource Modern.AccentSoftBrush}" BorderBrush="{StaticResource Modern.AccentLineBrush}" BorderThickness="1" Margin="0,0,0,14">
+                            <TextBlock Text="⌕" FontFamily="Segoe UI Symbol" FontSize="26" Foreground="{StaticResource Modern.AccentGlowBrush}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <TextBlock Text="No games to review" Style="{StaticResource Modern.Text.Section}" HorizontalAlignment="Center" TextAlignment="Center"/>
+                        <TextBlock Text="Nothing matches the search box, or no non-Steam games have been found yet. Clear the search to see every game." Style="{StaticResource Modern.Text.Caption}" TextAlignment="Center" Margin="0,6,0,0"/>
+                    </StackPanel>
+                </Grid>
+            </Border>
+
+            <!-- Footer / Action Buttons -->
+            <WrapPanel Grid.Row="4" HorizontalAlignment="Right">
+                <Button Content="Cancel" IsCancel="True" Style="{StaticResource Kit.DialogButton}" Margin="0,0,10,0">
+                    <Button.ToolTip>
+                        <StackPanel>
+                            <TextBlock Style="{StaticResource Tip.Title}" Text="Cancel"/>
+                            <TextBlock Style="{StaticResource Tip.Body}" Text="Close without saving any overrides or blacklist changes."/>
+                            <TextBlock Style="{StaticResource Tip.Hint}" Text="Shortcut: Esc"/>
+                        </StackPanel>
+                    </Button.ToolTip>
+                </Button>
+                <Button Content="Save Mappings" IsDefault="True" Click="SaveMappings_Click" Style="{StaticResource Kit.DialogPrimaryButton}">
+                    <Button.ToolTip>
+                        <StackPanel>
+                            <TextBlock Style="{StaticResource Tip.Title}" Text="Save Mappings"/>
+                            <TextBlock Style="{StaticResource Tip.Body}" Text="Keep your AppID overrides and blacklist choices and close this window."/>
+                            <TextBlock Style="{StaticResource Tip.Hint}" Text="Shortcut: Enter"/>
+                        </StackPanel>
+                    </Button.ToolTip>
+                </Button>
+            </WrapPanel>
     </Grid>
 </Window>

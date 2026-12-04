@@ -7,7 +7,7 @@
         ResizeMode="NoResize" Focusable="False" WindowStartupLocation="Manual">
     <Border x:Name="RootBorder" CornerRadius="18" Background="#F20A0E15" BorderBrush="#3A4356" BorderThickness="1.5"
             Padding="0" Margin="10" MouseLeftButtonUp="OnMouseLeftButtonUp" Cursor="Hand" SnapsToDevicePixels="True"
-            ClipToBounds="True">
+            ClipToBounds="True" ToolTip="Click to dismiss">
         <Border.Effect>
             <DropShadowEffect x:Name="CardShadow" BlurRadius="30" Direction="270" ShadowDepth="5" Opacity="0.62" Color="#000000"/>
         </Border.Effect>
@@ -45,13 +45,13 @@
                     <Rectangle Grid.Column="2" Height="1.5" Fill="#F3AA4B" VerticalAlignment="Center" Margin="18,0,0,0"/>
                 </Grid>
 
-                <TextBlock x:Name="GameTitleText" Text="Game Title" Foreground="#FFFFFF" FontSize="48"
+                <TextBlock x:Name="GameTitleText" Text="Game Title" FontFamily="Segoe UI Variable Display, Segoe UI" Foreground="#FFFFFF" FontSize="48"
                            FontWeight="SemiBold" TextAlignment="Center" TextTrimming="CharacterEllipsis"
                            TextWrapping="NoWrap" MaxHeight="72"/>
                 <TextBlock x:Name="MessageText" Text="Playtime tracking started" Foreground="#E6EAF0"
                            FontSize="16" TextAlignment="Center" Margin="0,8,0,0"
                            TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
-                <TextBlock Text="ACHIEVEMENTSYNC" Foreground="#A5A8AF" FontSize="9"
+                <TextBlock Text="ACHIEVEMENTSYNC" Foreground="#B9BDC6" FontSize="11"
                            FontWeight="SemiBold" TextAlignment="Center" Margin="0,12,0,0"/>
             </StackPanel>
         </Grid>

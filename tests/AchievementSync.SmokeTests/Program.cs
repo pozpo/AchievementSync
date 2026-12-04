@@ -3563,29 +3563,29 @@ try
     Check(!freshCfg.Contains("DENUVO_EXE_HASH", StringComparison.Ordinal) && !freshCfg.Contains("DENUVO_DLL_HASH", StringComparison.Ordinal),
         "EA plan computes real SHA-1 DenuvoExeHash and DenuvoDllHash when dbdata.dll is present");
 
-    // ---------------- 1.4.0 release + UI refresh smoke checks ----------------
+    // ---------------- 1.5.0 release + UI refresh smoke checks ----------------
     var v140DesktopRoot = Path.Combine(repositoryRoot.FullName, "src", "AchievementSync.Desktop");
     var v140CoreRoot = Path.Combine(repositoryRoot.FullName, "src", "AchievementSync.Core");
     var v140DesktopAssembly = typeof(MainViewModel).Assembly;
     var v140CoreAssembly = typeof(GameProfile).Assembly;
 
-    Check(v140DesktopAssembly.GetName().Version is { Major: 1, Minor: 4, Build: 0 }
-        && v140DesktopAssembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion == "1.4.0"
-        && v140DesktopAssembly.GetCustomAttribute<AssemblyFileVersionAttribute>()?.Version == "1.4.0",
-        "desktop app reports assembly, file and product version 1.4.0");
-    Check(v140CoreAssembly.GetName().Version is { Major: 1, Minor: 4, Build: 0 }
+    Check(v140DesktopAssembly.GetName().Version is { Major: 1, Minor: 5, Build: 0 }
+        && v140DesktopAssembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion == "1.5.0"
+        && v140DesktopAssembly.GetCustomAttribute<AssemblyFileVersionAttribute>()?.Version == "1.5.0",
+        "desktop app reports assembly, file and product version 1.5.0");
+    Check(v140CoreAssembly.GetName().Version is { Major: 1, Minor: 5, Build: 0 }
         && (v140CoreAssembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? string.Empty)
-            .StartsWith("1.4.0", StringComparison.Ordinal),
-        "core library reports version 1.4.0");
+            .StartsWith("1.5.0", StringComparison.Ordinal),
+        "core library reports version 1.5.0");
 
     var v140CoreProject = File.ReadAllText(Path.Combine(v140CoreRoot, "AchievementSync.Core.csproj"));
     var v140DesktopProject = File.ReadAllText(Path.Combine(v140DesktopRoot, "AchievementSync.Desktop.csproj"));
-    Check(v140CoreProject.Contains("<Version>1.4.0</Version>", StringComparison.Ordinal)
+    Check(v140CoreProject.Contains("<Version>1.5.0</Version>", StringComparison.Ordinal)
         && v140CoreProject.Contains("<DebugType>embedded</DebugType>", StringComparison.Ordinal)
-        && v140DesktopProject.Contains("<Version>1.4.0</Version>", StringComparison.Ordinal)
-        && v140DesktopProject.Contains("<AssemblyVersion>1.4.0.0</AssemblyVersion>", StringComparison.Ordinal)
-        && v140DesktopProject.Contains("<FileVersion>1.4.0</FileVersion>", StringComparison.Ordinal)
-        && v140DesktopProject.Contains("<InformationalVersion>1.4.0</InformationalVersion>", StringComparison.Ordinal)
+        && v140DesktopProject.Contains("<Version>1.5.0</Version>", StringComparison.Ordinal)
+        && v140DesktopProject.Contains("<AssemblyVersion>1.5.0.0</AssemblyVersion>", StringComparison.Ordinal)
+        && v140DesktopProject.Contains("<FileVersion>1.5.0</FileVersion>", StringComparison.Ordinal)
+        && v140DesktopProject.Contains("<InformationalVersion>1.5.0</InformationalVersion>", StringComparison.Ordinal)
         && v140DesktopProject.Contains("<RuntimeIdentifier Condition=\"'$(IsPublishing)' == 'true' and '$(RuntimeIdentifier)' == ''\">win-x64</RuntimeIdentifier>", StringComparison.Ordinal)
         && v140DesktopProject.Contains("<SelfContained Condition=\"'$(IsPublishing)' == 'true'\">true</SelfContained>", StringComparison.Ordinal)
         && v140DesktopProject.Contains("<PublishSingleFile>true</PublishSingleFile>", StringComparison.Ordinal)
@@ -3594,10 +3594,10 @@ try
         && v140DesktopProject.Contains("<CopyOutputSymbolsToPublishDirectory>false</CopyOutputSymbolsToPublishDirectory>", StringComparison.Ordinal)
         && !v140CoreProject.Contains("1.2.0", StringComparison.Ordinal)
         && !v140DesktopProject.Contains("1.2.0", StringComparison.Ordinal),
-        "both projects declare 1.4.0 and desktop publish defaults to a self-contained single-file win-x64 executable");
-    Check(File.ReadAllText(Path.Combine(v140DesktopRoot, "Services", "GitHubReleaseUpdateService.cs")).Contains("AchievementSync-Update/1.4.0", StringComparison.Ordinal)
-        && File.ReadAllText(Path.Combine(v140DesktopRoot, "Services", "SteamCommunityCatalogClient.cs")).Contains("AchievementSync/1.4.0", StringComparison.Ordinal),
-        "HTTP user-agent strings advertise version 1.4.0");
+        "both projects declare 1.5.0 and desktop publish defaults to a self-contained single-file win-x64 executable");
+    Check(File.ReadAllText(Path.Combine(v140DesktopRoot, "Services", "GitHubReleaseUpdateService.cs")).Contains("AchievementSync-Update/1.5.0", StringComparison.Ordinal)
+        && File.ReadAllText(Path.Combine(v140DesktopRoot, "Services", "SteamCommunityCatalogClient.cs")).Contains("AchievementSync/1.5.0", StringComparison.Ordinal),
+        "HTTP user-agent strings advertise version 1.5.0");
 
     System.Xml.Linq.XNamespace v140XamlNamespace = "http://schemas.microsoft.com/winfx/2006/xaml";
     var v140Documents = new[]

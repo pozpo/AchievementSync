@@ -4,7 +4,8 @@
         xmlns:helpers="clr-namespace:AchievementSync.Desktop.Helpers"
         Title="AchievementSync" Icon="pack://application:,,,/Assets/AchievementSync.ico" Width="1200" Height="800" MinWidth="900" MinHeight="600"
         WindowStyle="SingleBorderWindow" ResizeMode="CanResize" WindowStartupLocation="CenterScreen" WindowState="Normal"
-        UseLayoutRounding="True" SnapsToDevicePixels="True" AllowsTransparency="False" Background="Transparent">
+        UseLayoutRounding="True" SnapsToDevicePixels="True" AllowsTransparency="False" Background="Transparent"
+        ToolTipService.InitialShowDelay="350" ToolTipService.ShowDuration="30000" ToolTipService.BetweenShowDelay="120" ToolTipService.ShowOnDisabled="True">
 
     <Window.Resources>
         <ResourceDictionary>
@@ -12,8 +13,104 @@
                 <ResourceDictionary Source="Themes/ModernTheme.xaml"/>
             </ResourceDictionary.MergedDictionaries>
 
+            <!-- ====================================================================================
+                 RESPONSIVE BREAKPOINT HELPER
+                 ValueBelow turns the window width into "is the window narrower than N pixels?".
+                 Styles below use it to swap the full sidebar for a compact icon rail on small laptop
+                 windows and to tighten page margins. Pure presentation - no view-model involved.
+                 ==================================================================================== -->
+            <helpers:ValueBelowConverter x:Key="ValueBelow"/>
+
+            <!-- ===================== Shell: sidebar / content frame ===================== -->
+            <Style x:Key="Shell.Sidebar" TargetType="Border">
+                <Setter Property="Width" Value="248"/>
+                <Setter Property="Background" Value="{StaticResource Modern.SidebarBrush}"/>
+                <Setter Property="BorderBrush" Value="{StaticResource Modern.StrokeBrush}"/>
+                <Setter Property="BorderThickness" Value="0,0,1,0"/>
+                <Style.Triggers>
+                    <DataTrigger Binding="{Binding ActualWidth, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource ValueBelow}, ConverterParameter=1100}" Value="True">
+                        <Setter Property="Width" Value="76"/>
+                    </DataTrigger>
+                </Style.Triggers>
+            </Style>
+
+            <Style x:Key="Shell.SidebarInner" TargetType="Grid">
+                <Setter Property="Margin" Value="16,22,16,18"/>
+                <Style.Triggers>
+                    <DataTrigger Binding="{Binding ActualWidth, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource ValueBelow}, ConverterParameter=1100}" Value="True">
+                        <Setter Property="Margin" Value="10,20,10,16"/>
+                    </DataTrigger>
+                </Style.Triggers>
+            </Style>
+
+            <Style x:Key="Shell.PageFrame" TargetType="Grid">
+                <Setter Property="Margin" Value="36,26,36,28"/>
+                <Style.Triggers>
+                    <DataTrigger Binding="{Binding ActualWidth, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource ValueBelow}, ConverterParameter=1100}" Value="True">
+                        <Setter Property="Margin" Value="22,18,16,20"/>
+                    </DataTrigger>
+                </Style.Triggers>
+            </Style>
+
+            <Style x:Key="Shell.Brand" TargetType="StackPanel">
+                <Setter Property="Orientation" Value="Horizontal"/>
+                <Setter Property="Margin" Value="6,0,0,24"/>
+                <Setter Property="HorizontalAlignment" Value="Left"/>
+                <Style.Triggers>
+                    <DataTrigger Binding="{Binding ActualWidth, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource ValueBelow}, ConverterParameter=1100}" Value="True">
+                        <Setter Property="Margin" Value="0,0,0,24"/>
+                        <Setter Property="HorizontalAlignment" Value="Center"/>
+                    </DataTrigger>
+                </Style.Triggers>
+            </Style>
+
+            <Style x:Key="Shell.GitHubCard" TargetType="Border" BasedOn="{StaticResource Modern.InsetCard}">
+                <Setter Property="Padding" Value="10"/>
+                <Setter Property="Margin" Value="0,0,0,22"/>
+                <Style.Triggers>
+                    <DataTrigger Binding="{Binding ActualWidth, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource ValueBelow}, ConverterParameter=1100}" Value="True">
+                        <Setter Property="Padding" Value="5"/>
+                        <Setter Property="HorizontalAlignment" Value="Center"/>
+                    </DataTrigger>
+                </Style.Triggers>
+            </Style>
+
+            <!-- Anything marked with this style disappears when the sidebar collapses to its icon rail. -->
+            <Style x:Key="Rail.Hide" TargetType="FrameworkElement">
+                <Style.Triggers>
+                    <DataTrigger Binding="{Binding ActualWidth, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource ValueBelow}, ConverterParameter=1100}" Value="True">
+                        <Setter Property="Visibility" Value="Collapsed"/>
+                    </DataTrigger>
+                </Style.Triggers>
+            </Style>
+
+            <!-- ===================== Navigation ===================== -->
+            <Style x:Key="Nav.Base" TargetType="Button" BasedOn="{StaticResource Modern.NavButton}">
+                <Style.Triggers>
+                    <DataTrigger Binding="{Binding ActualWidth, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource ValueBelow}, ConverterParameter=1100}" Value="True">
+                        <Setter Property="Padding" Value="0,11"/>
+                        <Setter Property="HorizontalContentAlignment" Value="Center"/>
+                    </DataTrigger>
+                </Style.Triggers>
+            </Style>
+
+            <Style x:Key="Nav.Icon" TargetType="TextBlock" BasedOn="{StaticResource Modern.Text.OnButton}">
+                <Setter Property="FontFamily" Value="Segoe UI Symbol"/>
+                <Setter Property="FontSize" Value="16"/>
+                <Setter Property="Width" Value="28"/>
+                <Setter Property="TextAlignment" Value="Center"/>
+            </Style>
+
+            <Style x:Key="Nav.Label" TargetType="TextBlock" BasedOn="{StaticResource Modern.Text.OnButton}">
+                <Style.Triggers>
+                    <DataTrigger Binding="{Binding ActualWidth, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource ValueBelow}, ConverterParameter=1100}" Value="True">
+                        <Setter Property="Visibility" Value="Collapsed"/>
+                    </DataTrigger>
+                </Style.Triggers>
+            </Style>
+
             <!-- Sidebar items: same base look, each one lights up when its page is the active one. -->
-            <Style x:Key="Nav.Games" TargetType="Button" BasedOn="{StaticResource Modern.NavButton}">
+            <Style x:Key="Nav.Games" TargetType="Button" BasedOn="{StaticResource Nav.Base}">
                 <Style.Triggers>
                     <DataTrigger Binding="{Binding IsGamesVisible}" Value="True">
                         <Setter Property="Background" Value="{StaticResource Modern.AccentSoftBrush}"/>
@@ -22,7 +119,7 @@
                     </DataTrigger>
                 </Style.Triggers>
             </Style>
-            <Style x:Key="Nav.Platforms" TargetType="Button" BasedOn="{StaticResource Modern.NavButton}">
+            <Style x:Key="Nav.Platforms" TargetType="Button" BasedOn="{StaticResource Nav.Base}">
                 <Style.Triggers>
                     <DataTrigger Binding="{Binding IsPlatformsVisible}" Value="True">
                         <Setter Property="Background" Value="{StaticResource Modern.AccentSoftBrush}"/>
@@ -31,7 +128,7 @@
                     </DataTrigger>
                 </Style.Triggers>
             </Style>
-            <Style x:Key="Nav.Activity" TargetType="Button" BasedOn="{StaticResource Modern.NavButton}">
+            <Style x:Key="Nav.Activity" TargetType="Button" BasedOn="{StaticResource Nav.Base}">
                 <Style.Triggers>
                     <DataTrigger Binding="{Binding IsActivityVisible}" Value="True">
                         <Setter Property="Background" Value="{StaticResource Modern.AccentSoftBrush}"/>
@@ -40,7 +137,7 @@
                     </DataTrigger>
                 </Style.Triggers>
             </Style>
-            <Style x:Key="Nav.Enabler" TargetType="Button" BasedOn="{StaticResource Modern.NavButton}">
+            <Style x:Key="Nav.Enabler" TargetType="Button" BasedOn="{StaticResource Nav.Base}">
                 <Style.Triggers>
                     <DataTrigger Binding="{Binding IsEnablerVisible}" Value="True">
                         <Setter Property="Background" Value="{StaticResource Modern.AccentSoftBrush}"/>
@@ -49,7 +146,7 @@
                     </DataTrigger>
                 </Style.Triggers>
             </Style>
-            <Style x:Key="Nav.Settings" TargetType="Button" BasedOn="{StaticResource Modern.NavButton}">
+            <Style x:Key="Nav.Settings" TargetType="Button" BasedOn="{StaticResource Nav.Base}">
                 <Style.Triggers>
                     <DataTrigger Binding="{Binding IsSettingsVisible}" Value="True">
                         <Setter Property="Background" Value="{StaticResource Modern.AccentSoftBrush}"/>
@@ -59,8 +156,254 @@
                 </Style.Triggers>
             </Style>
 
+            <!-- ===================== Top bar ===================== -->
+            <Style x:Key="Top.Breadcrumb" TargetType="TextBlock" BasedOn="{StaticResource Modern.Text.Caption}">
+                <Setter Property="Text" Value="Workspace"/>
+                <Setter Property="TextWrapping" Value="NoWrap"/>
+                <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+                <Setter Property="VerticalAlignment" Value="Center"/>
+                <Setter Property="FontSize" Value="12"/>
+                <Style.Triggers>
+                    <DataTrigger Binding="{Binding IsGamesVisible}" Value="True"><Setter Property="Text" Value="Workspace  ›  Game library"/></DataTrigger>
+                    <DataTrigger Binding="{Binding IsPlatformsVisible}" Value="True"><Setter Property="Text" Value="Workspace  ›  Platforms"/></DataTrigger>
+                    <DataTrigger Binding="{Binding IsActivityVisible}" Value="True"><Setter Property="Text" Value="Workspace  ›  Sync activity"/></DataTrigger>
+                    <DataTrigger Binding="{Binding IsEnablerVisible}" Value="True"><Setter Property="Text" Value="Workspace  ›  Achievement Enabler"/></DataTrigger>
+                    <DataTrigger Binding="{Binding IsSettingsVisible}" Value="True"><Setter Property="Text" Value="Workspace  ›  Settings"/></DataTrigger>
+                </Style.Triggers>
+            </Style>
+
+            <Style x:Key="Top.LastScan" TargetType="TextBlock" BasedOn="{StaticResource Modern.Text.Micro}">
+                <Setter Property="TextWrapping" Value="NoWrap"/>
+                <Setter Property="VerticalAlignment" Value="Center"/>
+                <Setter Property="Margin" Value="0,0,12,0"/>
+                <Style.Triggers>
+                    <DataTrigger Binding="{Binding ActualWidth, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource ValueBelow}, ConverterParameter=1000}" Value="True">
+                        <Setter Property="Visibility" Value="Collapsed"/>
+                    </DataTrigger>
+                </Style.Triggers>
+            </Style>
+
+            <Style x:Key="Top.GuideToggleText" TargetType="TextBlock">
+                <Setter Property="FontFamily" Value="{StaticResource Modern.TextFont}"/>
+                <Setter Property="FontSize" Value="11.5"/>
+                <Setter Property="FontWeight" Value="SemiBold"/>
+                <Setter Property="VerticalAlignment" Value="Center"/>
+                <Setter Property="Foreground" Value="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"/>
+            </Style>
+
+            <!-- "Guides" switch: shows / hides every how-to card in the app. Visual state only. -->
+            <Style x:Key="Top.GuideToggle" TargetType="ToggleButton">
+                <Setter Property="Foreground" Value="{StaticResource Modern.TextSecondaryBrush}"/>
+                <Setter Property="Cursor" Value="Hand"/>
+                <Setter Property="FocusVisualStyle" Value="{StaticResource Modern.FocusVisual}"/>
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="ToggleButton">
+                            <Border x:Name="Plate" Background="{StaticResource Modern.Surface2Brush}" BorderBrush="{StaticResource Modern.StrokeBrush}" BorderThickness="1" CornerRadius="999" Padding="12,6" SnapsToDevicePixels="True">
+                                <ContentPresenter VerticalAlignment="Center" HorizontalAlignment="Center"/>
+                            </Border>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter TargetName="Plate" Property="BorderBrush" Value="{StaticResource Modern.StrokeStrongBrush}"/>
+                                </Trigger>
+                                <Trigger Property="IsChecked" Value="True">
+                                    <Setter TargetName="Plate" Property="Background" Value="{StaticResource Modern.AccentSoftBrush}"/>
+                                    <Setter TargetName="Plate" Property="BorderBrush" Value="{StaticResource Modern.AccentLineBrush}"/>
+                                    <Setter Property="Foreground" Value="White"/>
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
+            <!-- ===================== Page typography & guide cards ===================== -->
+            <Style x:Key="Page.Subtitle" TargetType="TextBlock" BasedOn="{StaticResource Modern.Text.Caption}">
+                <Setter Property="FontSize" Value="12.5"/>
+                <Setter Property="LineHeight" Value="18"/>
+                <Setter Property="Foreground" Value="{StaticResource Modern.TextSecondaryBrush}"/>
+                <Setter Property="HorizontalAlignment" Value="Left"/>
+                <Setter Property="MaxWidth" Value="900"/>
+                <Setter Property="Margin" Value="0,6,0,0"/>
+            </Style>
+
+            <Style x:Key="Guide.Card" TargetType="Border">
+                <Setter Property="Background" Value="{StaticResource Modern.AccentSoftBrush}"/>
+                <Setter Property="BorderBrush" Value="{StaticResource Modern.AccentLineBrush}"/>
+                <Setter Property="BorderThickness" Value="1"/>
+                <Setter Property="CornerRadius" Value="16"/>
+                <Setter Property="Padding" Value="18,14,18,16"/>
+                <Setter Property="Margin" Value="0,0,0,18"/>
+            </Style>
+            <Style x:Key="Guide.IconBadge" TargetType="Border">
+                <Setter Property="Width" Value="22"/>
+                <Setter Property="Height" Value="22"/>
+                <Setter Property="CornerRadius" Value="11"/>
+                <Setter Property="Background" Value="{StaticResource Modern.AccentBrush}"/>
+                <Setter Property="VerticalAlignment" Value="Center"/>
+            </Style>
+            <Style x:Key="Guide.IconText" TargetType="TextBlock">
+                <Setter Property="Text" Value="i"/>
+                <Setter Property="FontFamily" Value="Segoe UI"/>
+                <Setter Property="FontSize" Value="13"/>
+                <Setter Property="FontWeight" Value="Bold"/>
+                <Setter Property="Foreground" Value="White"/>
+                <Setter Property="HorizontalAlignment" Value="Center"/>
+                <Setter Property="VerticalAlignment" Value="Center"/>
+            </Style>
+            <Style x:Key="Guide.Heading" TargetType="TextBlock" BasedOn="{StaticResource Modern.Text.Section}">
+                <Setter Property="FontSize" Value="14"/>
+                <Setter Property="VerticalAlignment" Value="Center"/>
+            </Style>
+            <Style x:Key="Guide.StepNumber" TargetType="Border">
+                <Setter Property="Width" Value="24"/>
+                <Setter Property="Height" Value="24"/>
+                <Setter Property="CornerRadius" Value="12"/>
+                <Setter Property="Background" Value="{StaticResource Modern.Surface3Brush}"/>
+                <Setter Property="BorderBrush" Value="{StaticResource Modern.AccentLineBrush}"/>
+                <Setter Property="BorderThickness" Value="1"/>
+                <Setter Property="VerticalAlignment" Value="Top"/>
+            </Style>
+            <Style x:Key="Guide.StepNumberText" TargetType="TextBlock">
+                <Setter Property="FontSize" Value="11.5"/>
+                <Setter Property="FontWeight" Value="Bold"/>
+                <Setter Property="Foreground" Value="{StaticResource Modern.AccentGlowBrush}"/>
+                <Setter Property="HorizontalAlignment" Value="Center"/>
+                <Setter Property="VerticalAlignment" Value="Center"/>
+            </Style>
+            <Style x:Key="Guide.StepTitle" TargetType="TextBlock">
+                <Setter Property="FontFamily" Value="{StaticResource Modern.TextFont}"/>
+                <Setter Property="FontSize" Value="12.5"/>
+                <Setter Property="FontWeight" Value="SemiBold"/>
+                <Setter Property="Foreground" Value="{StaticResource Modern.TextBrush}"/>
+                <Setter Property="TextWrapping" Value="Wrap"/>
+            </Style>
+            <Style x:Key="Guide.StepBody" TargetType="TextBlock" BasedOn="{StaticResource Modern.Text.Caption}">
+                <Setter Property="Foreground" Value="{StaticResource Modern.TextSecondaryBrush}"/>
+                <Setter Property="LineHeight" Value="16.5"/>
+                <Setter Property="Margin" Value="0,3,0,0"/>
+            </Style>
+
+            <!-- Rich tooltip text -->
+            <Style x:Key="Tip.Title" TargetType="TextBlock">
+                <Setter Property="FontSize" Value="12"/>
+                <Setter Property="FontWeight" Value="SemiBold"/>
+                <Setter Property="Foreground" Value="White"/>
+                <Setter Property="TextWrapping" Value="Wrap"/>
+            </Style>
+            <Style x:Key="Tip.Body" TargetType="TextBlock">
+                <Setter Property="FontSize" Value="11.5"/>
+                <Setter Property="Foreground" Value="{StaticResource Modern.TextSecondaryBrush}"/>
+                <Setter Property="TextWrapping" Value="Wrap"/>
+                <Setter Property="Margin" Value="0,3,0,0"/>
+            </Style>
+            <Style x:Key="Tip.Hint" TargetType="TextBlock">
+                <Setter Property="FontSize" Value="10.5"/>
+                <Setter Property="Foreground" Value="{StaticResource Modern.AccentGlowBrush}"/>
+                <Setter Property="TextWrapping" Value="Wrap"/>
+                <Setter Property="Margin" Value="0,5,0,0"/>
+            </Style>
+
+            <!-- Section headings used inside cards -->
+            <Style x:Key="Card.Heading" TargetType="TextBlock" BasedOn="{StaticResource Modern.Text.Section}">
+                <Setter Property="FontSize" Value="15"/>
+            </Style>
+            <Style x:Key="Card.Divider" TargetType="Rectangle">
+                <Setter Property="Height" Value="1"/>
+                <Setter Property="Fill" Value="{StaticResource Modern.StrokeBrush}"/>
+            </Style>
+            <Style x:Key="Setting.Label" TargetType="TextBlock">
+                <Setter Property="FontFamily" Value="{StaticResource Modern.TextFont}"/>
+                <Setter Property="FontSize" Value="13"/>
+                <Setter Property="FontWeight" Value="SemiBold"/>
+                <Setter Property="Foreground" Value="{StaticResource Modern.TextBrush}"/>
+                <Setter Property="TextWrapping" Value="Wrap"/>
+            </Style>
+            <Style x:Key="Setting.Help" TargetType="TextBlock" BasedOn="{StaticResource Modern.Text.Micro}">
+                <Setter Property="LineHeight" Value="15"/>
+                <Setter Property="Margin" Value="0,3,0,0"/>
+            </Style>
+
+            <!-- ===================== Slider (volume) ===================== -->
+            <Style x:Key="Slider.FillButton" TargetType="RepeatButton">
+                <Setter Property="OverridesDefaultStyle" Value="True"/>
+                <Setter Property="Focusable" Value="False"/>
+                <Setter Property="IsTabStop" Value="False"/>
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="RepeatButton">
+                            <Border Height="6" CornerRadius="3" Background="{StaticResource Modern.AccentGradientBrush}"/>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+            <Style x:Key="Slider.EmptyButton" TargetType="RepeatButton">
+                <Setter Property="OverridesDefaultStyle" Value="True"/>
+                <Setter Property="Focusable" Value="False"/>
+                <Setter Property="IsTabStop" Value="False"/>
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="RepeatButton">
+                            <Border Height="22" Background="Transparent"/>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+            <Style x:Key="Slider.Thumb" TargetType="Thumb">
+                <Setter Property="OverridesDefaultStyle" Value="True"/>
+                <Setter Property="Width" Value="16"/>
+                <Setter Property="Height" Value="16"/>
+                <Setter Property="Cursor" Value="Hand"/>
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="Thumb">
+                            <Ellipse x:Name="Knob" Fill="White" Stroke="{StaticResource Modern.AccentBrush}" StrokeThickness="2"/>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter TargetName="Knob" Property="Stroke" Value="{StaticResource Modern.AccentGlowBrush}"/>
+                                </Trigger>
+                                <Trigger Property="IsDragging" Value="True">
+                                    <Setter TargetName="Knob" Property="Fill" Value="{StaticResource Modern.AccentGlowBrush}"/>
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+            <Style x:Key="Modern.Slider" TargetType="Slider">
+                <Setter Property="MinHeight" Value="24"/>
+                <Setter Property="Focusable" Value="True"/>
+                <Setter Property="IsMoveToPointEnabled" Value="True"/>
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="Slider">
+                            <Grid Background="Transparent" SnapsToDevicePixels="True">
+                                <Border Height="6" CornerRadius="3" Background="{StaticResource Modern.Surface3Brush}" VerticalAlignment="Center"/>
+                                <Track x:Name="PART_Track" VerticalAlignment="Center">
+                                    <Track.DecreaseRepeatButton>
+                                        <RepeatButton Command="Slider.DecreaseLarge" Style="{StaticResource Slider.FillButton}"/>
+                                    </Track.DecreaseRepeatButton>
+                                    <Track.Thumb>
+                                        <Thumb Style="{StaticResource Slider.Thumb}"/>
+                                    </Track.Thumb>
+                                    <Track.IncreaseRepeatButton>
+                                        <RepeatButton Command="Slider.IncreaseLarge" Style="{StaticResource Slider.EmptyButton}"/>
+                                    </Track.IncreaseRepeatButton>
+                                </Track>
+                            </Grid>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsEnabled" Value="False">
+                                    <Setter Property="Opacity" Value="0.45"/>
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
+            <!-- ===================== Library: skeletons, badges, dots ===================== -->
             <!-- Skeleton cards are only shown while a scan runs and the library is still empty. -->
-            <Style x:Key="Skeleton.Panel" TargetType="WrapPanel">
+            <Style x:Key="Skeleton.Panel" TargetType="helpers:FluidWrapPanel">
                 <Setter Property="Visibility" Value="Collapsed"/>
                 <Style.Triggers>
                     <MultiDataTrigger>
@@ -123,200 +466,323 @@
     </Window.InputBindings>
 
     <Grid Background="{StaticResource Modern.CanvasBrush}">
-        <Grid.ColumnDefinitions><ColumnDefinition Width="240"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
 
         <!-- Ambient accent glow (purely decorative, never receives input). -->
         <Ellipse Grid.Column="1" Width="760" Height="760" Fill="{StaticResource Modern.AmbientGlowBrush}" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-380,-260,0" IsHitTestVisible="False"/>
 
-        <!-- ============================ SIDEBAR ============================ -->
-        <Border Grid.Column="0" Background="{StaticResource Modern.SidebarBrush}" BorderBrush="{StaticResource Modern.StrokeBrush}" BorderThickness="0,0,1,0">
-            <Grid Margin="16,22,16,18">
-                <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+        <!-- ============================ SIDEBAR ============================
+             Full 248px sidebar on normal windows, 76px icon rail when the window is narrower than 1100px.
+             Every icon carries a tooltip, so nothing is lost when the labels are hidden. -->
+        <Border Grid.Column="0" Style="{StaticResource Shell.Sidebar}">
+            <Grid Style="{StaticResource Shell.SidebarInner}">
+                <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
 
-                <StackPanel Grid.Row="0">
-                    <StackPanel Orientation="Horizontal" Margin="6,0,0,24">
-                        <Border Width="38" Height="38" CornerRadius="12" Background="{StaticResource Modern.AccentGradientBrush}">
-                            <TextBlock Text="✦" FontFamily="Segoe UI Symbol" FontSize="19" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <StackPanel Margin="12,0,0,0" VerticalAlignment="Center">
-                            <TextBlock Text="AchievementSync" Style="{StaticResource Modern.Text.Section}" FontSize="15"/>
-                            <TextBlock Text="Track · Sync · Back up" Style="{StaticResource Modern.Text.Micro}" Margin="0,1,0,0"/>
-                        </StackPanel>
-                    </StackPanel>
-
-                    <Border Style="{StaticResource Modern.InsetCard}" Padding="10" Margin="0,0,0,22" Visibility="{Binding GitHubAccountVisibility}">
-                        <StackPanel Orientation="Horizontal">
-                            <Border Width="36" Height="36" CornerRadius="11" Background="{StaticResource Modern.AccentSoftBrush}" BorderBrush="{StaticResource Modern.AccentLineBrush}" BorderThickness="1" ClipToBounds="True">
-                                <Grid>
-                                    <TextBlock Text="✦" FontFamily="Segoe UI Symbol" Foreground="{StaticResource Modern.AccentGlowBrush}" FontSize="20" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                    <Image Source="{Binding GitHubAvatarImage}" Stretch="UniformToFill"/>
-                                </Grid>
+                <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False">
+                    <StackPanel>
+                        <StackPanel Style="{StaticResource Shell.Brand}" ToolTip="AchievementSync · Track, sync and back up your game achievements">
+                            <Border Width="38" Height="38" CornerRadius="12" Background="{StaticResource Modern.AccentGradientBrush}">
+                                <TextBlock Text="✦" FontFamily="Segoe UI Symbol" FontSize="19" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                             </Border>
-                            <StackPanel Margin="11,0,0,0" VerticalAlignment="Center">
-                                <TextBlock Text="GITHUB" Style="{StaticResource Modern.Text.Overline}"/>
-                                <TextBlock Text="{Binding GitHubDisplayName}" FontSize="13" FontWeight="SemiBold" MaxWidth="130" TextTrimming="CharacterEllipsis" ToolTip="{Binding GitHubDisplayName}"/>
+                            <StackPanel Margin="12,0,0,0" VerticalAlignment="Center" Style="{StaticResource Rail.Hide}">
+                                <TextBlock Text="AchievementSync" Style="{StaticResource Modern.Text.Section}" FontSize="15"/>
+                                <TextBlock Text="Track · Sync · Back up" Style="{StaticResource Modern.Text.Micro}" Margin="0,1,0,0"/>
                             </StackPanel>
                         </StackPanel>
-                    </Border>
 
-                    <TextBlock Text="WORKSPACE" Style="{StaticResource Modern.Text.Overline}" Margin="12,0,0,8"/>
-                    <Button Style="{StaticResource Nav.Games}" Command="{Binding NavigationCommand}" CommandParameter="Games" Margin="0,0,0,4" ToolTip="Browse every game with achievements found on this PC" AutomationProperties.Name="Game library">
-                        <StackPanel Orientation="Horizontal"><TextBlock Text="▦" FontFamily="Segoe UI Symbol" FontSize="16" Width="28" Style="{StaticResource Modern.Text.OnButton}"/><TextBlock Text="Game library" Style="{StaticResource Modern.Text.OnButton}"/></StackPanel>
-                    </Button>
-                    <Button Style="{StaticResource Nav.Platforms}" Command="{Binding NavigationCommand}" CommandParameter="Platforms" Margin="0,0,0,4" ToolTip="Configure platform folders and scan each store" AutomationProperties.Name="Platforms">
-                        <StackPanel Orientation="Horizontal"><TextBlock Text="◎" FontFamily="Segoe UI Symbol" FontSize="16" Width="28" Style="{StaticResource Modern.Text.OnButton}"/><TextBlock Text="Platforms" Style="{StaticResource Modern.Text.OnButton}"/></StackPanel>
-                    </Button>
-                    <Button Style="{StaticResource Nav.Activity}" Command="{Binding NavigationCommand}" CommandParameter="Activity" Margin="0,0,0,4" ToolTip="Preview and push progress, back up and restore saves" AutomationProperties.Name="Sync activity">
-                        <StackPanel Orientation="Horizontal"><TextBlock Text="◷" FontFamily="Segoe UI Symbol" FontSize="16" Width="28" Style="{StaticResource Modern.Text.OnButton}"/><TextBlock Text="Sync activity" Style="{StaticResource Modern.Text.OnButton}"/></StackPanel>
-                    </Button>
-                    <Button Style="{StaticResource Nav.Enabler}" Command="{Binding OpenEnablerWizardCommand}" Margin="0,0,0,4" AutomationProperties.Name="Achievement Enabler">
-                        <StackPanel Orientation="Horizontal"><TextBlock Text="⚡" FontFamily="Segoe UI Symbol" FontSize="16" Width="28" Style="{StaticResource Modern.Text.OnButton}"/><TextBlock Text="Achievement Enabler" Style="{StaticResource Modern.Text.OnButton}"/></StackPanel>
-                    </Button>
-                </StackPanel>
+                        <Border Style="{StaticResource Shell.GitHubCard}" Visibility="{Binding GitHubAccountVisibility}">
+                            <Border.ToolTip>
+                                <StackPanel>
+                                    <TextBlock Text="Connected to GitHub" Style="{StaticResource Tip.Title}"/>
+                                    <TextBlock Text="{Binding GitHubDisplayName}" Style="{StaticResource Tip.Body}"/>
+                                    <TextBlock Text="Manage the connection under Sync activity." Style="{StaticResource Tip.Hint}"/>
+                                </StackPanel>
+                            </Border.ToolTip>
+                            <StackPanel Orientation="Horizontal">
+                                <Border Width="36" Height="36" CornerRadius="11" Background="{StaticResource Modern.AccentSoftBrush}" BorderBrush="{StaticResource Modern.AccentLineBrush}" BorderThickness="1" ClipToBounds="True">
+                                    <Grid>
+                                        <TextBlock Text="✦" FontFamily="Segoe UI Symbol" Foreground="{StaticResource Modern.AccentGlowBrush}" FontSize="20" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                        <Image Source="{Binding GitHubAvatarImage}" Stretch="UniformToFill"/>
+                                    </Grid>
+                                </Border>
+                                <StackPanel Margin="11,0,0,0" VerticalAlignment="Center" Style="{StaticResource Rail.Hide}">
+                                    <TextBlock Text="GITHUB" Style="{StaticResource Modern.Text.Overline}"/>
+                                    <TextBlock Text="{Binding GitHubDisplayName}" FontSize="13" FontWeight="SemiBold" MaxWidth="130" TextTrimming="CharacterEllipsis" ToolTip="{Binding GitHubDisplayName}"/>
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
 
-                <StackPanel Grid.Row="2">
-                    <Rectangle Height="1" Fill="{StaticResource Modern.StrokeBrush}" Margin="4,0,4,12"/>
-                    <Button Style="{StaticResource Nav.Settings}" Command="{Binding NavigationCommand}" CommandParameter="Settings" ToolTip="Notifications, startup, scan locations and updates" AutomationProperties.Name="Settings">
-                        <StackPanel Orientation="Horizontal"><TextBlock Text="⚙" FontFamily="Segoe UI Symbol" FontSize="16" Width="28" Style="{StaticResource Modern.Text.OnButton}"/><TextBlock Text="Settings" Style="{StaticResource Modern.Text.OnButton}"/></StackPanel>
+                        <StackPanel Style="{StaticResource Rail.Hide}">
+                            <TextBlock Text="WORKSPACE" Style="{StaticResource Modern.Text.Overline}" Margin="12,0,0,8"/>
+                        </StackPanel>
+
+                        <Button Style="{StaticResource Nav.Games}" Command="{Binding NavigationCommand}" CommandParameter="Games" Margin="0,0,0,4" AutomationProperties.Name="Game library">
+                            <Button.ToolTip>
+                                <StackPanel>
+                                    <TextBlock Text="Game library" Style="{StaticResource Tip.Title}"/>
+                                    <TextBlock Text="Browse every game with achievements found on this PC." Style="{StaticResource Tip.Body}"/>
+                                </StackPanel>
+                            </Button.ToolTip>
+                            <StackPanel Orientation="Horizontal"><TextBlock Text="▦" Style="{StaticResource Nav.Icon}"/><TextBlock Text="Game library" Style="{StaticResource Nav.Label}"/></StackPanel>
+                        </Button>
+                        <Button Style="{StaticResource Nav.Platforms}" Command="{Binding NavigationCommand}" CommandParameter="Platforms" Margin="0,0,0,4" AutomationProperties.Name="Platforms">
+                            <Button.ToolTip>
+                                <StackPanel>
+                                    <TextBlock Text="Platforms" Style="{StaticResource Tip.Title}"/>
+                                    <TextBlock Text="Configure platform folders and scan each store or emulator." Style="{StaticResource Tip.Body}"/>
+                                </StackPanel>
+                            </Button.ToolTip>
+                            <StackPanel Orientation="Horizontal"><TextBlock Text="◎" Style="{StaticResource Nav.Icon}"/><TextBlock Text="Platforms" Style="{StaticResource Nav.Label}"/></StackPanel>
+                        </Button>
+                        <Button Style="{StaticResource Nav.Activity}" Command="{Binding NavigationCommand}" CommandParameter="Activity" Margin="0,0,0,4" AutomationProperties.Name="Sync activity">
+                            <Button.ToolTip>
+                                <StackPanel>
+                                    <TextBlock Text="Sync activity" Style="{StaticResource Tip.Title}"/>
+                                    <TextBlock Text="Preview and push progress to GitHub, back up and restore saves." Style="{StaticResource Tip.Body}"/>
+                                </StackPanel>
+                            </Button.ToolTip>
+                            <StackPanel Orientation="Horizontal"><TextBlock Text="◷" Style="{StaticResource Nav.Icon}"/><TextBlock Text="Sync activity" Style="{StaticResource Nav.Label}"/></StackPanel>
+                        </Button>
+                        <Button Style="{StaticResource Nav.Enabler}" Command="{Binding OpenEnablerWizardCommand}" Margin="0,0,0,4" AutomationProperties.Name="Achievement Enabler">
+                            <Button.ToolTip>
+                                <StackPanel>
+                                    <TextBlock Text="Achievement Enabler" Style="{StaticResource Tip.Title}"/>
+                                    <TextBlock Text="Pick a game folder, choose the target emulator and review every file change before it is applied." Style="{StaticResource Tip.Body}"/>
+                                </StackPanel>
+                            </Button.ToolTip>
+                            <StackPanel Orientation="Horizontal"><TextBlock Text="⚡" Style="{StaticResource Nav.Icon}"/><TextBlock Text="Achievement Enabler" Style="{StaticResource Nav.Label}"/></StackPanel>
+                        </Button>
+                    </StackPanel>
+                </ScrollViewer>
+
+                <StackPanel Grid.Row="1" Margin="0,10,0,0">
+                    <Rectangle Style="{StaticResource Card.Divider}" Margin="4,0,4,12"/>
+                    <Button Style="{StaticResource Nav.Settings}" Command="{Binding NavigationCommand}" CommandParameter="Settings" AutomationProperties.Name="Settings">
+                        <Button.ToolTip>
+                            <StackPanel>
+                                <TextBlock Text="Settings" Style="{StaticResource Tip.Title}"/>
+                                <TextBlock Text="Notifications, startup, scan locations and updates." Style="{StaticResource Tip.Body}"/>
+                            </StackPanel>
+                        </Button.ToolTip>
+                        <StackPanel Orientation="Horizontal"><TextBlock Text="⚙" Style="{StaticResource Nav.Icon}"/><TextBlock Text="Settings" Style="{StaticResource Nav.Label}"/></StackPanel>
                     </Button>
-                    <TextBlock Text="ACHIEVEMENTSYNC" Style="{StaticResource Modern.Text.Overline}" FontSize="9" Margin="14,16,0,0"/>
+                    <StackPanel Style="{StaticResource Rail.Hide}" Margin="14,14,6,0" ToolTip="Closing the window hides AchievementSync to the system tray. Right-click the tray icon to pause monitoring or exit.">
+                        <TextBlock Text="RUNS IN THE TRAY" Style="{StaticResource Modern.Text.Overline}" FontSize="9"/>
+                        <TextBlock Text="Closing this window keeps tracking your unlocks in the background." Style="{StaticResource Modern.Text.Micro}" Margin="0,4,0,0"/>
+                    </StackPanel>
                 </StackPanel>
             </Grid>
         </Border>
 
         <!-- ============================ CONTENT ============================ -->
-        <Grid Grid.Column="1" Margin="36,26,36,28">
+        <Grid Grid.Column="1" Style="{StaticResource Shell.PageFrame}">
             <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
 
-            <!-- Status bar -->
-            <Grid Grid.Row="0" Margin="0,0,0,20">
-                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                    <TextBlock Text="{Binding LastScanText}" Style="{StaticResource Modern.Text.Micro}" TextWrapping="NoWrap" VerticalAlignment="Center" Margin="0,0,12,0"/>
-                    <Border Style="{StaticResource Modern.Chip}" ToolTip="{Binding ScanStatus}">
-                        <StackPanel Orientation="Horizontal">
-                            <Ellipse Style="{StaticResource Modern.StatusDot}" Margin="0,0,8,0"/>
-                            <TextBlock Text="{Binding ScanStatus}" Style="{StaticResource Modern.Text.Caption}" Foreground="{StaticResource Modern.TextSecondaryBrush}" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" MaxWidth="380" VerticalAlignment="Center"/>
+            <!-- Top bar: where you are, scan state, and the Guides switch -->
+            <DockPanel Grid.Row="0" Margin="0,0,0,18" LastChildFill="True">
+                <TextBlock DockPanel.Dock="Left" Style="{StaticResource Top.Breadcrumb}" Margin="0,0,16,0"/>
+                <ToggleButton x:Name="GuideToggle" DockPanel.Dock="Right" Style="{StaticResource Top.GuideToggle}" IsChecked="True" Margin="12,0,0,0" VerticalAlignment="Center" AutomationProperties.Name="Show or hide guides">
+                    <ToggleButton.ToolTip>
+                        <StackPanel>
+                            <TextBlock Text="Guides" Style="{StaticResource Tip.Title}"/>
+                            <TextBlock Text="Show or hide the short how-to cards at the top of each page. Hide them once you know your way around." Style="{StaticResource Tip.Body}"/>
                         </StackPanel>
-                    </Border>
-                </StackPanel>
-            </Grid>
+                    </ToggleButton.ToolTip>
+                    <StackPanel Orientation="Horizontal">
+                        <Border Style="{StaticResource Guide.IconBadge}" Width="16" Height="16" CornerRadius="8" Margin="0,0,7,0"><TextBlock Style="{StaticResource Guide.IconText}" FontSize="10"/></Border>
+                        <TextBlock Text="Guides" Style="{StaticResource Top.GuideToggleText}"/>
+                    </StackPanel>
+                </ToggleButton>
+                <TextBlock DockPanel.Dock="Right" Text="{Binding LastScanText}" Style="{StaticResource Top.LastScan}" ToolTip="When the library was last refreshed from your local sources."/>
+                <Border Style="{StaticResource Modern.Chip}" HorizontalAlignment="Right">
+                    <Border.ToolTip>
+                        <StackPanel>
+                            <TextBlock Text="Scan status" Style="{StaticResource Tip.Title}"/>
+                            <TextBlock Text="{Binding ScanStatus}" Style="{StaticResource Tip.Body}"/>
+                        </StackPanel>
+                    </Border.ToolTip>
+                    <StackPanel Orientation="Horizontal">
+                        <Ellipse Style="{StaticResource Modern.StatusDot}" Margin="0,0,8,0"/>
+                        <TextBlock Text="{Binding ScanStatus}" Style="{StaticResource Modern.Text.Caption}" Foreground="{StaticResource Modern.TextSecondaryBrush}" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" MaxWidth="460" VerticalAlignment="Center"/>
+                    </StackPanel>
+                </Border>
+            </DockPanel>
 
             <Grid Grid.Row="1">
 
                 <!-- ============================ GAME LIBRARY ============================ -->
                 <Grid Visibility="{Binding IsGamesVisible, Converter={StaticResource BoolToVisibility}}">
-                    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+                    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                        <StackPanel Margin="0,0,12,16">
 
-                    <StackPanel Grid.Row="0" Margin="0,0,0,18">
-                        <TextBlock Text="Your game library" Style="{StaticResource Modern.Text.Display}"/>
-                        <TextBlock Text="Browse games with at least one unlocked achievement. Filter by progress or sort by name and recent unlock." Style="{StaticResource Modern.Text.Caption}" FontSize="12.5" Margin="0,6,0,0"/>
-                    </StackPanel>
+                            <StackPanel Margin="0,0,0,18">
+                                <TextBlock Text="Your game library" Style="{StaticResource Modern.Text.Display}"/>
+                                <TextBlock Text="Browse games with at least one unlocked achievement. Filter by progress or sort by name and recent unlock." Style="{StaticResource Modern.Text.Caption}" FontSize="12.5" Margin="0,6,0,0"/>
+                                <TextBlock Text="Games come from your enabled scan locations and platform sources. Click a card to open its achievements." Style="{StaticResource Modern.Text.Micro}" Margin="0,4,0,0"/>
+                            </StackPanel>
 
-                    <WrapPanel Grid.Row="1" Margin="0,0,0,8">
-                        <Border Style="{StaticResource Modern.Card}" Width="198" Padding="16" Margin="0,0,12,12" ToolTip="Distinct games found across your enabled scan locations">
-                            <Grid>
+                            <!-- Guide -->
+                            <Border Style="{StaticResource Guide.Card}" Visibility="{Binding (ToggleButton.IsChecked), ElementName=GuideToggle, Converter={StaticResource BoolToVisibility}}">
                                 <StackPanel>
-                                    <TextBlock Text="GAMES FOUND" Style="{StaticResource Modern.Text.Overline}"/>
-                                    <TextBlock Text="{Binding TotalGames}" Style="{StaticResource Modern.Text.Stat}" Margin="0,8,0,0"/>
-                                    <TextBlock Text="Across enabled locations" Style="{StaticResource Modern.Text.Micro}" Margin="0,4,0,0"/>
-                                </StackPanel>
-                                <TextBlock Text="▦" Style="{StaticResource Modern.Text.Icon}" HorizontalAlignment="Right" VerticalAlignment="Top" Opacity="0.8"/>
-                            </Grid>
-                        </Border>
-                        <Border Style="{StaticResource Modern.Card}" Width="198" Padding="16" Margin="0,0,12,12" ToolTip="Achievement states read from your local profiles (unlocked and locked)">
-                            <Grid>
-                                <StackPanel>
-                                    <TextBlock Text="KNOWN STATES" Style="{StaticResource Modern.Text.Overline}"/>
-                                    <TextBlock Text="{Binding TotalKnownAchievements}" Style="{StaticResource Modern.Text.Stat}" Margin="0,8,0,0"/>
-                                    <TextBlock Text="Player states in local profiles" Style="{StaticResource Modern.Text.Micro}" Margin="0,4,0,0"/>
-                                </StackPanel>
-                                <TextBlock Text="◈" Style="{StaticResource Modern.Text.Icon}" HorizontalAlignment="Right" VerticalAlignment="Top" Opacity="0.8"/>
-                            </Grid>
-                        </Border>
-                        <Border Style="{StaticResource Modern.Card}" Width="198" Padding="16" Margin="0,0,12,12" ToolTip="Unlocks confirmed in your profiles">
-                            <Grid>
-                                <StackPanel>
-                                    <TextBlock Text="UNLOCKED" Style="{StaticResource Modern.Text.Overline}"/>
-                                    <TextBlock Text="{Binding TotalUnlocked}" Style="{StaticResource Modern.Text.Stat}" Foreground="{StaticResource Modern.MintBrush}" Margin="0,8,0,0"/>
-                                    <TextBlock Text="Confirmed unlocks" Style="{StaticResource Modern.Text.Micro}" Margin="0,4,0,0"/>
-                                </StackPanel>
-                                <TextBlock Text="★" Style="{StaticResource Modern.Text.Icon}" Foreground="{StaticResource Modern.MintBrush}" HorizontalAlignment="Right" VerticalAlignment="Top" Opacity="0.85"/>
-                            </Grid>
-                        </Border>
-                        <Border Style="{StaticResource Modern.Card}" Width="198" Padding="16" Margin="0,0,12,12" ToolTip="Overall completion across games where the total is known">
-                            <Grid>
-                                <StackPanel>
-                                    <TextBlock Text="COMPLETION" Style="{StaticResource Modern.Text.Overline}"/>
-                                    <TextBlock Text="{Binding CompletionText}" Style="{StaticResource Modern.Text.Stat}" Margin="0,8,0,0"/>
-                                    <TextBlock Text="{Binding CompletionCoverageText}" Style="{StaticResource Modern.Text.Micro}" TextWrapping="Wrap" Margin="0,4,0,0"/>
-                                </StackPanel>
-                                <TextBlock Text="◔" Style="{StaticResource Modern.Text.Icon}" HorizontalAlignment="Right" VerticalAlignment="Top" Opacity="0.8"/>
-                            </Grid>
-                        </Border>
-                    </WrapPanel>
-
-                    <!-- Search / filter / sort toolbar (Ctrl+F focuses the search field) -->
-                    <Grid Grid.Row="2" Margin="0,4,0,16">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBox Grid.Column="0" Style="{StaticResource Modern.SearchBox}" Text="{Binding SearchText, UpdateSourceTrigger=PropertyChanged}" VerticalContentAlignment="Center" Tag="Search by game title or AppID   (Ctrl+F)" ToolTip="Search game title or AppID" helpers:SearchBoxBehavior.IsFocusTarget="True"/>
-                        <StackPanel Grid.Column="1" Orientation="Horizontal" Margin="14,0,0,0">
-                            <TextBlock Text="Filter" Style="{StaticResource Modern.Text.Caption}" TextWrapping="NoWrap" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                            <ComboBox ItemsSource="{Binding GameFilterOptions}" SelectedItem="{Binding SelectedGameFilter}" Style="{StaticResource Modern.ComboBox}" MinWidth="168" VerticalAlignment="Center" ToolTip="Filter games"/>
-                        </StackPanel>
-                        <StackPanel Grid.Column="2" Orientation="Horizontal" Margin="14,0,0,0">
-                            <TextBlock Text="Sort" Style="{StaticResource Modern.Text.Caption}" TextWrapping="NoWrap" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                            <ComboBox ItemsSource="{Binding GameSortOptions}" SelectedItem="{Binding SelectedGameSort}" Style="{StaticResource Modern.ComboBox}" MinWidth="148" VerticalAlignment="Center" ToolTip="Sort games"/>
-                        </StackPanel>
-                    </Grid>
-
-                    <Grid Grid.Row="3" Visibility="{Binding IsGamesVisible, Converter={StaticResource BoolToVisibility}}">
-                        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-                            <ItemsControl ItemsSource="{Binding GamesView}" Margin="0,4,0,0">
-                                <ItemsControl.ItemsPanel><ItemsPanelTemplate><WrapPanel/></ItemsPanelTemplate></ItemsControl.ItemsPanel>
-                                <ItemsControl.ItemTemplate>
-                                    <DataTemplate>
-                                        <Button Command="{Binding DataContext.OpenGameCommand, RelativeSource={RelativeSource AncestorType=Window}}" CommandParameter="{Binding}" Style="{StaticResource Modern.GameCardButton}" Width="272" Margin="0,0,16,16" HorizontalContentAlignment="Stretch" Cursor="Hand">
-                                            <StackPanel>
-                                                <Border Height="140" CornerRadius="12" BorderBrush="#2C3650" BorderThickness="1" ClipToBounds="True" Background="{StaticResource Modern.CoverBrush}">
-                                                    <Grid>
-                                                        <Ellipse Width="150" Height="150" Stroke="#7667F4" StrokeThickness="1" Opacity="0.15" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,-35,-50"/>
-                                                        <Ellipse Width="102" Height="102" Stroke="#A89FFF" StrokeThickness="1" Opacity="0.18" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,-12,-24"/>
-                                                        <Image Source="{Binding Artwork}" Stretch="UniformToFill"/>
-                                                        <TextBlock Text="{Binding CoverMark}" Visibility="{Binding FallbackVisibility}" FontFamily="{StaticResource Modern.DisplayFont}" FontSize="36" FontWeight="Light" Foreground="#D9D5FF" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                                        <Border Background="#0D1119" Opacity="0.88" CornerRadius="7" Padding="8,4" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="10">
-                                                            <StackPanel Orientation="Horizontal">
-                                                                <TextBlock Text="{Binding IdentityLabel}" FontSize="9" FontWeight="Bold" Foreground="#D9D5FF"/>
-                                                            </StackPanel>
-                                                        </Border>
-                                                        <Border Style="{StaticResource Card.CompleteBadge}" ToolTip="Every achievement unlocked">
-                                                            <TextBlock Text="★ COMPLETE" FontSize="9" FontWeight="Bold" Foreground="{StaticResource Modern.MintBrush}"/>
-                                                        </Border>
-                                                    </Grid>
-                                                </Border>
-                                                <TextBlock Text="{Binding Title}" Style="{StaticResource Modern.Text.Section}" FontSize="15" Margin="2,14,2,0" TextTrimming="CharacterEllipsis" ToolTip="{Binding Title}"/>
-                                                <TextBlock Text="{Binding ProgressText}" Style="{StaticResource Modern.Text.Status}" Margin="2,7,2,0"/>
-                                                <ProgressBar Style="{StaticResource Modern.ProgressBar}" Minimum="0" Maximum="100" Value="{Binding Progress, Mode=OneWay}" Visibility="{Binding HasMeasurableProgress, Converter={StaticResource BoolToVisibility}}" Margin="2,10,2,0"/>
-                                                <TextBlock Text="{Binding AchievementCountText}" Style="{StaticResource Modern.Text.Caption}" FontSize="11" Margin="2,10,2,0"/>
-                                                <TextBlock Text="{Binding PlaytimeText}" Visibility="{Binding PlaytimeVisibility}" Style="{StaticResource Modern.Text.Caption}" FontSize="11" Foreground="#B8AEFF" Margin="2,6,2,0"/>
-                                                <TextBlock Text="{Binding RecentAchievementText}" Style="{StaticResource Modern.Text.Caption}" FontSize="11" Foreground="{StaticResource Modern.TextSecondaryBrush}" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" ToolTip="{Binding RecentAchievementText}" Margin="2,6,2,0"/>
-                                                <Rectangle Height="1" Fill="{StaticResource Modern.StrokeBrush}" Margin="2,12,2,9"/>
-                                                <TextBlock Text="{Binding SourceCountText}" Style="{StaticResource Modern.Text.Micro}" Margin="2,0,2,0"/>
+                                    <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
+                                        <Border Style="{StaticResource Guide.IconBadge}"><TextBlock Style="{StaticResource Guide.IconText}"/></Border>
+                                        <TextBlock Text="How your library works" Style="{StaticResource Guide.Heading}" Margin="10,0,0,0"/>
+                                    </StackPanel>
+                                    <helpers:FluidWrapPanel MinItemWidth="250" HorizontalSpacing="22" VerticalSpacing="14" LimitColumnsToItemCount="True">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                            <Border Style="{StaticResource Guide.StepNumber}"><TextBlock Text="1" Style="{StaticResource Guide.StepNumberText}"/></Border>
+                                            <StackPanel Grid.Column="1" Margin="11,0,0,0">
+                                                <TextBlock Text="Sources are scanned for you" Style="{StaticResource Guide.StepTitle}"/>
+                                                <TextBlock Text="AchievementSync reads achievement files from the folders enabled in Settings and the stores set up under Platforms. Files are only read, never changed." Style="{StaticResource Guide.StepBody}"/>
                                             </StackPanel>
-                                        </Button>
-                                    </DataTemplate>
-                                </ItemsControl.ItemTemplate>
-                            </ItemsControl>
-                        </ScrollViewer>
+                                        </Grid>
+                                        <Grid>
+                                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                            <Border Style="{StaticResource Guide.StepNumber}"><TextBlock Text="2" Style="{StaticResource Guide.StepNumberText}"/></Border>
+                                            <StackPanel Grid.Column="1" Margin="11,0,0,0">
+                                                <TextBlock Text="Find a game fast" Style="{StaticResource Guide.StepTitle}"/>
+                                                <TextBlock Text="Press Ctrl+F to search by title or AppID. Filter by progress, or sort by name, progress or most recent unlock." Style="{StaticResource Guide.StepBody}"/>
+                                            </StackPanel>
+                                        </Grid>
+                                        <Grid>
+                                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                            <Border Style="{StaticResource Guide.StepNumber}"><TextBlock Text="3" Style="{StaticResource Guide.StepNumberText}"/></Border>
+                                            <StackPanel Grid.Column="1" Margin="11,0,0,0">
+                                                <TextBlock Text="Open a card for details" Style="{StaticResource Guide.StepTitle}"/>
+                                                <TextBlock Text="See every achievement, set a manual game name, or link the game's .exe so playtime can be tracked." Style="{StaticResource Guide.StepBody}"/>
+                                            </StackPanel>
+                                        </Grid>
+                                    </helpers:FluidWrapPanel>
+                                </StackPanel>
+                            </Border>
 
-                        <!-- Empty state + loading skeletons (frontend only: driven by existing view-model flags) -->
-                        <StackPanel VerticalAlignment="Top">
-                            <Border Style="{StaticResource Modern.Card}" Padding="32,30" HorizontalAlignment="Stretch" Visibility="{Binding IsGameResultsEmpty, Converter={StaticResource BoolToVisibility}}">
-                                <StackPanel HorizontalAlignment="Center" MaxWidth="560">
+                            <!-- Summary cards: fill the row at any window width -->
+                            <helpers:FluidWrapPanel MinItemWidth="200" HorizontalSpacing="14" VerticalSpacing="14" LimitColumnsToItemCount="True" Margin="0,0,0,20">
+                                <Border Style="{StaticResource Modern.Card}" Padding="16">
+                                    <Border.ToolTip>
+                                        <StackPanel>
+                                            <TextBlock Text="Games found" Style="{StaticResource Tip.Title}"/>
+                                            <TextBlock Text="Distinct games found across your enabled scan locations." Style="{StaticResource Tip.Body}"/>
+                                        </StackPanel>
+                                    </Border.ToolTip>
+                                    <Grid>
+                                        <StackPanel>
+                                            <TextBlock Text="GAMES FOUND" Style="{StaticResource Modern.Text.Overline}"/>
+                                            <TextBlock Text="{Binding TotalGames}" Style="{StaticResource Modern.Text.Stat}" Margin="0,8,0,0"/>
+                                            <TextBlock Text="Across enabled locations" Style="{StaticResource Modern.Text.Micro}" Margin="0,4,0,0"/>
+                                        </StackPanel>
+                                        <TextBlock Text="▦" Style="{StaticResource Modern.Text.Icon}" HorizontalAlignment="Right" VerticalAlignment="Top" Opacity="0.8"/>
+                                    </Grid>
+                                </Border>
+                                <Border Style="{StaticResource Modern.Card}" Padding="16">
+                                    <Border.ToolTip>
+                                        <StackPanel>
+                                            <TextBlock Text="Known achievement states" Style="{StaticResource Tip.Title}"/>
+                                            <TextBlock Text="Achievement states read from your local profiles, both unlocked and locked." Style="{StaticResource Tip.Body}"/>
+                                        </StackPanel>
+                                    </Border.ToolTip>
+                                    <Grid>
+                                        <StackPanel>
+                                            <TextBlock Text="KNOWN STATES" Style="{StaticResource Modern.Text.Overline}"/>
+                                            <TextBlock Text="{Binding TotalKnownAchievements}" Style="{StaticResource Modern.Text.Stat}" Margin="0,8,0,0"/>
+                                            <TextBlock Text="Player states in local profiles" Style="{StaticResource Modern.Text.Micro}" Margin="0,4,0,0"/>
+                                        </StackPanel>
+                                        <TextBlock Text="◈" Style="{StaticResource Modern.Text.Icon}" HorizontalAlignment="Right" VerticalAlignment="Top" Opacity="0.8"/>
+                                    </Grid>
+                                </Border>
+                                <Border Style="{StaticResource Modern.Card}" Padding="16">
+                                    <Border.ToolTip>
+                                        <StackPanel>
+                                            <TextBlock Text="Unlocked" Style="{StaticResource Tip.Title}"/>
+                                            <TextBlock Text="Unlocks confirmed in your profiles." Style="{StaticResource Tip.Body}"/>
+                                        </StackPanel>
+                                    </Border.ToolTip>
+                                    <Grid>
+                                        <StackPanel>
+                                            <TextBlock Text="UNLOCKED" Style="{StaticResource Modern.Text.Overline}"/>
+                                            <TextBlock Text="{Binding TotalUnlocked}" Style="{StaticResource Modern.Text.Stat}" Foreground="{StaticResource Modern.MintBrush}" Margin="0,8,0,0"/>
+                                            <TextBlock Text="Confirmed unlocks" Style="{StaticResource Modern.Text.Micro}" Margin="0,4,0,0"/>
+                                        </StackPanel>
+                                        <TextBlock Text="★" Style="{StaticResource Modern.Text.Icon}" Foreground="{StaticResource Modern.MintBrush}" HorizontalAlignment="Right" VerticalAlignment="Top" Opacity="0.85"/>
+                                    </Grid>
+                                </Border>
+                                <Border Style="{StaticResource Modern.Card}" Padding="16">
+                                    <Border.ToolTip>
+                                        <StackPanel>
+                                            <TextBlock Text="Completion" Style="{StaticResource Tip.Title}"/>
+                                            <TextBlock Text="Overall completion across games where the total number of achievements is known." Style="{StaticResource Tip.Body}"/>
+                                        </StackPanel>
+                                    </Border.ToolTip>
+                                    <Grid>
+                                        <StackPanel>
+                                            <TextBlock Text="COMPLETION" Style="{StaticResource Modern.Text.Overline}"/>
+                                            <TextBlock Text="{Binding CompletionText}" Style="{StaticResource Modern.Text.Stat}" Margin="0,8,0,0"/>
+                                            <TextBlock Text="{Binding CompletionCoverageText}" Style="{StaticResource Modern.Text.Micro}" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                                        </StackPanel>
+                                        <TextBlock Text="◔" Style="{StaticResource Modern.Text.Icon}" HorizontalAlignment="Right" VerticalAlignment="Top" Opacity="0.8"/>
+                                    </Grid>
+                                </Border>
+                            </helpers:FluidWrapPanel>
+
+                            <!-- Search / filter / sort toolbar (Ctrl+F focuses the search field) -->
+                            <Grid Margin="0,0,0,16">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" MinWidth="170"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBox Grid.Column="0" Style="{StaticResource Modern.SearchBox}" Text="{Binding SearchText, UpdateSourceTrigger=PropertyChanged}" VerticalContentAlignment="Center" Tag="Search by game title or AppID   (Ctrl+F)" helpers:SearchBoxBehavior.IsFocusTarget="True">
+                                    <TextBox.ToolTip>
+                                        <StackPanel>
+                                            <TextBlock Text="Search your library" Style="{StaticResource Tip.Title}"/>
+                                            <TextBlock Text="Type part of a game title or its AppID. Results update as you type." Style="{StaticResource Tip.Body}"/>
+                                            <TextBlock Text="Shortcut: Ctrl+F" Style="{StaticResource Tip.Hint}"/>
+                                        </StackPanel>
+                                    </TextBox.ToolTip>
+                                </TextBox>
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" Margin="14,0,0,0">
+                                    <TextBlock Text="Filter" Style="{StaticResource Modern.Text.Caption}" TextWrapping="NoWrap" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                    <ComboBox ItemsSource="{Binding GameFilterOptions}" SelectedItem="{Binding SelectedGameFilter}" Style="{StaticResource Modern.ComboBox}" MinWidth="150" VerticalAlignment="Center">
+                                        <ComboBox.ToolTip>
+                                            <StackPanel>
+                                                <TextBlock Text="Filter games" Style="{StaticResource Tip.Title}"/>
+                                                <TextBlock Text="Measurable progress: the achievement total is known. Completed: every achievement unlocked. Needs information: the total or some unlock states are still unknown." Style="{StaticResource Tip.Body}"/>
+                                            </StackPanel>
+                                        </ComboBox.ToolTip>
+                                    </ComboBox>
+                                </StackPanel>
+                                <StackPanel Grid.Column="2" Orientation="Horizontal" Margin="14,0,0,0">
+                                    <TextBlock Text="Sort" Style="{StaticResource Modern.Text.Caption}" TextWrapping="NoWrap" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                    <ComboBox ItemsSource="{Binding GameSortOptions}" SelectedItem="{Binding SelectedGameSort}" Style="{StaticResource Modern.ComboBox}" MinWidth="130" VerticalAlignment="Center">
+                                        <ComboBox.ToolTip>
+                                            <StackPanel>
+                                                <TextBlock Text="Sort games" Style="{StaticResource Tip.Title}"/>
+                                                <TextBlock Text="Order the library by name, by progress, or by the most recently unlocked achievement." Style="{StaticResource Tip.Body}"/>
+                                            </StackPanel>
+                                        </ComboBox.ToolTip>
+                                    </ComboBox>
+                                </StackPanel>
+                            </Grid>
+
+                            <!-- Warning banner (only when the view-model reports an issue) -->
+                            <Border Style="{StaticResource Modern.Chip}" CornerRadius="12" Padding="12,9" Margin="0,0,0,16" Background="{StaticResource Modern.WarningSoftBrush}" BorderBrush="#4A3D1F" HorizontalAlignment="Stretch" Visibility="{Binding IssueText, Converter={StaticResource StringToVisibility}}">
+                                <Border.ToolTip>
+                                    <StackPanel>
+                                        <TextBlock Text="Heads up" Style="{StaticResource Tip.Title}"/>
+                                        <TextBlock Text="{Binding IssueText}" Style="{StaticResource Tip.Body}"/>
+                                    </StackPanel>
+                                </Border.ToolTip>
+                                <Grid>
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                    <TextBlock Text="⚠" FontFamily="Segoe UI Symbol" FontSize="13" Foreground="{StaticResource Modern.WarningBrush}" VerticalAlignment="Top" Margin="0,1,9,0"/>
+                                    <TextBlock Grid.Column="1" Text="{Binding IssueText}" Foreground="{StaticResource Modern.WarningBrush}" FontSize="11.5" TextWrapping="Wrap"/>
+                                </Grid>
+                            </Border>
+
+                            <!-- Empty state + loading skeletons (driven by existing view-model flags) -->
+                            <Border Style="{StaticResource Modern.Card}" Padding="32,30" HorizontalAlignment="Stretch" Margin="0,0,0,18" Visibility="{Binding IsGameResultsEmpty, Converter={StaticResource BoolToVisibility}}">
+                                <StackPanel HorizontalAlignment="Center" MaxWidth="600">
                                     <Border Style="{StaticResource Modern.IconBadge}" Width="64" Height="64" CornerRadius="20" HorizontalAlignment="Center">
                                         <TextBlock Text="⌕" Style="{StaticResource Modern.Text.Icon}" FontSize="30"/>
                                     </Border>
@@ -338,11 +804,18 @@
                                     </Border>
                                     <TextBlock Text="{Binding GameResultsEmptyText}" Style="{StaticResource Modern.Text.Section}" FontSize="18" HorizontalAlignment="Center" Margin="0,16,0,0" TextAlignment="Center" TextWrapping="Wrap"/>
                                     <TextBlock Text="{Binding GameResultsEmptyHint}" Style="{StaticResource Modern.Text.Body}" TextAlignment="Center" Margin="0,8,0,0"/>
+                                    <Rectangle Style="{StaticResource Card.Divider}" Margin="0,22,0,16"/>
+                                    <TextBlock Text="NEED A HAND GETTING STARTED?" Style="{StaticResource Modern.Text.Overline}" HorizontalAlignment="Center"/>
+                                    <TextBlock Text="Make sure the folders you play from are enabled in Settings, and set up your stores or emulators under Platforms. A newly installed library stays empty until a scan finds a profile with at least one unlocked achievement." Style="{StaticResource Modern.Text.Caption}" TextAlignment="Center" Margin="0,8,0,14"/>
+                                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
+                                        <Button Content="Open Settings" Command="{Binding NavigationCommand}" CommandParameter="Settings" Style="{StaticResource Modern.PrimaryButton}" Padding="16,9" Margin="0,0,8,0" ToolTip="Choose which folders AchievementSync scans for achievement profiles."/>
+                                        <Button Content="Open Platforms" Command="{Binding NavigationCommand}" CommandParameter="Platforms" Style="{StaticResource Modern.SecondaryButton}" Padding="16,9" ToolTip="Point AchievementSync at the stores and emulators you use."/>
+                                    </StackPanel>
                                 </StackPanel>
                             </Border>
 
-                            <WrapPanel Style="{StaticResource Skeleton.Panel}" Margin="0,20,0,0" IsHitTestVisible="False">
-                                <Border Style="{StaticResource Modern.Card}" Width="272" Height="338" Padding="14" Margin="0,0,16,16">
+                            <helpers:FluidWrapPanel Style="{StaticResource Skeleton.Panel}" MinItemWidth="264" HorizontalSpacing="16" VerticalSpacing="16" IsHitTestVisible="False">
+                                <Border Style="{StaticResource Modern.Card}" Height="338" Padding="14">
                                     <StackPanel>
                                         <Border Style="{StaticResource Modern.SkeletonBlock}" Height="140" CornerRadius="12"/>
                                         <Border Style="{StaticResource Modern.SkeletonBlock}" Height="16" Width="170" HorizontalAlignment="Left" Margin="2,18,0,0"/>
@@ -352,7 +825,7 @@
                                         <Border Style="{StaticResource Modern.SkeletonBlock}" Height="10" Width="190" HorizontalAlignment="Left" Margin="2,10,0,0"/>
                                     </StackPanel>
                                 </Border>
-                                <Border Style="{StaticResource Modern.Card}" Width="272" Height="338" Padding="14" Margin="0,0,16,16">
+                                <Border Style="{StaticResource Modern.Card}" Height="338" Padding="14">
                                     <StackPanel>
                                         <Border Style="{StaticResource Modern.SkeletonBlock}" Height="140" CornerRadius="12"/>
                                         <Border Style="{StaticResource Modern.SkeletonBlock}" Height="16" Width="140" HorizontalAlignment="Left" Margin="2,18,0,0"/>
@@ -362,7 +835,7 @@
                                         <Border Style="{StaticResource Modern.SkeletonBlock}" Height="10" Width="130" HorizontalAlignment="Left" Margin="2,10,0,0"/>
                                     </StackPanel>
                                 </Border>
-                                <Border Style="{StaticResource Modern.Card}" Width="272" Height="338" Padding="14" Margin="0,0,16,16">
+                                <Border Style="{StaticResource Modern.Card}" Height="338" Padding="14">
                                     <StackPanel>
                                         <Border Style="{StaticResource Modern.SkeletonBlock}" Height="140" CornerRadius="12"/>
                                         <Border Style="{StaticResource Modern.SkeletonBlock}" Height="16" Width="190" HorizontalAlignment="Left" Margin="2,18,0,0"/>
@@ -372,43 +845,144 @@
                                         <Border Style="{StaticResource Modern.SkeletonBlock}" Height="10" Width="120" HorizontalAlignment="Left" Margin="2,10,0,0"/>
                                     </StackPanel>
                                 </Border>
-                            </WrapPanel>
-                        </StackPanel>
+                            </helpers:FluidWrapPanel>
 
-                        <Border Style="{StaticResource Modern.Chip}" Background="{StaticResource Modern.WarningSoftBrush}" BorderBrush="#4A3D1F" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,8,4" Visibility="{Binding IssueText, Converter={StaticResource StringToVisibility}}" ToolTip="{Binding IssueText}">
-                            <StackPanel Orientation="Horizontal">
-                                <TextBlock Text="⚠" FontFamily="Segoe UI Symbol" FontSize="11" Foreground="{StaticResource Modern.WarningBrush}" VerticalAlignment="Center" Margin="0,0,7,0"/>
-                                <TextBlock Text="{Binding IssueText}" Foreground="{StaticResource Modern.WarningBrush}" FontSize="11" MaxWidth="520" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
-                            </StackPanel>
-                        </Border>
-                    </Grid>
+                            <!-- Game cards: columns are calculated from the available width and stretched to fill each row -->
+                            <ItemsControl ItemsSource="{Binding GamesView}">
+                                <ItemsControl.ItemsPanel>
+                                    <ItemsPanelTemplate><helpers:FluidWrapPanel MinItemWidth="264" HorizontalSpacing="16" VerticalSpacing="16"/></ItemsPanelTemplate>
+                                </ItemsControl.ItemsPanel>
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Button Command="{Binding DataContext.OpenGameCommand, RelativeSource={RelativeSource AncestorType=Window}}" CommandParameter="{Binding}" Style="{StaticResource Modern.GameCardButton}" HorizontalContentAlignment="Stretch" Cursor="Hand">
+                                            <Button.ToolTip>
+                                                <StackPanel>
+                                                    <TextBlock Text="{Binding Title}" Style="{StaticResource Tip.Title}"/>
+                                                    <TextBlock Text="Click to open its achievements, playtime and game settings." Style="{StaticResource Tip.Body}"/>
+                                                </StackPanel>
+                                            </Button.ToolTip>
+                                            <StackPanel>
+                                                <Border Height="148" CornerRadius="12" BorderBrush="#2C3650" BorderThickness="1" ClipToBounds="True" Background="{StaticResource Modern.CoverBrush}">
+                                                    <Grid>
+                                                        <Ellipse Width="150" Height="150" Stroke="#7667F4" StrokeThickness="1" Opacity="0.15" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,-35,-50"/>
+                                                        <Ellipse Width="102" Height="102" Stroke="#A89FFF" StrokeThickness="1" Opacity="0.18" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,-12,-24"/>
+                                                        <Image Source="{Binding Artwork}" Stretch="UniformToFill"/>
+                                                        <TextBlock Text="{Binding CoverMark}" Visibility="{Binding FallbackVisibility}" FontFamily="{StaticResource Modern.DisplayFont}" FontSize="36" FontWeight="Light" Foreground="#D9D5FF" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                        <Border Background="#0D1119" Opacity="0.88" CornerRadius="7" Padding="8,4" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="10" ToolTip="The platform or Steam AppID this entry is identified by.">
+                                                            <StackPanel Orientation="Horizontal">
+                                                                <TextBlock Text="{Binding IdentityLabel}" FontSize="9" FontWeight="Bold" Foreground="#D9D5FF"/>
+                                                            </StackPanel>
+                                                        </Border>
+                                                        <Border Style="{StaticResource Card.CompleteBadge}" ToolTip="Every achievement unlocked">
+                                                            <TextBlock Text="★ COMPLETE" FontSize="9" FontWeight="Bold" Foreground="{StaticResource Modern.MintBrush}"/>
+                                                        </Border>
+                                                    </Grid>
+                                                </Border>
+                                                <TextBlock Text="{Binding Title}" Style="{StaticResource Modern.Text.Section}" FontSize="15" Margin="2,14,2,0" TextTrimming="CharacterEllipsis" ToolTip="{Binding Title}"/>
+                                                <TextBlock Text="{Binding ProgressText}" Style="{StaticResource Modern.Text.Status}" Margin="2,7,2,0" ToolTip="Unlocked achievements as a share of the game's known total."/>
+                                                <ProgressBar Style="{StaticResource Modern.ProgressBar}" Minimum="0" Maximum="100" Value="{Binding Progress, Mode=OneWay}" Visibility="{Binding HasMeasurableProgress, Converter={StaticResource BoolToVisibility}}" Margin="2,10,2,0" ToolTip="Completion progress"/>
+                                                <TextBlock Text="{Binding AchievementCountText}" Style="{StaticResource Modern.Text.Caption}" FontSize="11" Margin="2,10,2,0" ToolTip="Unlocked and total achievements known for this game."/>
+                                                <TextBlock Text="{Binding PlaytimeText}" Visibility="{Binding PlaytimeVisibility}" Style="{StaticResource Modern.Text.Caption}" FontSize="11" Foreground="#B8AEFF" Margin="2,6,2,0" ToolTip="Playtime tracked by AchievementSync while the game was running."/>
+                                                <TextBlock Text="{Binding RecentAchievementText}" Style="{StaticResource Modern.Text.Caption}" FontSize="11" Foreground="{StaticResource Modern.TextSecondaryBrush}" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" ToolTip="{Binding RecentAchievementText}" Margin="2,6,2,0"/>
+                                                <Rectangle Style="{StaticResource Card.Divider}" Margin="2,12,2,9"/>
+                                                <TextBlock Text="{Binding SourceCountText}" Style="{StaticResource Modern.Text.Micro}" Margin="2,0,2,0" ToolTip="How many local achievement sources contributed to this entry."/>
+                                            </StackPanel>
+                                        </Button>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </StackPanel>
+                    </ScrollViewer>
                 </Grid>
 
                 <!-- ============================ SETTINGS ============================ -->
                 <Grid Visibility="{Binding IsSettingsVisible, Converter={StaticResource BoolToVisibility}}">
                     <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-                        <Grid MaxWidth="980" HorizontalAlignment="Left" Margin="0,0,10,0">
-                            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+                        <StackPanel MaxWidth="1400" HorizontalAlignment="Stretch" Margin="0,0,12,16">
 
-                            <StackPanel Grid.Row="0" Margin="0,0,0,22">
+                            <StackPanel Margin="0,0,0,18">
                                 <TextBlock Text="Settings" Style="{StaticResource Modern.Text.Display}"/>
-                                <TextBlock Text="Choose which locations AchievementSync scans. Missing folders remain listed as unavailable." Style="{StaticResource Modern.Text.Caption}" FontSize="12.5" Margin="0,6,0,0"/>
+                                <TextBlock Text="Choose how AchievementSync notifies you, starts with Windows, and which locations it scans. Changes save automatically. Missing folders remain listed as unavailable." Style="{StaticResource Page.Subtitle}"/>
                             </StackPanel>
 
-                            <Border Grid.Row="1" Style="{StaticResource Modern.Card}" Padding="22,18" Margin="0,0,0,16">
-                                <Grid>
-                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                            <Border Style="{StaticResource Guide.Card}" Visibility="{Binding (ToggleButton.IsChecked), ElementName=GuideToggle, Converter={StaticResource BoolToVisibility}}">
+                                <StackPanel>
+                                    <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
+                                        <Border Style="{StaticResource Guide.IconBadge}"><TextBlock Style="{StaticResource Guide.IconText}"/></Border>
+                                        <TextBlock Text="What you can set up here" Style="{StaticResource Guide.Heading}" Margin="10,0,0,0"/>
+                                    </StackPanel>
+                                    <helpers:FluidWrapPanel MinItemWidth="250" HorizontalSpacing="22" VerticalSpacing="14" LimitColumnsToItemCount="True">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                            <Border Style="{StaticResource Guide.StepNumber}"><TextBlock Text="1" Style="{StaticResource Guide.StepNumberText}"/></Border>
+                                            <StackPanel Grid.Column="1" Margin="11,0,0,0">
+                                                <TextBlock Text="Pick your notifications" Style="{StaticResource Guide.StepTitle}"/>
+                                                <TextBlock Text="Turn unlock toasts and playtime banners on or off, then use the preview buttons to see exactly how they will look." Style="{StaticResource Guide.StepBody}"/>
+                                            </StackPanel>
+                                        </Grid>
+                                        <Grid>
+                                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                            <Border Style="{StaticResource Guide.StepNumber}"><TextBlock Text="2" Style="{StaticResource Guide.StepNumberText}"/></Border>
+                                            <StackPanel Grid.Column="1" Margin="11,0,0,0">
+                                                <TextBlock Text="Place the toast" Style="{StaticResource Guide.StepTitle}"/>
+                                                <TextBlock Text="Choose a screen position, fine-tune it in pixels, and pick a sound and volume. Previews never unlock anything." Style="{StaticResource Guide.StepBody}"/>
+                                            </StackPanel>
+                                        </Grid>
+                                        <Grid>
+                                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                            <Border Style="{StaticResource Guide.StepNumber}"><TextBlock Text="3" Style="{StaticResource Guide.StepNumberText}"/></Border>
+                                            <StackPanel Grid.Column="1" Margin="11,0,0,0">
+                                                <TextBlock Text="Control what is scanned" Style="{StaticResource Guide.StepTitle}"/>
+                                                <TextBlock Text="Tick the locations to include, or add your own folder. Scanning is read-only and never modifies source files." Style="{StaticResource Guide.StepBody}"/>
+                                            </StackPanel>
+                                        </Grid>
+                                    </helpers:FluidWrapPanel>
+                                </StackPanel>
+                            </Border>
+
+                            <helpers:FluidWrapPanel MinItemWidth="500" HorizontalSpacing="16" VerticalSpacing="16" Margin="0,0,0,26">
+
+                                <!-- General -->
+                                <Border Style="{StaticResource Modern.Card}" Padding="22,18">
                                     <StackPanel>
-                                        <TextBlock Text="GENERAL" Style="{StaticResource Modern.Text.Overline}" Margin="0,0,0,6"/>
-                                        <CheckBox Style="{StaticResource Modern.Switch}" Content="Show achievement unlock notifications" IsChecked="{Binding AchievementNotificationsEnabled, UpdateSourceTrigger=PropertyChanged}" FontSize="13" Margin="0,10,0,10"/>
-                                        <Rectangle Height="1" Fill="{StaticResource Modern.StrokeBrush}"/>
-                                        <CheckBox Style="{StaticResource Modern.Switch}" Content="Show game launch &amp; playtime notifications" IsChecked="{Binding PlaytimeNotificationsEnabled, UpdateSourceTrigger=PropertyChanged}" FontSize="13" Margin="0,10,0,10"/>
-                                        <Rectangle Height="1" Fill="{StaticResource Modern.StrokeBrush}"/>
-                                        <CheckBox Style="{StaticResource Modern.Switch}" Content="Start AchievementSync with Windows (opens in the tray)" IsChecked="{Binding StartWithWindows, UpdateSourceTrigger=PropertyChanged}" FontSize="13" Margin="0,10,0,0"/>
-                                        <TextBlock Text="{Binding StartupStatus}" Style="{StaticResource Modern.Text.Micro}" Margin="0,5,0,0"/>
-                                        <TextBlock Text="If you move AchievementSync.exe, open it once from the new folder so Windows can save the new startup path." Style="{StaticResource Modern.Text.Micro}" Margin="0,3,0,10"/>
-                                        <Rectangle Height="1" Fill="{StaticResource Modern.StrokeBrush}"/>
-                                        <CheckBox Style="{StaticResource Modern.Switch}" Content="Handheld PC Mode (Compact UI for Steam Deck / ROG Ally)" IsChecked="{Binding CompactModeEnabled, UpdateSourceTrigger=PropertyChanged}" FontSize="13" Margin="0,10,0,14" ToolTip="Scales down window bounds and toast notifications to fit handheld screens without cutting off."/>
+                                        <Grid Margin="0,0,0,6">
+                                            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                            <StackPanel VerticalAlignment="Center">
+                                                <TextBlock Text="GENERAL" Style="{StaticResource Modern.Text.Overline}"/>
+                                                <TextBlock Text="Notifications &amp; startup" Style="{StaticResource Card.Heading}" Margin="0,4,0,0"/>
+                                            </StackPanel>
+                                            <Button Grid.Column="1" Content="Test notification" Command="{Binding TestNotificationCommand}" Style="{StaticResource Modern.SecondaryButton}" VerticalAlignment="Center" Padding="14,9" Margin="16,0,0,0" ToolTip="Shows a local preview only; no achievement data is changed."/>
+                                        </Grid>
+
+                                        <CheckBox Style="{StaticResource Modern.Switch}" IsChecked="{Binding AchievementNotificationsEnabled, UpdateSourceTrigger=PropertyChanged}" FontSize="13" Margin="0,10,0,12" ToolTip="Turn unlock toasts on or off.">
+                                            <StackPanel>
+                                                <TextBlock Text="Show achievement unlock notifications" Style="{StaticResource Setting.Label}"/>
+                                                <TextBlock Text="A toast pops up on screen the moment a new unlock is detected." Style="{StaticResource Setting.Help}"/>
+                                            </StackPanel>
+                                        </CheckBox>
+                                        <Rectangle Style="{StaticResource Card.Divider}"/>
+                                        <CheckBox Style="{StaticResource Modern.Switch}" IsChecked="{Binding PlaytimeNotificationsEnabled, UpdateSourceTrigger=PropertyChanged}" FontSize="13" Margin="0,12,0,12" ToolTip="Turn game session banners on or off.">
+                                            <StackPanel>
+                                                <TextBlock Text="Show game launch &amp; playtime notifications" Style="{StaticResource Setting.Label}"/>
+                                                <TextBlock Text="A banner appears when a tracked game starts and when it ends, with session and total playtime." Style="{StaticResource Setting.Help}"/>
+                                            </StackPanel>
+                                        </CheckBox>
+                                        <Rectangle Style="{StaticResource Card.Divider}"/>
+                                        <CheckBox Style="{StaticResource Modern.Switch}" IsChecked="{Binding StartWithWindows, UpdateSourceTrigger=PropertyChanged}" FontSize="13" Margin="0,12,0,0" ToolTip="Launch AchievementSync automatically when you sign in to Windows.">
+                                            <StackPanel>
+                                                <TextBlock Text="Start AchievementSync with Windows" Style="{StaticResource Setting.Label}"/>
+                                                <TextBlock Text="Opens quietly in the system tray so unlocks are tracked from the moment you sign in." Style="{StaticResource Setting.Help}"/>
+                                            </StackPanel>
+                                        </CheckBox>
+                                        <TextBlock Text="{Binding StartupStatus}" Style="{StaticResource Modern.Text.Micro}" Margin="0,6,0,0"/>
+                                        <TextBlock Text="If you move AchievementSync.exe, open it once from the new folder so Windows can save the new startup path." Style="{StaticResource Modern.Text.Micro}" Margin="0,3,0,12"/>
+                                        <Rectangle Style="{StaticResource Card.Divider}"/>
+                                        <CheckBox Style="{StaticResource Modern.Switch}" IsChecked="{Binding CompactModeEnabled, UpdateSourceTrigger=PropertyChanged}" FontSize="13" Margin="0,12,0,14" ToolTip="Scales down window bounds and toast notifications to fit handheld screens without cutting off.">
+                                            <StackPanel>
+                                                <TextBlock Text="Handheld PC Mode (Compact UI for Steam Deck / ROG Ally)" Style="{StaticResource Setting.Label}"/>
+                                                <TextBlock Text="Shrinks the window and toasts so everything fits small handheld screens." Style="{StaticResource Setting.Help}"/>
+                                            </StackPanel>
+                                        </CheckBox>
                                         <Border Style="{StaticResource Modern.InsetCard}" Padding="14,12">
                                             <Grid>
                                                 <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
@@ -417,141 +991,204 @@
                                                     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                                                     <TextBlock Text="{Binding UpdateStatus}" Style="{StaticResource Modern.Text.Caption}" VerticalAlignment="Center" Margin="0,0,12,0"/>
                                                     <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                                                        <Button Content="Check now" Command="{Binding CheckForUpdatesCommand}" IsEnabled="{Binding CanCheckForUpdates}" Style="{StaticResource Modern.SecondaryButton}" Padding="12,7" Margin="0,0,6,0"/>
-                                                        <Button Content="{Binding AvailableUpdateVersion}" Command="{Binding InstallUpdateCommand}" IsEnabled="{Binding CanInstallUpdate}" Visibility="{Binding HasAvailableUpdate, Converter={StaticResource BoolToVisibility}}" Style="{StaticResource Modern.PrimaryButton}" Padding="12,7"/>
+                                                        <Button Content="Check now" Command="{Binding CheckForUpdatesCommand}" IsEnabled="{Binding CanCheckForUpdates}" Style="{StaticResource Modern.SecondaryButton}" Padding="12,7" Margin="0,0,6,0" ToolTip="Look for a newer AchievementSync release."/>
+                                                        <Button Content="{Binding AvailableUpdateVersion}" Command="{Binding InstallUpdateCommand}" IsEnabled="{Binding CanInstallUpdate}" Visibility="{Binding HasAvailableUpdate, Converter={StaticResource BoolToVisibility}}" Style="{StaticResource Modern.PrimaryButton}" Padding="12,7" ToolTip="Download and install this version. The app restarts once the download is verified."/>
                                                     </StackPanel>
                                                 </Grid>
                                             </Grid>
                                         </Border>
                                     </StackPanel>
-                                    <Button Grid.Column="1" Content="Test notification" Command="{Binding TestNotificationCommand}" Style="{StaticResource Modern.SecondaryButton}" VerticalAlignment="Top" Padding="14,9" Margin="20,0,0,0" ToolTip="Shows a local preview only; no achievement data is changed."/>
-                                </Grid>
-                            </Border>
+                                </Border>
 
-                            <Border Grid.Row="2" Style="{StaticResource Modern.Card}" Padding="22,18" Margin="0,0,0,26">
-                                <StackPanel>
-                                    <TextBlock Text="ACHIEVEMENT NOTIFICATION POSITION &amp; SOUND" Style="{StaticResource Modern.Text.Overline}" Margin="0,0,0,4"/>
-                                    <TextBlock Text="Position, offsets, sound, and display selection apply to unlock toasts. Game session banners center on the active game screen." Style="{StaticResource Modern.Text.Caption}" Margin="0,0,0,16"/>
-                                    <Grid>
-                                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                                        <StackPanel>
-                                            <StackPanel Orientation="Horizontal">
-                                                <TextBlock Text="Position" Style="{StaticResource Modern.Text.Body}" VerticalAlignment="Center" Width="64"/>
-                                                <ComboBox ItemsSource="{Binding NotificationPositionOptions}" DisplayMemberPath="Label" SelectedValuePath="Code" SelectedValue="{Binding NotificationPosition}" Style="{StaticResource Modern.ComboBox}" Width="190" VerticalAlignment="Center"/>
-                                            </StackPanel>
-                                            <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
-                                                <TextBlock Text="Offset X" Style="{StaticResource Modern.Text.Caption}" VerticalAlignment="Center" Margin="0,0,8,0" Width="56"/>
-                                                <TextBox Text="{Binding NotificationOffsetX, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource Modern.TextBox}" Width="76" VerticalAlignment="Center"/>
-                                                <TextBlock Text="Offset Y" Style="{StaticResource Modern.Text.Caption}" VerticalAlignment="Center" Margin="18,0,8,0"/>
-                                                <TextBox Text="{Binding NotificationOffsetY, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource Modern.TextBox}" Width="76" VerticalAlignment="Center"/>
+                                <!-- Notification position & sound -->
+                                <Border Style="{StaticResource Modern.Card}" Padding="22,18">
+                                    <StackPanel>
+                                        <TextBlock Text="UNLOCK TOASTS" Style="{StaticResource Modern.Text.Overline}"/>
+                                        <TextBlock Text="Position &amp; sound" Style="{StaticResource Card.Heading}" Margin="0,4,0,4"/>
+                                        <TextBlock Text="Position, offsets, sound, and display selection apply to unlock toasts. Game session banners center on the active game screen." Style="{StaticResource Modern.Text.Caption}" Margin="0,0,0,16"/>
+
+                                        <Grid>
+                                            <Grid.ColumnDefinitions><ColumnDefinition Width="84"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                            <TextBlock Text="Position" Style="{StaticResource Modern.Text.Body}" VerticalAlignment="Center"/>
+                                            <ComboBox Grid.Column="1" ItemsSource="{Binding NotificationPositionOptions}" DisplayMemberPath="Label" SelectedValuePath="Code" SelectedValue="{Binding NotificationPosition}" Style="{StaticResource Modern.ComboBox}" MaxWidth="300" HorizontalAlignment="Left" MinWidth="190" VerticalAlignment="Center" ToolTip="Where on the screen the unlock toast appears."/>
+                                        </Grid>
+                                        <Grid Margin="0,12,0,0">
+                                            <Grid.ColumnDefinitions><ColumnDefinition Width="84"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                            <TextBlock Text="Offset" Style="{StaticResource Modern.Text.Body}" VerticalAlignment="Center"/>
+                                            <StackPanel Grid.Column="1" Orientation="Horizontal">
+                                                <TextBlock Text="X" Style="{StaticResource Modern.Text.Caption}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                                <TextBox Text="{Binding NotificationOffsetX, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource Modern.TextBox}" Width="76" VerticalAlignment="Center" ToolTip="Horizontal offset in pixels from the chosen position."/>
+                                                <TextBlock Text="Y" Style="{StaticResource Modern.Text.Caption}" VerticalAlignment="Center" Margin="18,0,8,0"/>
+                                                <TextBox Text="{Binding NotificationOffsetY, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource Modern.TextBox}" Width="76" VerticalAlignment="Center" ToolTip="Vertical offset in pixels from the chosen position."/>
                                                 <TextBlock Text="px" Style="{StaticResource Modern.Text.Caption}" VerticalAlignment="Center" Margin="8,0,0,0"/>
                                             </StackPanel>
-                                            <Rectangle Height="1" Fill="{StaticResource Modern.StrokeBrush}" Margin="0,16,0,0"/>
-                                            <CheckBox Style="{StaticResource Modern.Switch}" Content="Play a sound when an achievement is unlocked" IsChecked="{Binding NotificationSoundEnabled, UpdateSourceTrigger=PropertyChanged}" FontSize="13" Margin="0,12,0,12"/>
-                                            <Rectangle Height="1" Fill="{StaticResource Modern.StrokeBrush}"/>
-                                            <CheckBox Style="{StaticResource Modern.Switch}" Content="Auto-detect which screen you are playing on" IsChecked="{Binding AutoDetectActiveGameScreen, UpdateSourceTrigger=PropertyChanged}" FontSize="13" Margin="0,12,0,14" ToolTip="Automatically pops up the unlock toast on the exact monitor running your active game."/>
-                                            <StackPanel Orientation="Horizontal">
-                                                <TextBlock Text="Sound" Style="{StaticResource Modern.Text.Body}" VerticalAlignment="Center" Width="64"/>
-                                                <ComboBox ItemsSource="{Binding NotificationSoundOptions}" DisplayMemberPath="Label" SelectedValuePath="Code" SelectedValue="{Binding NotificationSound}" Style="{StaticResource Modern.ComboBox}" Width="190" VerticalAlignment="Center"/>
-                                                <Button Content="Choose…" Command="{Binding BrowseNotificationSoundCommand}" IsEnabled="{Binding CanBrowseNotificationSound}" Visibility="{Binding CanBrowseNotificationSound, Converter={StaticResource BoolToVisibility}}" Style="{StaticResource Modern.SecondaryButton}" Padding="12,8" FontSize="12" Margin="10,0,0,0" VerticalAlignment="Center" ToolTip="Pick any .wav file from your PC as the achievement sound"/>
+                                        </Grid>
+                                        <Rectangle Style="{StaticResource Card.Divider}" Margin="0,16,0,0"/>
+                                        <CheckBox Style="{StaticResource Modern.Switch}" IsChecked="{Binding NotificationSoundEnabled, UpdateSourceTrigger=PropertyChanged}" FontSize="13" Margin="0,12,0,12" ToolTip="Play a chime with each unlock toast.">
+                                            <StackPanel>
+                                                <TextBlock Text="Play a sound when an achievement is unlocked" Style="{StaticResource Setting.Label}"/>
+                                                <TextBlock Text="Choose a built-in chime or your own .wav file below." Style="{StaticResource Setting.Help}"/>
                                             </StackPanel>
-                                            <TextBlock Text="{Binding NotificationSoundCustomPath}" Style="{StaticResource Modern.Text.Micro}" Margin="64,5,0,0" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" ToolTip="{Binding NotificationSoundCustomPath}" Visibility="{Binding CanBrowseNotificationSound, Converter={StaticResource BoolToVisibility}}"/>
-                                            <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
-                                                <TextBlock Text="Volume" Style="{StaticResource Modern.Text.Body}" VerticalAlignment="Center" Width="64"/>
-                                                <Slider Minimum="0" Maximum="100" Value="{Binding NotificationSoundVolume}" Width="190" VerticalAlignment="Center"/>
-                                                <TextBlock Text="{Binding NotificationSoundVolume, StringFormat={}{0}%}" Style="{StaticResource Modern.Text.Caption}" VerticalAlignment="Center" Margin="12,0,0,0" Width="40"/>
+                                        </CheckBox>
+                                        <Rectangle Style="{StaticResource Card.Divider}"/>
+                                        <CheckBox Style="{StaticResource Modern.Switch}" IsChecked="{Binding AutoDetectActiveGameScreen, UpdateSourceTrigger=PropertyChanged}" FontSize="13" Margin="0,12,0,14" ToolTip="Automatically pops up the unlock toast on the exact monitor running your active game.">
+                                            <StackPanel>
+                                                <TextBlock Text="Auto-detect which screen you are playing on" Style="{StaticResource Setting.Label}"/>
+                                                <TextBlock Text="Handy on multi-monitor setups: the toast follows your game window." Style="{StaticResource Setting.Help}"/>
                                             </StackPanel>
-                                        </StackPanel>
-                                        <StackPanel Grid.Column="1" VerticalAlignment="Top" Margin="24,0,0,0">
-                                            <Button Content="Preview notification" Command="{Binding TestNotificationCommand}" Style="{StaticResource Modern.SecondaryButton}" Padding="14,9" ToolTip="Shows a local preview at the selected position; no achievement data is changed."/>
-                                            <Button Content="Preview sound" Command="{Binding PreviewNotificationSoundCommand}" Style="{StaticResource Modern.SecondaryButton}" Padding="14,9" Margin="0,8,0,0" ToolTip="Plays the achievement chime once; nothing is unlocked."/>
-                                        </StackPanel>
-                                    </Grid>
-                                </StackPanel>
-                            </Border>
+                                        </CheckBox>
 
-                            <Grid Grid.Row="3" Margin="0,0,0,14">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions><ColumnDefinition Width="84"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                            <TextBlock Text="Sound" Style="{StaticResource Modern.Text.Body}" VerticalAlignment="Center"/>
+                                            <ComboBox Grid.Column="1" ItemsSource="{Binding NotificationSoundOptions}" DisplayMemberPath="Label" SelectedValuePath="Code" SelectedValue="{Binding NotificationSound}" Style="{StaticResource Modern.ComboBox}" MinWidth="190" VerticalAlignment="Center" ToolTip="The chime played with each unlock toast."/>
+                                            <Button Grid.Column="2" Content="Choose…" Command="{Binding BrowseNotificationSoundCommand}" IsEnabled="{Binding CanBrowseNotificationSound}" Visibility="{Binding CanBrowseNotificationSound, Converter={StaticResource BoolToVisibility}}" Style="{StaticResource Modern.SecondaryButton}" Padding="12,8" FontSize="12" Margin="10,0,0,0" VerticalAlignment="Center" HorizontalAlignment="Left" ToolTip="Pick any .wav file from your PC as the achievement sound"/>
+                                        </Grid>
+                                        <TextBlock Text="{Binding NotificationSoundCustomPath}" Style="{StaticResource Modern.Text.Micro}" Margin="84,5,0,0" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" ToolTip="{Binding NotificationSoundCustomPath}" Visibility="{Binding CanBrowseNotificationSound, Converter={StaticResource BoolToVisibility}}"/>
+                                        <Grid Margin="0,14,0,0">
+                                            <Grid.ColumnDefinitions><ColumnDefinition Width="84"/><ColumnDefinition Width="*" MaxWidth="320"/><ColumnDefinition Width="52"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                            <TextBlock Text="Volume" Style="{StaticResource Modern.Text.Body}" VerticalAlignment="Center"/>
+                                            <Slider Grid.Column="1" Minimum="0" Maximum="100" Value="{Binding NotificationSoundVolume}" Style="{StaticResource Modern.Slider}" VerticalAlignment="Center" ToolTip="Volume of the unlock chime."/>
+                                            <TextBlock Grid.Column="2" Text="{Binding NotificationSoundVolume, StringFormat={}{0}%}" Style="{StaticResource Modern.Text.Caption}" VerticalAlignment="Center" HorizontalAlignment="Right"/>
+                                        </Grid>
+
+                                        <StackPanel Orientation="Horizontal" Margin="0,18,0,0">
+                                            <Button Content="Preview notification" Command="{Binding TestNotificationCommand}" Style="{StaticResource Modern.SecondaryButton}" Padding="14,9" ToolTip="Shows a local preview at the selected position; no achievement data is changed."/>
+                                            <Button Content="Preview sound" Command="{Binding PreviewNotificationSoundCommand}" Style="{StaticResource Modern.SecondaryButton}" Padding="14,9" Margin="8,0,0,0" ToolTip="Plays the achievement chime once; nothing is unlocked."/>
+                                        </StackPanel>
+                                    </StackPanel>
+                                </Border>
+                            </helpers:FluidWrapPanel>
+
+                            <!-- Scan locations -->
+                            <Grid Margin="0,0,0,14">
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                                 <StackPanel>
                                     <TextBlock Text="Achievement locations" Style="{StaticResource Modern.Text.Section}" FontSize="18"/>
-                                    <TextBlock Text="Recursive scanning is read-only and does not modify source files." Style="{StaticResource Modern.Text.Caption}" Margin="0,4,0,0"/>
+                                    <TextBlock Text="Recursive scanning is read-only and does not modify source files. Tick a location to include it; add your own folder if a game saves somewhere unusual." Style="{StaticResource Modern.Text.Caption}" Margin="0,4,16,0"/>
+                                    <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                                        <Ellipse Width="8" Height="8" Fill="#72E0BB" VerticalAlignment="Center"/>
+                                        <TextBlock Text="Found on this PC" Style="{StaticResource Modern.Text.Micro}" Margin="6,0,16,0" VerticalAlignment="Center"/>
+                                        <Ellipse Width="8" Height="8" Fill="#69758A" VerticalAlignment="Center"/>
+                                        <TextBlock Text="Not found (safe to ignore)" Style="{StaticResource Modern.Text.Micro}" Margin="6,0,0,0" VerticalAlignment="Center"/>
+                                    </StackPanel>
                                 </StackPanel>
-                                <Button Grid.Column="1" Style="{StaticResource Modern.SecondaryButton}" Click="AddFolder_Click" VerticalAlignment="Center" ToolTip="Add a custom folder to scan">
+                                <Button Grid.Column="1" Style="{StaticResource Modern.SecondaryButton}" Click="AddFolder_Click" VerticalAlignment="Top" ToolTip="Add a custom folder that contains achievement profiles.">
                                     <StackPanel Orientation="Horizontal"><TextBlock Text="＋" FontSize="15" Margin="0,-2,7,0"/><TextBlock Text="Add folder"/></StackPanel>
                                 </Button>
                             </Grid>
 
-                            <ScrollViewer Grid.Row="4" VerticalScrollBarVisibility="Disabled" HorizontalScrollBarVisibility="Disabled">
-                                <ItemsControl ItemsSource="{Binding Locations}">
-                                    <ItemsControl.ItemTemplate>
-                                        <DataTemplate>
-                                            <Border Style="{StaticResource Modern.Card}" Padding="16,14" CornerRadius="14" Margin="0,0,0,8">
-                                                <Grid>
-                                                    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                                                    <CheckBox Style="{StaticResource Modern.CheckBox}" IsChecked="{Binding IsEnabled, UpdateSourceTrigger=PropertyChanged}" VerticalAlignment="Center" Margin="1,0,16,0"/>
-                                                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                                                        <TextBlock Text="{Binding Name}" FontSize="13" FontWeight="SemiBold"/>
-                                                        <TextBlock Text="{Binding Path}" Style="{StaticResource Modern.Text.Micro}" Margin="0,4,0,0" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" ToolTip="{Binding Path}"/>
-                                                        <TextBlock Text="{Binding DiscoveryText}" Style="{StaticResource Modern.Text.Micro}" Margin="0,3,0,0"/>
-                                                    </StackPanel>
-                                                    <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" Margin="16,0,0,0">
-                                                        <Ellipse Style="{StaticResource Dot.Availability}" Margin="0,0,8,0"/>
-                                                        <TextBlock Text="{Binding AvailabilityText}" Style="{StaticResource Modern.Text.Caption}" TextWrapping="NoWrap" VerticalAlignment="Center"/>
-                                                        <Button Content="Remove" Visibility="{Binding IsCustom, Converter={StaticResource BoolToVisibility}}" Command="{Binding DataContext.RemoveLocationCommand, RelativeSource={RelativeSource AncestorType=Window}}" CommandParameter="{Binding}" Style="{StaticResource Modern.GhostButton}" Padding="10,6" FontSize="11" Margin="12,0,0,0"/>
-                                                    </StackPanel>
-                                                </Grid>
-                                            </Border>
-                                        </DataTemplate>
-                                    </ItemsControl.ItemTemplate>
-                                </ItemsControl>
-                            </ScrollViewer>
-                        </Grid>
+                            <ItemsControl ItemsSource="{Binding Locations}">
+                                <ItemsControl.ItemsPanel>
+                                    <ItemsPanelTemplate><helpers:FluidWrapPanel MinItemWidth="460" HorizontalSpacing="12" VerticalSpacing="10"/></ItemsPanelTemplate>
+                                </ItemsControl.ItemsPanel>
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Border Style="{StaticResource Modern.Card}" Padding="16,14" CornerRadius="14">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                                <CheckBox Style="{StaticResource Modern.CheckBox}" IsChecked="{Binding IsEnabled, UpdateSourceTrigger=PropertyChanged}" VerticalAlignment="Center" Margin="1,0,16,0" ToolTip="Include this location when scanning for achievement profiles."/>
+                                                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                                    <TextBlock Text="{Binding Name}" FontSize="13" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                                                    <TextBlock Text="{Binding Path}" Style="{StaticResource Modern.Text.Micro}" Margin="0,4,0,0" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" ToolTip="{Binding Path}"/>
+                                                    <TextBlock Text="{Binding DiscoveryText}" Style="{StaticResource Modern.Text.Micro}" Margin="0,3,0,0"/>
+                                                </StackPanel>
+                                                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" Margin="16,0,0,0">
+                                                    <Ellipse Style="{StaticResource Dot.Availability}" Margin="0,0,8,0" ToolTip="Green: the folder was found on this PC. Grey: it was not found."/>
+                                                    <TextBlock Text="{Binding AvailabilityText}" Style="{StaticResource Modern.Text.Caption}" TextWrapping="NoWrap" VerticalAlignment="Center"/>
+                                                    <Button Content="Remove" Visibility="{Binding IsCustom, Converter={StaticResource BoolToVisibility}}" Command="{Binding DataContext.RemoveLocationCommand, RelativeSource={RelativeSource AncestorType=Window}}" CommandParameter="{Binding}" Style="{StaticResource Modern.GhostButton}" Padding="10,6" FontSize="11" Margin="12,0,0,0" ToolTip="Stop scanning this custom folder. Nothing on disk is deleted."/>
+                                                </StackPanel>
+                                            </Grid>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </StackPanel>
                     </ScrollViewer>
                 </Grid>
 
                 <!-- ============================ SYNC ACTIVITY ============================ -->
                 <Grid Visibility="{Binding IsActivityVisible, Converter={StaticResource BoolToVisibility}}">
                     <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-                        <Grid MinHeight="800" Height="{Binding ViewportHeight, RelativeSource={RelativeSource AncestorType=ScrollViewer}}" Margin="0,0,8,0">
-                            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+                        <!-- MinHeight follows the viewport so the preview panel stretches on tall screens; on short screens the page simply scrolls. -->
+                        <Grid MaxWidth="1700" HorizontalAlignment="Stretch" MinHeight="{Binding ViewportHeight, RelativeSource={RelativeSource AncestorType=ScrollViewer}}" Margin="0,0,12,0">
+                            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*" MinHeight="380"/></Grid.RowDefinitions>
 
-                            <Grid Grid.Row="0" Margin="0,0,0,18"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                            <StackPanel Grid.Row="0" Margin="0,0,0,18">
+                                <TextBlock Text="Sync activity" Style="{StaticResource Modern.Text.Display}"/>
+                                <TextBlock Text="Preview and push numeric Steam AppID progress to your GitHub Achievement Viewer, or manage confirmed save backups and restores." Style="{StaticResource Page.Subtitle}"/>
+                            </StackPanel>
+
+                            <Border Grid.Row="1" Style="{StaticResource Guide.Card}" Visibility="{Binding (ToggleButton.IsChecked), ElementName=GuideToggle, Converter={StaticResource BoolToVisibility}}">
                                 <StackPanel>
-                                    <TextBlock Text="Sync activity" Style="{StaticResource Modern.Text.Display}"/>
-                                    <TextBlock Text="Preview and push numeric Steam AppID progress, or manage confirmed save backups and restores." Style="{StaticResource Modern.Text.Caption}" FontSize="12.5" Margin="0,6,0,0"/>
+                                    <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
+                                        <Border Style="{StaticResource Guide.IconBadge}"><TextBlock Style="{StaticResource Guide.IconText}"/></Border>
+                                        <TextBlock Text="Syncing in three steps" Style="{StaticResource Guide.Heading}" Margin="10,0,0,0"/>
+                                    </StackPanel>
+                                    <helpers:FluidWrapPanel MinItemWidth="250" HorizontalSpacing="22" VerticalSpacing="14" LimitColumnsToItemCount="True">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                            <Border Style="{StaticResource Guide.StepNumber}"><TextBlock Text="1" Style="{StaticResource Guide.StepNumberText}"/></Border>
+                                            <StackPanel Grid.Column="1" Margin="11,0,0,0">
+                                                <TextBlock Text="Connect GitHub" Style="{StaticResource Guide.StepTitle}"/>
+                                                <TextBlock Text="Sign in or paste a fine-grained token, then set up your Achievement Viewer repository. Data is stored on the user branch." Style="{StaticResource Guide.StepBody}"/>
+                                            </StackPanel>
+                                        </Grid>
+                                        <Grid>
+                                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                            <Border Style="{StaticResource Guide.StepNumber}"><TextBlock Text="2" Style="{StaticResource Guide.StepNumberText}"/></Border>
+                                            <StackPanel Grid.Column="1" Margin="11,0,0,0">
+                                                <TextBlock Text="Build a preview" Style="{StaticResource Guide.StepTitle}"/>
+                                                <TextBlock Text="See exactly which files would change and inspect the JSON. Nothing is uploaded at this stage." Style="{StaticResource Guide.StepBody}"/>
+                                            </StackPanel>
+                                        </Grid>
+                                        <Grid>
+                                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                            <Border Style="{StaticResource Guide.StepNumber}"><TextBlock Text="3" Style="{StaticResource Guide.StepNumberText}"/></Border>
+                                            <StackPanel Grid.Column="1" Margin="11,0,0,0">
+                                                <TextBlock Text="Push reviewed changes" Style="{StaticResource Guide.StepTitle}"/>
+                                                <TextBlock Text="Upload only what you reviewed, after confirmation. Saves are backed up and restored in their own section." Style="{StaticResource Guide.StepBody}"/>
+                                            </StackPanel>
+                                        </Grid>
+                                    </helpers:FluidWrapPanel>
                                 </StackPanel>
-                            </Grid>
+                            </Border>
 
                             <!-- GitHub connection -->
-                            <Border Grid.Row="1" Style="{StaticResource Modern.Card}" Padding="20,16" Margin="0,0,0,14">
-                                <Grid>
-                                    <Grid.ColumnDefinitions><ColumnDefinition Width="230"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                                    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-
-                                    <StackPanel Grid.RowSpan="2" VerticalAlignment="Top" Margin="0,0,18,0">
+                            <Border Grid.Row="2" Style="{StaticResource Modern.Card}" Padding="20,16" Margin="0,0,0,14">
+                                <helpers:FluidWrapPanel MinItemWidth="400" HorizontalSpacing="28" VerticalSpacing="18">
+                                    <StackPanel>
                                         <TextBlock Text="GITHUB ACCOUNT" Style="{StaticResource Modern.Text.Overline}"/>
                                         <TextBlock Text="{Binding GitHubAccountText}" FontSize="14" FontWeight="SemiBold" Margin="0,6,0,0" TextTrimming="CharacterEllipsis"/>
-                                        <TextBlock Text="{Binding GitHubStatus}" Style="{StaticResource Modern.Text.Caption}" Foreground="{StaticResource Modern.TextSecondaryBrush}" Margin="0,5,0,0" MaxWidth="215"/>
-                                        <TextBlock Text="{Binding GitHubSetupStatus}" Style="{StaticResource Modern.Text.Micro}" Margin="0,7,0,0" MaxWidth="215" TextWrapping="Wrap"/>
-                                        <TextBlock Text="{Binding GitHubViewerUrl}" Style="{StaticResource Modern.Text.Micro}" Margin="0,5,0,0" MaxWidth="215" TextWrapping="Wrap"/>
+                                        <TextBlock Text="{Binding GitHubStatus}" Style="{StaticResource Modern.Text.Caption}" Foreground="{StaticResource Modern.TextSecondaryBrush}" Margin="0,5,0,0"/>
+                                        <TextBlock Text="{Binding GitHubSetupStatus}" Style="{StaticResource Modern.Text.Micro}" Margin="0,7,0,0" TextWrapping="Wrap"/>
+                                        <TextBlock Text="{Binding GitHubViewerUrl}" Style="{StaticResource Modern.Text.Micro}" Margin="0,5,0,0" TextWrapping="Wrap"/>
+
+                                        <helpers:FluidWrapPanel MinItemWidth="140" HorizontalSpacing="10" VerticalSpacing="10" Margin="0,16,0,0">
+                                            <StackPanel>
+                                                <TextBlock Text="OWNER" Style="{StaticResource Modern.Text.Overline}" Margin="2,0,0,5"/>
+                                                <TextBox Text="{Binding GitHubOwner, UpdateSourceTrigger=LostFocus}" Style="{StaticResource Modern.TextBox}" ToolTip="Your GitHub account name"/>
+                                            </StackPanel>
+                                            <StackPanel>
+                                                <TextBlock Text="REPOSITORY" Style="{StaticResource Modern.Text.Overline}" Margin="2,0,0,5"/>
+                                                <TextBox Text="{Binding GitHubRepository, UpdateSourceTrigger=LostFocus}" Style="{StaticResource Modern.TextBox}" ToolTip="Your achievement-viewer fork"/>
+                                            </StackPanel>
+                                            <StackPanel>
+                                                <TextBlock Text="DATA BRANCH" Style="{StaticResource Modern.Text.Overline}" Margin="2,0,0,5"/>
+                                                <TextBlock Text="user" FontSize="13" FontWeight="SemiBold" Margin="2,10,0,0" ToolTip="AchievementSync always stores data on the user branch."/>
+                                            </StackPanel>
+                                        </helpers:FluidWrapPanel>
+
+                                        <StackPanel Margin="0,14,0,0">
+                                            <CheckBox Style="{StaticResource Modern.Switch}" Content="Automatically push newly unlocked achievements to GitHub (enabled explicitly)" IsChecked="{Binding AutoSyncAfterUnlock, UpdateSourceTrigger=PropertyChanged}" FontSize="11.5" Foreground="{StaticResource Modern.TextSecondaryBrush}" ToolTip="Pushes only the newly changed AppID file to your configured repository whenever a genuinely new unlock is detected. Disabled by default."/>
+                                            <TextBlock Text="{Binding AutoSyncStatus}" Style="{StaticResource Modern.Text.Micro}" Margin="0,6,0,0" Visibility="{Binding AutoSyncStatusVisibility}"/>
+                                        </StackPanel>
                                     </StackPanel>
 
-                                    <Grid Grid.Column="1" Grid.Row="0" VerticalAlignment="Top" Margin="0,0,18,6">
-                                        <Grid.ColumnDefinitions><ColumnDefinition Width="1.1*"/><ColumnDefinition Width="1.2*"/><ColumnDefinition Width="0.8*"/></Grid.ColumnDefinitions>
-                                        <StackPanel Margin="0,0,10,0"><TextBlock Text="OWNER" Style="{StaticResource Modern.Text.Overline}" Margin="2,0,0,5"/><TextBox Text="{Binding GitHubOwner, UpdateSourceTrigger=LostFocus}" Style="{StaticResource Modern.TextBox}" ToolTip="Your GitHub account name"/></StackPanel>
-                                        <StackPanel Grid.Column="1" Margin="0,0,10,0"><TextBlock Text="REPOSITORY" Style="{StaticResource Modern.Text.Overline}" Margin="2,0,0,5"/><TextBox Text="{Binding GitHubRepository, UpdateSourceTrigger=LostFocus}" Style="{StaticResource Modern.TextBox}" ToolTip="Your achievement-viewer fork"/></StackPanel>
-                                        <StackPanel Grid.Column="2"><TextBlock Text="DATA BRANCH" Style="{StaticResource Modern.Text.Overline}" Margin="2,0,0,5"/><TextBlock Text="user" FontSize="13" FontWeight="SemiBold" Margin="2,8,0,0" ToolTip="AchievementSync always stores data on the user branch."/></StackPanel>
-                                    </Grid>
-
-                                    <StackPanel Grid.Column="1" Grid.Row="1" Margin="0,4,18,0">
-                                        <CheckBox Style="{StaticResource Modern.Switch}" Content="Automatically push newly unlocked achievements to GitHub (enabled explicitly)" IsChecked="{Binding AutoSyncAfterUnlock, UpdateSourceTrigger=PropertyChanged}" FontSize="11.5" Foreground="{StaticResource Modern.TextSecondaryBrush}" ToolTip="Pushes only the newly changed AppID file to your configured repository whenever a genuinely new unlock is detected. Disabled by default."/>
-                                        <TextBlock Text="{Binding AutoSyncStatus}" Style="{StaticResource Modern.Text.Micro}" Margin="0,6,0,0" Visibility="{Binding AutoSyncStatusVisibility}"/>
-                                    </StackPanel>
-
-                                    <StackPanel Grid.Column="2" Grid.RowSpan="2" Width="206" VerticalAlignment="Top">
+                                    <StackPanel MaxWidth="380" HorizontalAlignment="Left">
                                         <TextBlock Text="FINE-GRAINED PERSONAL ACCESS TOKEN" Style="{StaticResource Modern.Text.Overline}" Margin="2,0,0,5"/>
                                         <PasswordBox x:Name="GitHubTokenBox" Style="{StaticResource Modern.SecretBox}" ToolTip="Fine-grained GitHub token selected for this public repository with Contents: read and write; verified and stored in Windows Credential Manager"/>
-                                        <Button Content="Connect with token" Click="ConnectGitHubWithToken_Click" Style="{StaticResource Modern.SecondaryButton}" Padding="10,8" Margin="0,8,0,0"/>
+                                        <Button Content="Connect with token" Click="ConnectGitHubWithToken_Click" Style="{StaticResource Modern.SecondaryButton}" Padding="10,8" Margin="0,8,0,0" ToolTip="Verify the pasted token and save it in Windows Credential Manager. The box is cleared afterwards."/>
                                         <Button Content="Sign in with GitHub" Command="{Binding SignInToGitHubCommand}" IsEnabled="{Binding CanStartGitHubSignIn}" Style="{StaticResource Modern.PrimaryButton}" Padding="10,8" Margin="0,6,0,0" ToolTip="Requests public_repo access to create and update your public Achievement Viewer repository. Private repository contents are not requested."/>
                                         <Button Content="Set up or repair Achievement Viewer" Command="{Binding SetupGitHubRepositoryCommand}" IsEnabled="{Binding CanSetupGitHubRepository}" Style="{StaticResource Modern.SecondaryButton}" Padding="10,8" Margin="0,6,0,0" ToolTip="Checks the signed-in account, reuses a compatible repository or creates your fork, preserves the user branch, and checks GitHub Pages."/>
                                         <Grid Margin="0,6,0,0">
@@ -560,44 +1197,55 @@
                                             <Button Grid.Column="1" Content="Sync all achievement data" Command="{Binding SyncAllMetadataCommand}" IsEnabled="{Binding CanSyncAll}" Style="{StaticResource Modern.SecondaryButton}" Padding="8,8" Margin="3,0,0,0" ToolTip="Collect configured platform sources, review the target, and confirm before uploading AppID achievement JSON or platform marker files."/>
                                         </Grid>
                                     </StackPanel>
-                                </Grid>
+                                </helpers:FluidWrapPanel>
                             </Border>
 
                             <!-- Backup & restore -->
-                            <Border Grid.Row="2" Style="{StaticResource Modern.Card}" Padding="20,16" Margin="0,0,0,14">
-                                <Grid>
-                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                                    <StackPanel Grid.Column="0" Margin="0,0,16,0">
-                                        <TextBlock Text="BACKUP &amp; RESTORE" Style="{StaticResource Modern.Text.Overline}"/>
-                                        <TextBlock Text="{Binding BackupStatus}" Style="{StaticResource Modern.Text.Status}" FontSize="11" Margin="0,6,0,6"/>
+                            <Border Grid.Row="3" Style="{StaticResource Modern.Card}" Padding="20,16" Margin="0,0,0,14">
+                                <helpers:FluidWrapPanel MinItemWidth="380" HorizontalSpacing="28" VerticalSpacing="18">
+                                    <StackPanel>
+                                        <Grid>
+                                            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                            <StackPanel VerticalAlignment="Center">
+                                                <TextBlock Text="BACKUP &amp; RESTORE" Style="{StaticResource Modern.Text.Overline}"/>
+                                                <TextBlock Text="Back up saves" Style="{StaticResource Card.Heading}" Margin="0,4,0,0"/>
+                                            </StackPanel>
+                                            <Button Grid.Column="1" Content="Backup saves" Command="{Binding BackupSavesCommand}" IsEnabled="{Binding CanBackup}" Style="{StaticResource Modern.PrimaryButton}" Padding="14,9" VerticalAlignment="Center" ToolTip="Connect GitHub first. Finds saves in known and configured folders, including saves with no achievement file. Steam-mapped saves go to AppID/&lt;id&gt;/save; unmatched native and platform saves go to AppID/_platforms/&lt;platform&gt;/&lt;root&gt;/&lt;game&gt;. Older PlatformSave backups remain restorable."/>
+                                        </Grid>
+                                        <TextBlock Text="Uploads new or changed saves to your GitHub repository. Identical saves already stored remotely are skipped." Style="{StaticResource Modern.Text.Micro}" Margin="0,6,0,0"/>
+                                        <TextBlock Text="{Binding BackupStatus}" Style="{StaticResource Modern.Text.Status}" FontSize="11" Margin="0,8,0,6"/>
                                         <CheckBox Style="{StaticResource Modern.Switch}" Content="Automatically back up saves after playtime ends" IsChecked="{Binding AutoBackupSavesAfterPlaytime, UpdateSourceTrigger=PropertyChanged}" FontSize="11.5" Margin="0,4,0,8" ToolTip="Uploads new or changed saves for a game after its tracked play session ends. AchievementSync does not periodically scan or upload saves while you are idle. Existing remote saves with identical content are skipped."/>
-                                        <ProgressBar Style="{StaticResource Modern.ProgressBar}" Minimum="0" Maximum="100" Value="{Binding BackupProgressPercent, Mode=OneWay}" Visibility="{Binding IsBackupRunning, Converter={StaticResource BoolToVisibility}}" Margin="0,0,0,6"/>
+                                        <ProgressBar Style="{StaticResource Modern.ProgressBar}" Minimum="0" Maximum="100" Value="{Binding BackupProgressPercent, Mode=OneWay}" Visibility="{Binding IsBackupRunning, Converter={StaticResource BoolToVisibility}}" Margin="0,0,0,6" ToolTip="Backup progress"/>
                                         <TextBlock Text="{Binding BackupStage}" Style="{StaticResource Modern.Text.Micro}" Margin="0,0,0,6" Visibility="{Binding IsBackupRunning, Converter={StaticResource BoolToVisibility}}"/>
-                                        <ListBox ItemsSource="{Binding BackupResults}" Style="{StaticResource Modern.ResultList}" Tag="No backup activity yet. Back up saves to see results here." MaxHeight="96" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                                        <ListBox ItemsSource="{Binding BackupResults}" Style="{StaticResource Modern.ResultList}" Tag="No backup activity yet. Back up saves to see results here." MaxHeight="140" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
                                             <ListBox.ItemTemplate><DataTemplate><Border Style="{StaticResource Modern.InsetCard}" CornerRadius="9" Padding="9,7"><TextBlock Text="{Binding}" Style="{StaticResource Modern.Text.Micro}" Foreground="{StaticResource Modern.MutedBrush}"/></Border></DataTemplate></ListBox.ItemTemplate>
                                         </ListBox>
                                     </StackPanel>
-                                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,16,0">
-                                        <Button Content="Backup saves" Command="{Binding BackupSavesCommand}" IsEnabled="{Binding CanBackup}" Style="{StaticResource Modern.PrimaryButton}" Padding="14,9" Margin="0,0,0,8" ToolTip="Connect GitHub first. Finds saves in known and configured folders, including saves with no achievement file. Steam-mapped saves go to AppID/&lt;id&gt;/save; unmatched native and platform saves go to AppID/_platforms/&lt;platform&gt;/&lt;root&gt;/&lt;game&gt;. Older PlatformSave backups remain restorable."/>
-                                        <Button Content="Restore from GitHub" Command="{Binding RestoreSavesCommand}" IsEnabled="{Binding CanRestore}" Style="{StaticResource Modern.SecondaryButton}" Padding="14,9" ToolTip="Connect GitHub first. Scans the user branch even on a new PC with an empty library, then restores missing saves and achievements to the paths recorded in restoration-manifest.json. Existing files are kept."/>
-                                    </StackPanel>
-                                    <StackPanel Grid.Column="2">
-                                        <TextBlock Text="RESTORE" Style="{StaticResource Modern.Text.Overline}"/>
-                                        <TextBlock Text="{Binding RestoreStatus}" Style="{StaticResource Modern.Text.Status}" FontSize="11" Margin="0,6,0,6"/>
-                                        <ListBox ItemsSource="{Binding RestoreResults}" Style="{StaticResource Modern.ResultList}" Tag="No restore activity yet. Restore from GitHub to see results here." MaxHeight="96" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                                    <StackPanel>
+                                        <Grid>
+                                            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                            <StackPanel VerticalAlignment="Center">
+                                                <TextBlock Text="RESTORE" Style="{StaticResource Modern.Text.Overline}"/>
+                                                <TextBlock Text="Restore from GitHub" Style="{StaticResource Card.Heading}" Margin="0,4,0,0"/>
+                                            </StackPanel>
+                                            <Button Grid.Column="1" Content="Restore from GitHub" Command="{Binding RestoreSavesCommand}" IsEnabled="{Binding CanRestore}" Style="{StaticResource Modern.SecondaryButton}" Padding="14,9" VerticalAlignment="Center" ToolTip="Connect GitHub first. Scans the user branch even on a new PC with an empty library, then restores missing saves and achievements to the paths recorded in restoration-manifest.json. Existing files are kept."/>
+                                        </Grid>
+                                        <TextBlock Text="Setting up a new PC? Connect GitHub and restore. Missing saves and achievements come back; files you already have are kept." Style="{StaticResource Modern.Text.Micro}" Margin="0,6,0,0"/>
+                                        <TextBlock Text="{Binding RestoreStatus}" Style="{StaticResource Modern.Text.Status}" FontSize="11" Margin="0,8,0,6"/>
+                                        <ListBox ItemsSource="{Binding RestoreResults}" Style="{StaticResource Modern.ResultList}" Tag="No restore activity yet. Restore from GitHub to see results here." MaxHeight="140" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
                                             <ListBox.ItemTemplate><DataTemplate><Border Style="{StaticResource Modern.InsetCard}" CornerRadius="9" Padding="9,7"><TextBlock Text="{Binding}" Style="{StaticResource Modern.Text.Micro}" Foreground="{StaticResource Modern.MutedBrush}"/></Border></DataTemplate></ListBox.ItemTemplate>
                                         </ListBox>
                                     </StackPanel>
-                                </Grid>
+                                </helpers:FluidWrapPanel>
                             </Border>
 
                             <!-- Preview / push -->
-                            <Grid Grid.Row="3">
-                                <Grid.ColumnDefinitions><ColumnDefinition Width="360"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                            <Grid Grid.Row="4">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="2*" MinWidth="260"/><ColumnDefinition Width="3*" MinWidth="300"/></Grid.ColumnDefinitions>
                                 <Border Grid.Column="0" Style="{StaticResource Modern.Card}" Padding="16" Margin="0,0,14,0">
                                     <Grid>
                                         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-                                        <TextBlock Grid.Row="0" Text="FILES IN PREVIEW" Style="{StaticResource Modern.Text.Overline}" Margin="2,0,0,10"/>
+                                        <TextBlock Grid.Row="0" Text="FILES IN PREVIEW" Style="{StaticResource Modern.Text.Overline}" Margin="2,0,0,10" ToolTip="Every file that would be created or changed on GitHub. Select one to inspect its JSON."/>
                                         <ListBox Grid.Row="1" ItemsSource="{Binding ExportFiles}" SelectedItem="{Binding SelectedExport, Mode=TwoWay}" Style="{StaticResource Modern.ResultList}" Tag="Nothing to review yet. Press Build preview to see exactly which files would change." ScrollViewer.HorizontalScrollBarVisibility="Disabled">
                                             <ListBox.ItemTemplate>
                                                 <DataTemplate>
@@ -647,46 +1295,84 @@
                 <!-- ============================ PLATFORMS ============================ -->
                 <Grid Visibility="{Binding IsPlatformsVisible, Converter={StaticResource BoolToVisibility}}">
                     <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-                        <Grid Margin="0,0,10,0">
-                            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-                            <StackPanel Grid.Row="0" Margin="0,0,0,18">
+                        <StackPanel MaxWidth="1700" HorizontalAlignment="Stretch" Margin="0,0,12,16">
+                            <StackPanel Margin="0,0,0,18">
                                 <TextBlock Text="Platforms" Style="{StaticResource Modern.Text.Display}"/>
-                                <TextBlock Text="AchievementSync monitors configured local sources and refreshes data when files change. Review matched Steam AppIDs before export; GitHub sync unions local progress and adds source markers for non-Steam platforms." Style="{StaticResource Modern.Text.Caption}" FontSize="12.5" Margin="0,6,0,0"/>
+                                <TextBlock Text="AchievementSync monitors configured local sources and refreshes data when files change. Review matched Steam AppIDs before export; GitHub sync unions local progress and adds source markers for non-Steam platforms." Style="{StaticResource Page.Subtitle}"/>
                             </StackPanel>
 
-                            <Border Grid.Row="1" Style="{StaticResource Modern.Card}" Padding="16,13" CornerRadius="14" Margin="0,0,0,14">
+                            <Border Style="{StaticResource Guide.Card}" Visibility="{Binding (ToggleButton.IsChecked), ElementName=GuideToggle, Converter={StaticResource BoolToVisibility}}">
+                                <StackPanel>
+                                    <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
+                                        <Border Style="{StaticResource Guide.IconBadge}"><TextBlock Style="{StaticResource Guide.IconText}"/></Border>
+                                        <TextBlock Text="Connecting your stores and emulators" Style="{StaticResource Guide.Heading}" Margin="10,0,0,0"/>
+                                    </StackPanel>
+                                    <helpers:FluidWrapPanel MinItemWidth="250" HorizontalSpacing="22" VerticalSpacing="14" LimitColumnsToItemCount="True">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                            <Border Style="{StaticResource Guide.StepNumber}"><TextBlock Text="1" Style="{StaticResource Guide.StepNumberText}"/></Border>
+                                            <StackPanel Grid.Column="1" Margin="11,0,0,0">
+                                                <TextBlock Text="Point to your sources" Style="{StaticResource Guide.StepTitle}"/>
+                                                <TextBlock Text="Under Configure source folders, use Browse to choose where each platform keeps its achievement data. Add API details for RetroAchievements or Xbox if you use them." Style="{StaticResource Guide.StepBody}"/>
+                                            </StackPanel>
+                                        </Grid>
+                                        <Grid>
+                                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                            <Border Style="{StaticResource Guide.StepNumber}"><TextBlock Text="2" Style="{StaticResource Guide.StepNumberText}"/></Border>
+                                            <StackPanel Grid.Column="1" Margin="11,0,0,0">
+                                                <TextBlock Text="Scan and watch" Style="{StaticResource Guide.StepTitle}"/>
+                                                <TextBlock Text="Press Scan platform on a card in Platform status. Configured sources are also watched, so changes refresh automatically." Style="{StaticResource Guide.StepBody}"/>
+                                            </StackPanel>
+                                        </Grid>
+                                        <Grid>
+                                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                            <Border Style="{StaticResource Guide.StepNumber}"><TextBlock Text="3" Style="{StaticResource Guide.StepNumberText}"/></Border>
+                                            <StackPanel Grid.Column="1" Margin="11,0,0,0">
+                                                <TextBlock Text="Review Steam mappings" Style="{StaticResource Guide.StepTitle}"/>
+                                                <TextBlock Text="Before exporting, check the matched Steam AppIDs and their confidence ratings, and correct any wrong match." Style="{StaticResource Guide.StepBody}"/>
+                                            </StackPanel>
+                                        </Grid>
+                                    </helpers:FluidWrapPanel>
+                                </StackPanel>
+                            </Border>
+
+                            <Border Style="{StaticResource Modern.Card}" Padding="16,13" CornerRadius="14" Margin="0,0,0,14">
                                 <Grid>
                                     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" ToolTip="Result of the most recent platform scan.">
                                         <Ellipse Width="8" Height="8" Fill="{StaticResource Modern.MintBrush}" VerticalAlignment="Center" Margin="0,0,10,0"/>
                                         <TextBlock Text="{Binding PlatformScanStatus}" Style="{StaticResource Modern.Text.Status}" VerticalAlignment="Center"/>
                                     </StackPanel>
-                                    <Button Grid.Column="1" Content="Review Steam Mappings" Command="{Binding OpenMappingReviewCommand}" Style="{StaticResource Modern.SecondaryButton}" Padding="14,7" FontSize="12" ToolTip="Review resolved Steam AppIDs, confidence ratings, and manual overrides"/>
+                                    <Button Grid.Column="1" Content="Review Steam Mappings" Command="{Binding OpenMappingReviewCommand}" Style="{StaticResource Modern.SecondaryButton}" Padding="14,7" FontSize="12" Margin="14,0,0,0" ToolTip="Review resolved Steam AppIDs, confidence ratings, and manual overrides"/>
                                 </Grid>
                             </Border>
 
-                            <Expander Grid.Row="2" Header="Configure source folders and API access" IsExpanded="True" Style="{StaticResource Modern.Expander}" Margin="0,0,0,18">
+                            <Expander Header="Configure source folders and API access" IsExpanded="True" Style="{StaticResource Modern.Expander}" Margin="0,0,0,18">
                                 <StackPanel>
+                                    <TextBlock Text="Browse to the folder each platform uses for achievement data. Hover a path box for a description of what belongs there." Style="{StaticResource Modern.Text.Caption}" Margin="0,0,0,12"/>
                                     <ItemsControl ItemsSource="{Binding PlatformSourceEntries}">
-                                        <ItemsControl.ItemsPanel><ItemsPanelTemplate><WrapPanel/></ItemsPanelTemplate></ItemsControl.ItemsPanel>
+                                        <ItemsControl.ItemsPanel>
+                                            <ItemsPanelTemplate><helpers:FluidWrapPanel MinItemWidth="440" HorizontalSpacing="14" VerticalSpacing="10"/></ItemsPanelTemplate>
+                                        </ItemsControl.ItemsPanel>
                                         <ItemsControl.ItemTemplate>
                                             <DataTemplate>
-                                                <Grid Width="480" Margin="0,0,14,10">
+                                                <Grid>
                                                     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
                                                     <Grid.ColumnDefinitions><ColumnDefinition Width="112"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                                                     <TextBlock Text="{Binding Label}" Style="{StaticResource Modern.Text.Caption}" VerticalAlignment="Center" Margin="0,0,8,0"/>
                                                     <TextBox Grid.Column="1" Text="{Binding Path, UpdateSourceTrigger=LostFocus}" Style="{StaticResource Modern.TextBox}" ToolTip="{Binding Description}"/>
-                                                    <Button Grid.Column="2" Content="Browse…" Command="{Binding BrowseCommand}" Style="{StaticResource Modern.SecondaryButton}" Padding="12,8" Margin="8,0,0,0"/>
+                                                    <Button Grid.Column="2" Content="Browse…" Command="{Binding BrowseCommand}" Style="{StaticResource Modern.SecondaryButton}" Padding="12,8" Margin="8,0,0,0" ToolTip="Choose the folder with a file picker."/>
                                                     <TextBlock Grid.Row="1" Grid.ColumnSpan="3" Text="{Binding Description}" Style="{StaticResource Modern.Text.Micro}" TextWrapping="Wrap" Margin="112,3,4,0"/>
                                                 </Grid>
                                             </DataTemplate>
                                         </ItemsControl.ItemTemplate>
                                     </ItemsControl>
-                                    <Border Style="{StaticResource Modern.InsetCard}" Padding="14" Margin="0,2,0,0">
+                                    <Border Style="{StaticResource Modern.InsetCard}" Padding="14" Margin="0,8,0,0">
                                         <StackPanel>
                                             <Grid Margin="0,0,0,10">
-                                                <TextBlock Text="Manual per-game platform sources" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                                                <Button HorizontalAlignment="Right" Content="Add game folder" Command="{Binding AddConfiguredGameSourceCommand}" Style="{StaticResource Modern.SecondaryButton}" Padding="12,7"/>
+                                                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                                <TextBlock Text="Manual per-game platform sources" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                                                <Button Grid.Column="1" Content="Add game folder" Command="{Binding AddConfiguredGameSourceCommand}" Style="{StaticResource Modern.SecondaryButton}" Padding="12,7" Margin="12,0,0,0" ToolTip="Add a row for a game that needs its own source folder."/>
                                             </Grid>
                                             <TextBlock Text="Use this only when a game is not found through its platform source above, or when it needs a game-specific save path. Set its platform, native ID, title, and achievement folder; install and save folders are optional." Style="{StaticResource Modern.Text.Micro}" TextWrapping="Wrap" Margin="0,0,0,8"/>
                                             <ItemsControl ItemsSource="{Binding ConfiguredGameSources}">
@@ -696,18 +1382,18 @@
                                                             <Grid>
                                                                 <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
                                                                 <Grid.ColumnDefinitions><ColumnDefinition Width="150"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                                                                <ComboBox Grid.Column="0" ItemsSource="{Binding Platforms}" SelectedItem="{Binding Platform, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource Modern.ComboBox}" Margin="0,0,8,0"/>
+                                                                <ComboBox Grid.Column="0" ItemsSource="{Binding Platforms}" SelectedItem="{Binding Platform, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource Modern.ComboBox}" Margin="0,0,8,0" ToolTip="Which platform adapter should read this game's data."/>
                                                                 <TextBox Grid.Column="1" Text="{Binding NativeGameId, UpdateSourceTrigger=LostFocus}" Style="{StaticResource Modern.TextBox}" Margin="0,0,8,0" ToolTip="Native game ID from the platform, emulator, or achievement data"/>
                                                                 <TextBox Grid.Column="2" Text="{Binding Title, UpdateSourceTrigger=LostFocus}" Style="{StaticResource Modern.TextBox}" Margin="0,0,8,0" ToolTip="Optional game title override"/>
-                                                                <Button Grid.Column="3" Content="Remove" Command="{Binding DataContext.RemoveConfiguredGameSourceCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}" CommandParameter="{Binding}" Style="{StaticResource Modern.SecondaryButton}" Padding="10,7"/>
+                                                                <Button Grid.Column="3" Content="Remove" Command="{Binding DataContext.RemoveConfiguredGameSourceCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}" CommandParameter="{Binding}" Style="{StaticResource Modern.SecondaryButton}" Padding="10,7" ToolTip="Remove this manual source. Nothing on disk is deleted."/>
                                                                 <TextBox Grid.Row="1" Grid.ColumnSpan="3" Text="{Binding SourcePath, UpdateSourceTrigger=LostFocus}" Style="{StaticResource Modern.TextBox}" Margin="0,8,8,0" ToolTip="Folder understood by the selected existing platform adapter"/>
-                                                                <Button Grid.Row="1" Grid.Column="3" Content="Browse…" Command="{Binding BrowseSourceCommand}" Style="{StaticResource Modern.SecondaryButton}" Padding="10,7" Margin="0,8,0,0"/>
+                                                                <Button Grid.Row="1" Grid.Column="3" Content="Browse…" Command="{Binding BrowseSourceCommand}" Style="{StaticResource Modern.SecondaryButton}" Padding="10,7" Margin="0,8,0,0" ToolTip="Choose the achievement folder with a file picker."/>
                                                                 <TextBox Grid.Row="2" Grid.Column="0" Text="{Binding InstallPath, UpdateSourceTrigger=LostFocus}" Style="{StaticResource Modern.TextBox}" Margin="0,8,8,0" ToolTip="Optional game installation folder"/>
                                                                 <TextBox Grid.Row="2" Grid.Column="1" Text="{Binding SavePath, UpdateSourceTrigger=LostFocus}" Style="{StaticResource Modern.TextBox}" Margin="0,8,8,0" ToolTip="Optional exact save folder for backup and restore"/>
                                                                 <TextBlock Grid.Row="2" Grid.Column="2" Text="Install and save paths can be selected when known." Style="{StaticResource Modern.Text.Micro}" VerticalAlignment="Center" Margin="0,8,8,0"/>
                                                                 <StackPanel Grid.Row="2" Grid.Column="3" Orientation="Horizontal" Margin="0,8,0,0">
-                                                                    <Button Content="Install…" Command="{Binding BrowseInstallCommand}" Style="{StaticResource Modern.SecondaryButton}" Padding="8,6" Margin="0,0,4,0"/>
-                                                                    <Button Content="Saves…" Command="{Binding BrowseSaveCommand}" Style="{StaticResource Modern.SecondaryButton}" Padding="8,6"/>
+                                                                    <Button Content="Install…" Command="{Binding BrowseInstallCommand}" Style="{StaticResource Modern.SecondaryButton}" Padding="8,6" Margin="0,0,4,0" ToolTip="Choose the game's installation folder."/>
+                                                                    <Button Content="Saves…" Command="{Binding BrowseSaveCommand}" Style="{StaticResource Modern.SecondaryButton}" Padding="8,6" ToolTip="Choose the folder that holds this game's saves."/>
                                                                 </StackPanel>
                                                             </Grid>
                                                         </Border>
@@ -717,69 +1403,74 @@
                                         </StackPanel>
                                     </Border>
                                     <Border Style="{StaticResource Modern.InsetCard}" Padding="14" Margin="0,6,0,0">
-                                        <Grid>
-                                            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-                                            <Grid Grid.Row="0">
-                                                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                                                <StackPanel Grid.Column="0" Margin="0,0,12,0">
+                                        <StackPanel>
+                                            <TextBlock Text="Accounts &amp; API access" FontSize="13" FontWeight="SemiBold" Margin="0,0,0,4"/>
+                                            <TextBlock Text="Optional. Only needed for RetroAchievements public progress and Xbox PC accounts. Secrets are stored in Windows Credential Manager, never in plain text." Style="{StaticResource Modern.Text.Micro}" Margin="0,0,0,12"/>
+                                            <helpers:FluidWrapPanel MinItemWidth="260" HorizontalSpacing="16" VerticalSpacing="14">
+                                                <StackPanel>
                                                     <TextBlock Text="RetroAchievements public progress" FontSize="12.5" FontWeight="SemiBold"/>
                                                     <TextBox Text="{Binding RetroAchievementsUser, UpdateSourceTrigger=LostFocus}" Style="{StaticResource Modern.TextBox}" Margin="0,8,0,0" ToolTip="RetroAchievements username"/>
                                                     <PasswordBox x:Name="RetroAchievementsApiKeyBox" Style="{StaticResource Modern.SecretBox}" Margin="0,8,0,0" ToolTip="API key saved only in Windows Credential Manager"/>
                                                 </StackPanel>
-                                                <StackPanel Grid.Column="1" Margin="6,0,12,0">
+                                                <StackPanel>
                                                     <TextBlock Text="Xbox PC account" FontSize="12.5" FontWeight="SemiBold"/>
                                                     <TextBox Text="{Binding XboxClientId, UpdateSourceTrigger=LostFocus}" Style="{StaticResource Modern.TextBox}" Margin="0,8,0,0" ToolTip="Your Microsoft Entra public-client Application ID. The app uses device-code sign-in and never supplies a borrowed client ID."/>
                                                 </StackPanel>
-                                                <StackPanel Grid.Column="2" VerticalAlignment="Center">
+                                                <StackPanel MaxWidth="260" HorizontalAlignment="Left" VerticalAlignment="Center">
                                                     <Button Content="Connect Xbox PC" Click="ConnectXboxPlatform_Click" Style="{StaticResource Modern.PrimaryButton}" Padding="12,8" Margin="0,0,0,6" ToolTip="Sign in with the Xbox account used by the Xbox app through Microsoft's device-code flow."/>
                                                     <Button Content="Save RA API key" Click="SavePlatformCredentials_Click" Style="{StaticResource Modern.SecondaryButton}" Padding="12,8" Margin="0,0,0,6" ToolTip="Saves the RetroAchievements API key to Windows Credential Manager. Client IDs save automatically."/>
-                                                    <Button Content="Clear saved tokens" Click="ClearPlatformCredentials_Click" Style="{StaticResource Modern.SecondaryButton}" Padding="12,8"/>
+                                                    <Button Content="Clear saved tokens" Click="ClearPlatformCredentials_Click" Style="{StaticResource Modern.SecondaryButton}" Padding="12,8" ToolTip="Remove the saved RetroAchievements and Xbox credentials from this PC."/>
                                                 </StackPanel>
-                                            </Grid>
-                                            <StackPanel Grid.Row="1" Margin="2,10,0,0">
-                                                <TextBlock Text="{Binding PlatformCredentialStatus}" Style="{StaticResource Modern.Text.Micro}" VerticalAlignment="Center" TextWrapping="Wrap"/>
-                                                <CheckBox Style="{StaticResource Modern.Switch}" Content="Enable LumaPlay registry monitoring" IsChecked="{Binding LumaPlayWatcherEnabled, UpdateSourceTrigger=PropertyChanged}" Margin="0,8,0,0" ToolTip="On Windows, watch HKCU\SOFTWARE\LumaPlay for achievement changes and rescan Ubisoft progress. This is optional and off by default."/>
-                                            </StackPanel>
-                                        </Grid>
+                                            </helpers:FluidWrapPanel>
+                                            <TextBlock Text="{Binding PlatformCredentialStatus}" Style="{StaticResource Modern.Text.Micro}" VerticalAlignment="Center" TextWrapping="Wrap" Margin="2,12,0,0"/>
+                                            <CheckBox Style="{StaticResource Modern.Switch}" Content="Enable LumaPlay registry monitoring" IsChecked="{Binding LumaPlayWatcherEnabled, UpdateSourceTrigger=PropertyChanged}" Margin="0,8,0,0" ToolTip="On Windows, watch HKCU\SOFTWARE\LumaPlay for achievement changes and rescan Ubisoft progress. This is optional and off by default."/>
+                                        </StackPanel>
                                     </Border>
                                 </StackPanel>
                             </Expander>
 
-                            <Grid Grid.Row="3" Margin="0,0,0,10"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                                <StackPanel><TextBlock Text="PLATFORM STATUS" Style="{StaticResource Modern.Text.Overline}"/></StackPanel>
-                            </Grid>
-                            <ScrollViewer Grid.Row="4" VerticalScrollBarVisibility="Disabled" HorizontalScrollBarVisibility="Disabled">
-                                <ItemsControl ItemsSource="{Binding PlatformStatuses}">
-                                    <ItemsControl.ItemTemplate>
-                                        <DataTemplate>
-                                            <Border Style="{StaticResource Modern.Card}" Padding="16,14" CornerRadius="14" Margin="0,0,0,8">
-                                                <Grid>
-                                                    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                                                    <Border Style="{StaticResource Modern.IconBadge}" Width="42" Height="42" Margin="0,0,14,0" VerticalAlignment="Top">
-                                                        <TextBlock Text="{Binding Platform, Converter={StaticResource PlatformIconConverter}}" Style="{StaticResource Modern.Text.Icon}" FontSize="20"/>
-                                                    </Border>
-                                                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                                                        <TextBlock Text="{Binding DisplayName}" Style="{StaticResource Modern.Text.Section}" FontSize="14"/>
-                                                        <TextBlock Text="{Binding Status}" Style="{StaticResource Modern.Text.Caption}" Margin="0,4,0,0"/>
-                                                        <TextBlock Text="{Binding Hint}" Style="{StaticResource Modern.Text.Micro}" Margin="0,4,0,0" Visibility="{Binding Hint, Converter={StaticResource StringToVisibility}}"/>
-                                                        <TextBlock Text="{Binding ParserCapabilities, StringFormat='Reads: {0}'}" Style="{StaticResource Modern.Text.Micro}" TextWrapping="Wrap" Margin="0,4,0,0"/>
-                                                        <TextBlock Text="{Binding ImportDetails}" Style="{StaticResource Modern.Text.Micro}" TextWrapping="Wrap" Margin="0,4,0,0" Visibility="{Binding ImportDetails, Converter={StaticResource StringToVisibility}}"/>
-                                                    </StackPanel>
-                                                    <StackPanel Grid.Column="2" VerticalAlignment="Center" Margin="16,0,0,0" Orientation="Horizontal">
-                                                        <Border Style="{StaticResource Modern.Chip}" Padding="10,4" Margin="0,0,12,0">
-                                                            <TextBlock Text="{Binding GamesFound, StringFormat='Games: {0}'}" FontSize="11" Foreground="{StaticResource Modern.MintBrush}" VerticalAlignment="Center"/>
-                                                        </Border>
+                            <StackPanel Margin="0,0,0,10">
+                                <TextBlock Text="PLATFORM STATUS" Style="{StaticResource Modern.Text.Overline}"/>
+                                <TextBlock Text="One card per supported store or emulator. A green dot means its source was found; use Scan platform to refresh it on demand." Style="{StaticResource Modern.Text.Caption}" Margin="0,4,0,0"/>
+                            </StackPanel>
+
+                            <ItemsControl ItemsSource="{Binding PlatformStatuses}">
+                                <ItemsControl.ItemsPanel>
+                                    <ItemsPanelTemplate><helpers:FluidWrapPanel MinItemWidth="480" HorizontalSpacing="12" VerticalSpacing="10"/></ItemsPanelTemplate>
+                                </ItemsControl.ItemsPanel>
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Border Style="{StaticResource Modern.Card}" Padding="16,14" CornerRadius="14">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                                <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                                                <Border Style="{StaticResource Modern.IconBadge}" Width="42" Height="42" Margin="0,0,14,0" VerticalAlignment="Top">
+                                                    <TextBlock Text="{Binding Platform, Converter={StaticResource PlatformIconConverter}}" Style="{StaticResource Modern.Text.Icon}" FontSize="20"/>
+                                                </Border>
+                                                <StackPanel Grid.Column="1" VerticalAlignment="Top">
+                                                    <TextBlock Text="{Binding DisplayName}" Style="{StaticResource Modern.Text.Section}" FontSize="14"/>
+                                                    <TextBlock Text="{Binding Status}" Style="{StaticResource Modern.Text.Caption}" Margin="0,4,0,0"/>
+                                                    <TextBlock Text="{Binding Hint}" Style="{StaticResource Modern.Text.Micro}" Margin="0,4,0,0" Visibility="{Binding Hint, Converter={StaticResource StringToVisibility}}"/>
+                                                    <TextBlock Text="{Binding ParserCapabilities, StringFormat='Reads: {0}'}" Style="{StaticResource Modern.Text.Micro}" TextWrapping="Wrap" Margin="0,4,0,0" ToolTip="The kinds of achievement data this platform adapter can read."/>
+                                                    <TextBlock Text="{Binding ImportDetails}" Style="{StaticResource Modern.Text.Micro}" TextWrapping="Wrap" Margin="0,4,0,0" Visibility="{Binding ImportDetails, Converter={StaticResource StringToVisibility}}"/>
+                                                </StackPanel>
+                                                <Border Grid.Column="2" Style="{StaticResource Modern.Chip}" Padding="10,4" VerticalAlignment="Top" Margin="12,0,0,0" ToolTip="Number of games AchievementSync found for this platform.">
+                                                    <TextBlock Text="{Binding GamesFound, StringFormat='Games: {0}'}" FontSize="11" Foreground="{StaticResource Modern.MintBrush}" VerticalAlignment="Center"/>
+                                                </Border>
+                                                <Grid Grid.Row="1" Grid.ColumnSpan="3" Margin="0,12,0,0">
+                                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" ToolTip="Whether this platform's source was found and is ready to scan.">
                                                         <Border Style="{StaticResource Dot.Configured}" Visibility="{Binding IsAvailable, Converter={StaticResource BoolToVisibility}}" Margin="0,0,8,0"/>
-                                                        <TextBlock Text="{Binding Availability}" Style="{StaticResource Modern.Text.Caption}" TextWrapping="NoWrap" VerticalAlignment="Center" Margin="0,0,12,0"/>
-                                                        <Button Content="Scan platform" Command="{Binding DataContext.ScanPlatformCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}" CommandParameter="{Binding Platform}" IsEnabled="{Binding DataContext.CanScanPlatform, RelativeSource={RelativeSource AncestorType=ItemsControl}}" Style="{StaticResource Modern.SecondaryButton}" Padding="12,7" FontSize="12" ToolTip="Scan this platform’s configured sources"/>
+                                                        <TextBlock Text="{Binding Availability}" Style="{StaticResource Modern.Text.Caption}" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
                                                     </StackPanel>
+                                                    <Button Grid.Column="1" Content="Scan platform" Command="{Binding DataContext.ScanPlatformCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}" CommandParameter="{Binding Platform}" IsEnabled="{Binding DataContext.CanScanPlatform, RelativeSource={RelativeSource AncestorType=ItemsControl}}" Style="{StaticResource Modern.SecondaryButton}" Padding="12,7" FontSize="12" Margin="12,0,0,0" ToolTip="Scan this platform’s configured sources"/>
                                                 </Grid>
-                                            </Border>
-                                        </DataTemplate>
-                                    </ItemsControl.ItemTemplate>
-                                </ItemsControl>
-                            </ScrollViewer>
-                        </Grid>
+                                            </Grid>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </StackPanel>
                     </ScrollViewer>
                 </Grid>
             </Grid>

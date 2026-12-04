@@ -60,6 +60,9 @@
     <FontFamily x:Key="Modern.TextFont">Segoe UI Variable Text, Segoe UI</FontFamily>
     <FontFamily x:Key="Modern.IconFont">Segoe UI Symbol, Segoe UI</FontFamily>
 
+    <!-- ===================== Common Converters ===================== -->
+    <BooleanToVisibilityConverter x:Key="BoolToVisibility" />
+
     <!-- ===================== Typography ===================== -->
     <Style x:Key="Modern.Text.Display" TargetType="TextBlock">
         <Setter Property="FontFamily" Value="{StaticResource Modern.DisplayFont}"/>

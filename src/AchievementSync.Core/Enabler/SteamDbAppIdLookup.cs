@@ -302,11 +302,30 @@ public static class SteamDbAppIdLookup
     {
         if (string.IsNullOrWhiteSpace(gameName)) return [];
         var compact = gameName.Trim();
-        var spaced = Regex.Replace(compact, @"(?<=[a-z])(?=[A-Z])|(?<=[A-Za-z])(?=\d)|(?<=\d)(?=[A-Za-z])", " ");
-        var terms = new List<string> { compact, spaced };
+        var separatorNormalized = Regex.Replace(compact, @"[_\-.]+", " ");
+        var spaced = Regex.Replace(separatorNormalized,
+            @"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[A-Za-z])(?=\d)|(?<=\d)(?=[A-Za-z])", " ");
+        spaced = Regex.Replace(spaced, @"\s+", " ").Trim();
+        var terms = new List<string> { compact, separatorNormalized, spaced };
         var projectCode = Regex.Match(compact, @"^[A-Za-z]{1,5}[-_ ]*(?<digits>\d{3,})$", RegexOptions.CultureInvariant);
         var numericSequel = Regex.Match(spaced, @"^(?<base>.+?)\s+(?<number>\d+)$", RegexOptions.CultureInvariant);
-        if (!projectCode.Success && numericSequel.Success) terms.Add(numericSequel.Groups["base"].Value);
+        if (!projectCode.Success && numericSequel.Success)
+        {
+            var baseTitle = numericSequel.Groups["base"].Value;
+            terms.Add(baseTitle);
+            if (int.TryParse(numericSequel.Groups["number"].Value, out var sequelNumber))
+            {
+                var roman = sequelNumber switch
+                {
+                    1 => "I", 2 => "II", 3 => "III", 4 => "IV", 5 => "V",
+                    6 => "VI", 7 => "VII", 8 => "VIII", 9 => "IX", 10 => "X",
+                    11 => "XI", 12 => "XII", 13 => "XIII", 14 => "XIV", 15 => "XV",
+                    16 => "XVI", 17 => "XVII", 18 => "XVIII", 19 => "XIX", 20 => "XX",
+                    _ => string.Empty
+                };
+                if (roman.Length > 0) terms.Add($"{baseTitle} {roman}");
+            }
+        }
         if (projectCode.Success) terms.Add(projectCode.Groups["digits"].Value);
         return terms.Where(term => !string.IsNullOrWhiteSpace(term))
             .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
